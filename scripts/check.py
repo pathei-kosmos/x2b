@@ -1,4 +1,4 @@
-"""Compare Marrow against Redis on fresh Linux loopback servers."""
+"""Compare x2b against Redis on fresh Linux loopback servers."""
 
 import os
 import resource
@@ -42,7 +42,7 @@ def _wait_for_pid_exit(pid, timeout=5.0):
 
 
 def _clean_env(overrides=None):
-    env = {k: v for k, v in os.environ.items() if not k.startswith("MARROW_")}
+    env = {k: v for k, v in os.environ.items() if not k.startswith("X2B_")}
     if overrides:
         env.update(overrides)
     return env
@@ -112,13 +112,13 @@ def reply(reader):
         body = reader.read(size + 2)
         assert len(body) == size + 2 and body.endswith(b"\r\n")
         return line + body
-    if line.startswith(b"*"):
+    if line.startswith(b"*") or line.startswith(b">"):
         count = int(line[1:])
         return line + b"".join(reply(reader) for _ in range(count))
     return line
 
 
-def check_marrow(sock, reader):
+def check_x2b(sock, reader):
     def read_item():
         line = reader.readline()
         assert line.endswith(b"\r\n")
@@ -137,8 +137,8 @@ def check_marrow(sock, reader):
     assert reader.readline() == b"*14\r\n"
     items = [read_item() for _ in range(14)]
     info = dict(zip(items[::2], items[1::2], strict=True))
-    assert info[b"server"] == b"marrow", info
-    assert info[b"version"] == b"0.5.0", info
+    assert info[b"server"] == b"x2b", info
+    assert info[b"version"] == b"0.6.0", info
     assert info[b"proto"] == 2, info
     assert info[b"mode"] == b"standalone", info
     assert info[b"role"] == b"master", info
@@ -152,9 +152,120 @@ def check_marrow(sock, reader):
     assert reply(reader) == b":%d\r\n" % session_id
 
     sock.sendall(frame(b"HELLO", b"3"))
+    assert reader.readline() == b"%7\r\n"
+    h3_items = [read_item() for _ in range(14)]
+    h3 = dict(zip(h3_items[::2], h3_items[1::2], strict=True))
+    assert h3[b"server"] == b"x2b", h3
+    assert h3[b"proto"] == 3, h3
+    sock.sendall(frame(b"GET", b"missing_resp3"))
+    assert reply(reader) == b"_\r\n"
+    sock.sendall(frame(b"HELLO", b"2"))
+    assert reader.readline() == b"*14\r\n"
+    _ = [read_item() for _ in range(14)]
+    sock.sendall(frame(b"HELLO", b"4"))
     assert reply(reader) == b"-NOPROTO unsupported protocol version\r\n"
     sock.sendall(frame(b"SELECT", b"1"))
     assert reply(reader) == b"-ERR DB index is out of range\r\n"
+
+    # Inline command check
+    sock.sendall(b"PING\r\n")
+    assert reply(reader) == b"+PONG\r\n"
+
+    # TIME, TYPE, KEYS, RENAME/RENAMENX, INCRBYFLOAT, GETRANGE/SETRANGE
+    sock.sendall(frame(b"TIME"))
+    time_rep = reply(reader)
+    assert time_rep.startswith(b"*2\r\n"), time_rep
+    sock.sendall(frame(b"TYPE", b"missing_type"))
+    assert reply(reader) == b"+none\r\n"
+    sock.sendall(frame(b"SET", b"w1b:a", b"HelloWorld"))
+    assert reply(reader) == b"+OK\r\n"
+    sock.sendall(frame(b"TYPE", b"w1b:a"))
+    assert reply(reader) == b"+string\r\n"
+    sock.sendall(frame(b"KEYS", b"w1b:*"))
+    assert b"w1b:a" in reply(reader)
+    sock.sendall(frame(b"GETRANGE", b"w1b:a", b"0", b"4"))
+    assert reply(reader) == b"$5\r\nHello\r\n"
+    sock.sendall(frame(b"SETRANGE", b"w1b:a", b"5", b"X2B"))
+    assert reply(reader) == b":10\r\n"
+    sock.sendall(frame(b"RENAME", b"w1b:a", b"w1b:b"))
+    assert reply(reader) == b"+OK\r\n"
+    sock.sendall(frame(b"RENAMENX", b"w1b:b", b"w1b:b"))
+    assert reply(reader) == b":0\r\n"
+    sock.sendall(frame(b"GET", b"w1b:b"))
+    assert reply(reader) == b"$10\r\nHelloX2Bld\r\n"
+    sock.sendall(frame(b"INCRBYFLOAT", b"w1b:f", b"0.1"))
+    assert reply(reader) == b"$3\r\n0.1\r\n"
+    sock.sendall(frame(b"INCRBYFLOAT", b"w1b:f", b"0.2"))
+    assert reply(reader) == b"$3\r\n0.3\r\n"
+    sock.sendall(frame(b"DEL", b"w1b:b", b"w1b:f"))
+    assert reply(reader) == b":2\r\n"
+
+    # MULTI / EXEC / DISCARD / WATCH
+    sock.sendall(frame(b"MULTI"))
+    assert reply(reader) == b"+OK\r\n"
+    sock.sendall(frame(b"SET", b"w1b:tx", b"1"))
+    assert reply(reader) == b"+QUEUED\r\n"
+    sock.sendall(frame(b"INCR", b"w1b:tx"))
+    assert reply(reader) == b"+QUEUED\r\n"
+    sock.sendall(frame(b"EXEC"))
+    assert reply(reader) == b"*2\r\n+OK\r\n:2\r\n"
+    sock.sendall(frame(b"MULTI"))
+    assert reply(reader) == b"+OK\r\n"
+    sock.sendall(frame(b"SET", b"w1b:tx", b"99"))
+    assert reply(reader) == b"+QUEUED\r\n"
+    sock.sendall(frame(b"DISCARD"))
+    assert reply(reader) == b"+OK\r\n"
+    sock.sendall(frame(b"WATCH", b"w1b:tx"))
+    assert reply(reader) == b"+OK\r\n"
+    with socket.create_connection(sock.getpeername(), timeout=3) as other:
+        other.sendall(frame(b"SET", b"w1b:tx", b"50"))
+        with other.makefile("rb") as os_r:
+            assert reply(os_r) == b"+OK\r\n"
+    sock.sendall(frame(b"MULTI"))
+    assert reply(reader) == b"+OK\r\n"
+    sock.sendall(frame(b"SET", b"w1b:tx", b"60"))
+    assert reply(reader) == b"+QUEUED\r\n"
+    sock.sendall(frame(b"EXEC"))
+    assert reply(reader) == b"*-1\r\n"
+    sock.sendall(frame(b"DEL", b"w1b:tx"))
+    assert reply(reader) == b":1\r\n"
+
+    # QUIT closes connection after flushing +OK
+    with socket.create_connection(sock.getpeername(), timeout=3) as qc:
+        qc.sendall(frame(b"QUIT"))
+        with qc.makefile("rb") as qr:
+            assert reply(qr) == b"+OK\r\n"
+            assert qr.read(16) == b""
+
+    # Collections: Hash, List, Set, ZSet, WRONGTYPE, and RESP3
+    sock.sendall(frame(b"HSET", b"w2:h", b"a", b"1", b"b", b"2"))
+    assert reply(reader) == b":2\r\n"
+    sock.sendall(frame(b"GET", b"w2:h"))
+    assert reply(reader).startswith(b"-WRONGTYPE")
+    sock.sendall(frame(b"RPUSH", b"w2:l", b"x", b"y"))
+    assert reply(reader) == b":2\r\n"
+    sock.sendall(frame(b"LMOVE", b"w2:l", b"w2:l", b"RIGHT", b"LEFT"))
+    assert reply(reader) == b"$1\r\ny\r\n"
+    sock.sendall(frame(b"SADD", b"w2:s", b"10", b"20"))
+    assert reply(reader) == b":2\r\n"
+    sock.sendall(frame(b"ZADD", b"w2:z", b"1.5", b"a", b"2.5", b"b"))
+    assert reply(reader) == b":2\r\n"
+    sock.sendall(frame(b"HELLO", b"3"))
+    assert reader.readline() == b"%7\r\n"
+    _ = [read_item() for _ in range(14)]
+    sock.sendall(frame(b"HGETALL", b"w2:h"))
+    assert reader.readline() == b"%2\r\n"
+    _ = [read_item() for _ in range(4)]
+    sock.sendall(frame(b"SMEMBERS", b"w2:s"))
+    assert reader.readline() == b"~2\r\n"
+    _ = [read_item() for _ in range(2)]
+    sock.sendall(frame(b"ZSCORE", b"w2:z", b"b"))
+    assert reply(reader) == b",2.5\r\n"
+    sock.sendall(frame(b"HELLO", b"2"))
+    assert reader.readline() == b"*14\r\n"
+    _ = [read_item() for _ in range(14)]
+    sock.sendall(frame(b"DEL", b"w2:h", b"w2:l", b"w2:s", b"w2:z"))
+    assert reply(reader) == b":4\r\n"
 
     sock.sendall(frame(b"SET", b"ovf", b"1", b"PX", b"9223372036854775000"))
     assert reply(reader).startswith(b"-ERR invalid expire time")
@@ -251,6 +362,68 @@ def check_marrow(sock, reader):
     info_persistence = reply(reader)
     assert b"# Persistence" in info_persistence and b"# Clients" not in info_persistence
 
+    # Live SIMD bitmap checks
+    sock.sendall(frame(b"SET", b"bm:w3", b"\xff" * 4096))
+    assert reply(reader) == b"+OK\r\n"
+    sock.sendall(frame(b"BITCOUNT", b"bm:w3"))
+    assert reply(reader) == b":32768\r\n"
+    sock.sendall(frame(b"SETBIT", b"bm:s", b"15", b"1"))
+    assert reply(reader) == b":0\r\n"
+    sock.sendall(frame(b"GETBIT", b"bm:s", b"15"))
+    assert reply(reader) == b":1\r\n"
+    sock.sendall(frame(b"BITPOS", b"bm:w3", b"0"))
+    assert reply(reader) == b":32768\r\n"
+    sock.sendall(frame(b"BITOP", b"XOR", b"bm:x", b"bm:w3", b"bm:w3"))
+    assert reply(reader) == b":4096\r\n"
+    sock.sendall(frame(b"BITCOUNT", b"bm:x"))
+    assert reply(reader) == b":0\r\n"
+    sock.sendall(frame(b"DEL", b"bm:w3", b"bm:s", b"bm:x"))
+    assert reply(reader) == b":3\r\n"
+
+    # Edge-case compatibility checks
+    sock.sendall(frame(b"HSET", b"s1:h", b"f", b"v"))
+    assert reply(reader) == b":1\r\n"
+    sock.sendall(frame(b"SET", b"s1:h", b"x", b"GET"))
+    assert reply(reader).startswith(b"-WRONGTYPE")
+    sock.sendall(frame(b"HGET", b"s1:h", b"f"))
+    assert reply(reader) == b"$1\r\nv\r\n"
+    sock.sendall(frame(b"ZADD", b"s1:missing_z", b"XX", b"1", b"a"))
+    assert reply(reader) == b":0\r\n"
+    sock.sendall(frame(b"EXISTS", b"s1:missing_z"))
+    assert reply(reader) == b":0\r\n"
+    sock.sendall(frame(b"ZADD", b"s1:z", b"GT", b"LT", b"1", b"a"))
+    assert reply(reader).startswith(b"-ERR")
+    sock.sendall(frame(b"SET", b"s1:s", b"ok"))
+    assert reply(reader) == b"+OK\r\n"
+    sock.sendall(frame(b"MGET", b"s1:s", b"s1:nope", b"s1:h"))
+    assert reply(reader) == b"*3\r\n$2\r\nok\r\n$-1\r\n$-1\r\n"
+    sock.sendall(frame(b"SETRANGE", b"s1:empty_k", b"6", b""))
+    assert reply(reader) == b":0\r\n"
+    sock.sendall(frame(b"EXISTS", b"s1:empty_k"))
+    assert reply(reader) == b":0\r\n"
+    sock.sendall(frame(b"INCRBYFLOAT", b"s1:flt", b"1.0000000000004"))
+    assert reply(reader) == b"$15\r\n1.0000000000004\r\n"
+    sock.sendall(frame(b"MULTI"))
+    assert reply(reader) == b"+OK\r\n"
+    sock.sendall(frame(b"SUBSCRIBE", b"s1:ch"))
+    assert reply(reader).startswith(b"-ERR")
+    sock.sendall(frame(b"EXEC"))
+    assert reply(reader).startswith(b"-EXECABORT")
+    sock.sendall(frame(b"ZADD", b"s1:zr", b"1.5", b"a", b"2", b"b"))
+    assert reply(reader) == b":2\r\n"
+    sock.sendall(frame(b"HELLO", b"3"))
+    assert reader.readline() == b"%7\r\n"
+    for _ in range(14):
+        reply(reader)
+    sock.sendall(frame(b"ZRANGE", b"s1:zr", b"0", b"-1", b"WITHSCORES"))
+    assert reply(reader) == b"*2\r\n*2\r\n$1\r\na\r\n,1.5\r\n*2\r\n$1\r\nb\r\n,2\r\n"
+    sock.sendall(frame(b"HELLO", b"2"))
+    assert reader.readline() == b"*14\r\n"
+    for _ in range(14):
+        reply(reader)
+    sock.sendall(frame(b"DEL", b"s1:h", b"s1:s", b"s1:flt", b"s1:zr"))
+    assert reply(reader) == b":4\r\n"
+
 
 def trace(redis, key):
     with server(redis) as (sock, reader, pid):
@@ -303,15 +476,15 @@ def trace(redis, key):
         if not redis:
             sock.sendall(frame(b"SET", b"alive", b"1"))
             assert reply(reader) == b"+OK\r\n"
-            check_marrow(sock, reader)
+            check_x2b(sock, reader)
             admission(sock, reader, pid)
         return replies
 
 
 def check_aof():
     with tempfile.TemporaryDirectory() as directory:
-        aof_path = os.path.join(directory, "marrow.aof")
-        env = _clean_env({"MARROW_AOF": aof_path, "MARROW_AOF_SYNC": "always"})
+        aof_path = os.path.join(directory, "x2b.aof")
+        env = _clean_env({"X2B_AOF": aof_path, "X2B_AOF_SYNC": "always"})
 
         def start(proc_env=env):
             return subprocess.Popen(
@@ -401,7 +574,7 @@ def check_aof():
             stop(process, signal.SIGTERM, srv_pid)
 
         everysec_path = os.path.join(directory, "everysec.aof")
-        everysec_env = _clean_env({"MARROW_AOF": everysec_path, "MARROW_AOF_SYNC": "everysec"})
+        everysec_env = _clean_env({"X2B_AOF": everysec_path, "X2B_AOF_SYNC": "everysec"})
         process = start(everysec_env)
         srv_pid = None
         try:
@@ -417,9 +590,9 @@ def check_aof():
 
         def assert_aof_locked(path, sock, reader):
             dup = start(_clean_env({
-                "MARROW_ADDR": "127.0.0.1:6381",
-                "MARROW_AOF": path,
-                "MARROW_AOF_SYNC": "always",
+                "X2B_ADDR": "127.0.0.1:6381",
+                "X2B_AOF": path,
+                "X2B_AOF_SYNC": "always",
             }))
             try:
                 assert dup.wait(timeout=5) != 0
@@ -429,7 +602,7 @@ def check_aof():
             assert reply(reader) == b"+PONG\r\n"
 
         compact_val = b"c" * 1024
-        with server(False, env={"MARROW_AOF": everysec_path, "MARROW_AOF_SYNC": "everysec"}) as (sock, reader, _):
+        with server(False, env={"X2B_AOF": everysec_path, "X2B_AOF_SYNC": "everysec"}) as (sock, reader, _):
             sock.sendall(frame(b"GET", b"sigterm"))
             assert reply(reader) == b"$2\r\nok\r\n"
             assert_aof_locked(everysec_path, sock, reader)
@@ -450,13 +623,134 @@ def check_aof():
                 assert f.read() == b"keep-me"
             assert_aof_locked(everysec_path, sock, reader)
 
-        with server(False, env={"MARROW_AOF": everysec_path, "MARROW_AOF_SYNC": "everysec"}) as (sock, reader, _):
+        with server(False, env={"X2B_AOF": everysec_path, "X2B_AOF_SYNC": "everysec"}) as (sock, reader, _):
             sock.sendall(frame(b"GET", b"compact_key"))
             assert reply(reader) == b"$1024\r\n" + compact_val + b"\r\n"
 
-        with server(False, env={"MARROW_ADDR": "127.0.0.1:6381"}, port=6381) as (sock, reader, _):
+        with server(False, env={"X2B_ADDR": "127.0.0.1:6381"}, port=6381) as (sock, reader, _):
             sock.sendall(frame(b"PING"))
             assert reply(reader) == b"+PONG\r\n"
+
+        # CLI flags (--port, --aof) + MULTI/EXEC TAG_TX truncation atomicity
+        tx_aof_path = os.path.join(directory, "tx_cli.aof")
+        cli_proc = subprocess.Popen(
+            ["blood", "run", "--release", "--", "--port", "6382", "--aof", tx_aof_path, "--aof-sync", "always"],
+            start_new_session=True,
+            stdout=subprocess.DEVNULL,
+            env=_clean_env(),
+        )
+        cli_pid = None
+        try:
+            cli_pid = _wait_for_port(cli_proc, 6382)
+            with socket.create_connection(("127.0.0.1", 6382), timeout=10) as sock:
+                with sock.makefile("rb") as reader:
+                    sock.sendall(frame(b"SET", b"txbase", b"1"))
+                    assert reply(reader) == b"+OK\r\n"
+                    sock.sendall(frame(b"MULTI"))
+                    assert reply(reader) == b"+OK\r\n"
+                    sock.sendall(frame(b"SET", b"txk1", b"a"))
+                    assert reply(reader) == b"+QUEUED\r\n"
+                    sock.sendall(frame(b"SET", b"txk2", b"b"))
+                    assert reply(reader) == b"+QUEUED\r\n"
+                    sock.sendall(frame(b"EXEC"))
+                    assert reply(reader) == b"*2\r\n+OK\r\n+OK\r\n"
+            stop(cli_proc, signal.SIGTERM, cli_pid)
+        finally:
+            stop(cli_proc, signal.SIGTERM, cli_pid)
+        tx_sz = os.path.getsize(tx_aof_path)
+        with open(tx_aof_path, "r+b") as f:
+            f.truncate(tx_sz - 3)
+        with server(False, env={"X2B_AOF": tx_aof_path, "X2B_AOF_SYNC": "always"}) as (sock, reader, _):
+            sock.sendall(frame(b"MGET", b"txbase", b"txk1", b"txk2"))
+            assert reply(reader) == b"*3\r\n$1\r\n1\r\n$-1\r\n$-1\r\n"
+            sock.sendall(frame(b"HSET", b"ph", b"k", b"v"))
+            assert reply(reader) == b":1\r\n"
+            sock.sendall(frame(b"RPUSH", b"pl", b"a", b"b"))
+            assert reply(reader) == b":2\r\n"
+            sock.sendall(frame(b"SADD", b"ps", b"m1", b"m2"))
+            assert reply(reader) == b":2\r\n"
+            sock.sendall(frame(b"ZADD", b"pz", b"3.5", b"z1"))
+            assert reply(reader) == b":1\r\n"
+            sock.sendall(frame(b"BGREWRITEAOF"))
+            assert reply(reader) == b"+OK\r\n"
+        with server(False, env={"X2B_AOF": tx_aof_path, "X2B_AOF_SYNC": "always"}) as (sock, reader, _):
+            sock.sendall(frame(b"HGET", b"ph", b"k"))
+            assert reply(reader) == b"$1\r\nv\r\n"
+            sock.sendall(frame(b"LRANGE", b"pl", b"0", b"-1"))
+            assert reply(reader) == b"*2\r\n$1\r\na\r\n$1\r\nb\r\n"
+            sock.sendall(frame(b"SCARD", b"ps"))
+            assert reply(reader) == b":2\r\n"
+            sock.sendall(frame(b"ZSCORE", b"pz", b"z1"))
+            assert reply(reader) == b"$3\r\n3.5\r\n"
+            # Mid-replay expiry: persisted hash survives, expired list stays gone.
+            sock.sendall(frame(b"HSET", b"exp_h", b"f", b"1"))
+            assert reply(reader) == b":1\r\n"
+            sock.sendall(frame(b"PEXPIRE", b"exp_h", b"200"))
+            assert reply(reader) == b":1\r\n"
+            sock.sendall(frame(b"HSET", b"exp_h", b"g", b"2"))
+            assert reply(reader) == b":1\r\n"
+            sock.sendall(frame(b"PERSIST", b"exp_h"))
+            assert reply(reader) == b":1\r\n"
+            sock.sendall(frame(b"RPUSH", b"exp_l", b"a"))
+            assert reply(reader) == b":1\r\n"
+            sock.sendall(frame(b"PEXPIRE", b"exp_l", b"150"))
+            assert reply(reader) == b":1\r\n"
+            sock.sendall(frame(b"RPUSH", b"exp_l", b"b"))
+            assert reply(reader) == b":2\r\n"
+        time.sleep(0.25)
+        with server(False, env={"X2B_AOF": tx_aof_path, "X2B_AOF_SYNC": "always"}) as (sock, reader, _):
+            sock.sendall(frame(b"HLEN", b"exp_h"))
+            assert reply(reader) == b":2\r\n"
+            sock.sendall(frame(b"EXISTS", b"exp_l"))
+            assert reply(reader) == b":0\r\n"
+
+        # SHUTDOWN NOSAVE still flushes durable AOF state on graceful shutdown.
+        nosave_aof = os.path.join(directory, "nosave.aof")
+        ns_proc = subprocess.Popen(
+            ["blood", "run", "--release", "--", "--port", "6384", "--aof", nosave_aof, "--aof-sync", "always"],
+            start_new_session=True,
+            stdout=subprocess.DEVNULL,
+            env=_clean_env(),
+        )
+        ns_pid = None
+        try:
+            ns_pid = _wait_for_port(ns_proc, 6384)
+            with socket.create_connection(("127.0.0.1", 6384), timeout=5) as sock:
+                with sock.makefile("rb") as reader:
+                    sock.sendall(frame(b"SET", b"ns1", b"keep") + frame(b"SHUTDOWN", b"NOSAVE"))
+                    assert reply(reader) == b"+OK\r\n"
+            assert ns_proc.wait(timeout=5) == 0
+        finally:
+            stop(ns_proc, signal.SIGTERM, ns_pid)
+        with server(False, env={"X2B_ADDR": "127.0.0.1:6384", "X2B_AOF": nosave_aof, "X2B_AOF_SYNC": "always"}, port=6384) as (sock, reader, _):
+            sock.sendall(frame(b"GET", b"ns1"))
+            assert reply(reader) == b"$4\r\nkeep\r\n"
+
+        # Durable WRONGTYPE isolation and expiry-recreate AOF replay.
+        s3_aof = os.path.join(directory, "s3.aof")
+        with server(False, env={"X2B_AOF": s3_aof, "X2B_AOF_SYNC": "always"}) as (sock, reader, _):
+            sock.sendall(frame(b"SET", b"s3str", b"v"))
+            assert reply(reader) == b"+OK\r\n"
+            sock.sendall(frame(b"HDEL", b"s3str", b"f1", b"f2"))
+            assert reply(reader).startswith(b"-WRONGTYPE")
+            sock.sendall(frame(b"SET", b"s3after", b"ok"))
+            assert reply(reader) == b"+OK\r\n"
+            sock.sendall(frame(b"SET", b"s3x", b"old"))
+            assert reply(reader) == b"+OK\r\n"
+            sock.sendall(frame(b"PEXPIRE", b"s3x", b"100"))
+            assert reply(reader) == b":1\r\n"
+            time.sleep(0.18)
+            sock.sendall(frame(b"GET", b"s3x"))
+            assert reply(reader) == b"$-1\r\n"
+            sock.sendall(frame(b"SADD", b"s3x", b"m1"))
+            assert reply(reader) == b":1\r\n"
+        with server(False, env={"X2B_AOF": s3_aof, "X2B_AOF_SYNC": "always"}) as (sock, reader, _):
+            sock.sendall(frame(b"GET", b"s3after"))
+            assert reply(reader) == b"$2\r\nok\r\n"
+            sock.sendall(frame(b"TYPE", b"s3x"))
+            assert reply(reader) == b"+set\r\n"
+            sock.sendall(frame(b"SCARD", b"s3x"))
+            assert reply(reader) == b":1\r\n"
 
         process = start(_clean_env())
         srv_pid = None
@@ -482,7 +776,7 @@ def check_aof():
 
 def check_memory():
     val = b"m" * 200
-    with server(False, env={"MARROW_MAX_MEMORY": "2048", "MARROW_EVICTION": "noeviction"}) as (sock, reader, _):
+    with server(False, env={"X2B_MAX_MEMORY": "2048", "X2B_EVICTION": "noeviction"}) as (sock, reader, _):
         stored = 0
         hit_oom = False
         for i in range(30):
@@ -508,8 +802,8 @@ def check_memory():
 
     with tempfile.TemporaryDirectory() as directory:
         mem_aof = os.path.join(directory, "mem.aof")
-        env = {"MARROW_MAX_MEMORY": "2048", "MARROW_EVICTION": "allkeys-lru",
-               "MARROW_AOF": mem_aof, "MARROW_AOF_SYNC": "always"}
+        env = {"X2B_MAX_MEMORY": "2048", "X2B_EVICTION": "allkeys-lru",
+               "X2B_AOF": mem_aof, "X2B_AOF_SYNC": "always"}
         with server(False, env=env) as (sock, reader, _):
             for i in range(30):
                 sock.sendall(frame(b"SET", b"lru:%d" % i, val))
@@ -532,12 +826,74 @@ def check_memory():
             assert len(missing) >= 1
             assert 29 not in missing
 
-        with server(False, env={"MARROW_AOF": mem_aof, "MARROW_AOF_SYNC": "always"}) as (sock, reader, _):
+        with server(False, env={"X2B_AOF": mem_aof, "X2B_AOF_SYNC": "always"}) as (sock, reader, _):
             for i in missing:
                 sock.sendall(frame(b"GET", b"lru:%d" % i))
                 assert reply(reader) == b"$-1\r\n", i
             sock.sendall(frame(b"GET", b"lru:29"))
             assert reply(reader) == b"$200\r\n" + val + b"\r\n"
+
+
+def check_pubsub():
+    with server(False) as (pub, pub_r, _):
+        with socket.create_connection(("127.0.0.1", 6380), timeout=5) as s2:
+            with s2.makefile("rb") as s2_r:
+                with socket.create_connection(("127.0.0.1", 6380), timeout=5) as s3:
+                    with s3.makefile("rb") as s3_r:
+                        s2.sendall(frame(b"SUBSCRIBE", b"alpha"))
+                        assert reply(s2_r) == b"*3\r\n$9\r\nsubscribe\r\n$5\r\nalpha\r\n:1\r\n"
+                        s3.sendall(frame(b"HELLO", b"3"))
+                        assert s3_r.readline() == b"%7\r\n"
+                        for _ in range(14):
+                            reply(s3_r)
+                        s3.sendall(frame(b"PSUBSCRIBE", b"al*"))
+                        assert reply(s3_r) == b">3\r\n$10\r\npsubscribe\r\n$3\r\nal*\r\n:1\r\n"
+                        pub.sendall(frame(b"PUBLISH", b"alpha", b"hello"))
+                        assert reply(pub_r) == b":2\r\n"
+                        assert reply(s2_r) == b"*3\r\n$7\r\nmessage\r\n$5\r\nalpha\r\n$5\r\nhello\r\n"
+                        assert reply(s3_r) == b">4\r\n$8\r\npmessage\r\n$3\r\nal*\r\n$5\r\nalpha\r\n$5\r\nhello\r\n"
+                        s2.sendall(frame(b"UNSUBSCRIBE", b"alpha"))
+                        assert reply(s2_r) == b"*3\r\n$11\r\nunsubscribe\r\n$5\r\nalpha\r\n:0\r\n"
+                        s3.sendall(frame(b"PUNSUBSCRIBE", b"al*"))
+                        assert reply(s3_r) == b">3\r\n$12\r\npunsubscribe\r\n$3\r\nal*\r\n:0\r\n"
+
+
+def check_auth():
+    proc = subprocess.Popen(
+        ["blood", "run", "--release", "--", "--port", "6383", "--requirepass", "secret"],
+        start_new_session=True,
+        stdout=subprocess.DEVNULL,
+        env=_clean_env(),
+    )
+    srv_pid = None
+    try:
+        srv_pid = _wait_for_port(proc, 6383)
+        with socket.create_connection(("127.0.0.1", 6383), timeout=5) as sock:
+            with sock.makefile("rb") as reader:
+                sock.sendall(frame(b"PING"))
+                assert reply(reader) == b"-NOAUTH Authentication required.\r\n"
+                sock.sendall(frame(b"AUTH", b"wrong"))
+                assert reply(reader) == b"-WRONGPASS invalid username-password pair or user is disabled.\r\n"
+                sock.sendall(frame(b"AUTH", b"secret"))
+                assert reply(reader) == b"+OK\r\n"
+                sock.sendall(frame(b"PING"))
+                assert reply(reader) == b"+PONG\r\n"
+                sock.sendall(frame(b"RESET"))
+                assert reply(reader) == b"+RESET\r\n"
+                sock.sendall(frame(b"PING"))
+                assert reply(reader) == b"-NOAUTH Authentication required.\r\n"
+                sock.sendall(frame(b"HELLO", b"3", b"AUTH", b"default", b"secret"))
+                assert reader.readline() == b"%7\r\n"
+                for _ in range(14):
+                    reply(reader)
+                sock.sendall(frame(b"PING"))
+                assert reply(reader) == b"+PONG\r\n"
+    finally:
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGTERM)
+            proc.wait()
+        if srv_pid is not None and srv_pid != proc.pid:
+            _wait_for_pid_exit(srv_pid)
 
 
 if __name__ == "__main__":
@@ -548,4 +904,6 @@ if __name__ == "__main__":
         assert expected == observed, (i, expected, observed)
     check_aof()
     check_memory()
-    print(f"{len(actual)} replies matched Redis, 64 KiB binary, slow consumer, FD recovery, AOF crash/compaction, SIGTERM flush, MARROW_ADDR, and maxmemory/eviction passed")
+    check_pubsub()
+    check_auth()
+    print(f"{len(actual)} replies matched Redis, 64 KiB binary, slow consumer, FD recovery, AOF crash/compaction, SIGTERM flush, X2B_ADDR, maxmemory/eviction, pub/sub, and auth passed")

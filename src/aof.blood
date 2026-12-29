@@ -1,4 +1,4 @@
-namespace marrow
+namespace x2b
 
 priv const TAG_PUT: u8 = 1u8
 priv const TAG_DEL: u8 = 2u8
@@ -8,9 +8,28 @@ priv const TAG_CLEAR: u8 = 5u8
 priv const TAG_MSET: u8 = 6u8
 priv const TAG_MDEL: u8 = 7u8
 priv const TAG_PUT_INT: u8 = 8u8
+priv const TAG_TX: u8 = 9u8
+priv const TAG_RENAME: u8 = 10u8
+priv const TAG_HSET: u8 = 11u8
+priv const TAG_HDEL: u8 = 12u8
+priv const TAG_LPUSH: u8 = 13u8
+priv const TAG_RPUSH: u8 = 14u8
+priv const TAG_LPOP: u8 = 15u8
+priv const TAG_RPOP: u8 = 16u8
+priv const TAG_LSET: u8 = 17u8
+priv const TAG_LTRIM: u8 = 18u8
+priv const TAG_LREM: u8 = 19u8
+priv const TAG_LMOVE: u8 = 20u8
+priv const TAG_SADD: u8 = 21u8
+priv const TAG_SREM: u8 = 22u8
+priv const TAG_ZADD: u8 = 23u8
+priv const TAG_ZREM: u8 = 24u8
+priv const TAG_TX_BEGIN: u8 = 25u8
+priv const TAG_TX_END: u8 = 26u8
 priv const LEN_MASK: u32 = 0x003fffffu32
 priv const LEN_TAG_SHIFT: u32 = 22u32
 priv const MAX_RECORD_LEN: u64 = 5 + (ARG_LIMIT - 1) * (4 + BULK_LIMIT)
+priv const MAX_TX_RECORD_LEN: u64 = LEN_MASK.to_u64()
 priv const SYNC_INTERVAL_MS: i64 = 1000
 const DEFAULT_AUTO_COMPACT_BYTES: u64 = 67108864
 
@@ -40,12 +59,14 @@ linear struct Aof {
     auto_compact_min_bytes: u64,
     compact_requested: bool,
     dirty: bool,
+    in_tx: bool,
+    tx_buf: std.bytes.Bytes,
 }
 
 priv fn push_header(mut out: std.bytes.Bytes) {
-    out.push_byte('M')
-    out.push_byte('R')
-    out.push_byte('W')
+    out.push_byte('X')
+    out.push_byte('2')
+    out.push_byte('B')
     out.push_byte('A')
     out.push_byte('O')
     out.push_byte('F')
@@ -55,7 +76,7 @@ priv fn push_header(mut out: std.bytes.Bytes) {
 
 priv fn has_header(bytes: [u8]) -> bool {
     if bytes.len() < 8 { return false }
-    bytes[0] == 'M' && bytes[1] == 'R' && bytes[2] == 'W' && bytes[3] == 'A'
+    bytes[0] == 'X' && bytes[1] == '2' && bytes[2] == 'B' && bytes[3] == 'A'
         && bytes[4] == 'O' && bytes[5] == 'F' && bytes[6] == 0u8 && bytes[7] == 1u8
 }
 
@@ -86,6 +107,8 @@ fn aof_disabled() -> Aof {
         auto_compact_min_bytes: 0,
         compact_requested: false,
         dirty: false,
+        in_tx: false,
+        tx_buf: std.bytes.Bytes.new(),
     }
 }
 
@@ -161,89 +184,384 @@ priv fn encode_put_i64(mut buf: std.bytes.Bytes, key: [u8], value: i64, abs_expi
 
 fn aof_put(mut aof: Aof, key: [u8], value: [u8], abs_expires_at_ms: i64) {
     if !aof_enabled(aof) { return }
-    encode_put(mut aof.pending, key, value, abs_expires_at_ms)
+    if aof.in_tx {
+        encode_put(mut aof.tx_buf, key, value, abs_expires_at_ms)
+    } else {
+        encode_put(mut aof.pending, key, value, abs_expires_at_ms)
+    }
 }
 
 fn aof_put_i64(mut aof: Aof, key: [u8], value: i64, abs_expires_at_ms: i64) {
     if !aof_enabled(aof) { return }
-    encode_put_i64(mut aof.pending, key, value, abs_expires_at_ms)
+    if aof.in_tx {
+        encode_put_i64(mut aof.tx_buf, key, value, abs_expires_at_ms)
+    } else {
+        encode_put_i64(mut aof.pending, key, value, abs_expires_at_ms)
+    }
+}
+
+priv fn encode_del(mut buf: std.bytes.Bytes, key: [u8]) {
+    let start = buf.len()
+    buf.push_u64_le(0u64)
+    buf.push_byte(TAG_DEL)
+    buf.push_u32_le(key.len().to_u32())
+    buf.push_bytes(key)
+    finish_record(mut buf, start)
 }
 
 fn aof_del(mut aof: Aof, key: [u8]) {
     if !aof_enabled(aof) { return }
-    let start = aof.pending.len()
-    aof.pending.push_u64_le(0u64)
-    aof.pending.push_byte(TAG_DEL)
-    aof.pending.push_u32_le(key.len().to_u32())
-    aof.pending.push_bytes(key)
-    finish_record(mut aof.pending, start)
+    if aof.in_tx {
+        encode_del(mut aof.tx_buf, key)
+    } else {
+        encode_del(mut aof.pending, key)
+    }
+}
+
+priv fn encode_expire(mut buf: std.bytes.Bytes, key: [u8], abs_expires_at_ms: i64) {
+    let start = buf.len()
+    buf.push_u64_le(0u64)
+    buf.push_byte(TAG_EXPIRE)
+    buf.push_u32_le(key.len().to_u32())
+    buf.push_u64_le(abs_expires_at_ms.to_u64())
+    buf.push_bytes(key)
+    finish_record(mut buf, start)
 }
 
 fn aof_expire(mut aof: Aof, key: [u8], abs_expires_at_ms: i64) {
     if !aof_enabled(aof) { return }
-    let start = aof.pending.len()
-    aof.pending.push_u64_le(0u64)
-    aof.pending.push_byte(TAG_EXPIRE)
-    aof.pending.push_u32_le(key.len().to_u32())
-    aof.pending.push_u64_le(abs_expires_at_ms.to_u64())
-    aof.pending.push_bytes(key)
-    finish_record(mut aof.pending, start)
+    if aof.in_tx {
+        encode_expire(mut aof.tx_buf, key, abs_expires_at_ms)
+    } else {
+        encode_expire(mut aof.pending, key, abs_expires_at_ms)
+    }
+}
+
+priv fn encode_persist(mut buf: std.bytes.Bytes, key: [u8]) {
+    let start = buf.len()
+    buf.push_u64_le(0u64)
+    buf.push_byte(TAG_PERSIST)
+    buf.push_u32_le(key.len().to_u32())
+    buf.push_bytes(key)
+    finish_record(mut buf, start)
 }
 
 fn aof_persist(mut aof: Aof, key: [u8]) {
     if !aof_enabled(aof) { return }
-    let start = aof.pending.len()
-    aof.pending.push_u64_le(0u64)
-    aof.pending.push_byte(TAG_PERSIST)
-    aof.pending.push_u32_le(key.len().to_u32())
-    aof.pending.push_bytes(key)
-    finish_record(mut aof.pending, start)
+    if aof.in_tx {
+        encode_persist(mut aof.tx_buf, key)
+    } else {
+        encode_persist(mut aof.pending, key)
+    }
+}
+
+priv fn encode_clear(mut buf: std.bytes.Bytes) {
+    let start = buf.len()
+    buf.push_u64_le(0u64)
+    buf.push_byte(TAG_CLEAR)
+    finish_record(mut buf, start)
 }
 
 fn aof_clear(mut aof: Aof) {
     if !aof_enabled(aof) { return }
-    let start = aof.pending.len()
-    aof.pending.push_u64_le(0u64)
-    aof.pending.push_byte(TAG_CLEAR)
-    finish_record(mut aof.pending, start)
+    if aof.in_tx {
+        encode_clear(mut aof.tx_buf)
+    } else {
+        encode_clear(mut aof.pending)
+    }
 }
 
-fn aof_mset(mut aof: Aof, bytes: [u8], spans: [Span]) {
+priv fn encode_rename(mut buf: std.bytes.Bytes, key: [u8], newkey: [u8]) {
+    let start = buf.len()
+    buf.push_u64_le(0u64)
+    buf.push_byte(TAG_RENAME)
+    buf.push_u32_le(key.len().to_u32())
+    buf.push_u32_le(newkey.len().to_u32())
+    buf.push_bytes(key)
+    buf.push_bytes(newkey)
+    finish_record(mut buf, start)
+}
+
+fn aof_rename(mut aof: Aof, key: [u8], newkey: [u8]) {
     if !aof_enabled(aof) { return }
-    let start = aof.pending.len()
+    if aof.in_tx {
+        encode_rename(mut aof.tx_buf, key, newkey)
+    } else {
+        encode_rename(mut aof.pending, key, newkey)
+    }
+}
+
+priv fn encode_mset(mut buf: std.bytes.Bytes, bytes: [u8], spans: [Span]) {
+    let start = buf.len()
     let pair_count = (spans.len() - 1) / 2
-    aof.pending.push_u64_le(0u64)
-    aof.pending.push_byte(TAG_MSET)
-    aof.pending.push_u32_le(pair_count.to_u32())
+    buf.push_u64_le(0u64)
+    buf.push_byte(TAG_MSET)
+    buf.push_u32_le(pair_count.to_u32())
     let i: u64 = 1
     while i < spans.len() {
         let key = arg(bytes, spans, i)
         let value = arg(bytes, spans, i + 1)
-        aof.pending.push_u32_le(key.len().to_u32())
-        aof.pending.push_u32_le(value.len().to_u32())
-        aof.pending.push_bytes(key)
-        aof.pending.push_bytes(value)
+        buf.push_u32_le(key.len().to_u32())
+        buf.push_u32_le(value.len().to_u32())
+        buf.push_bytes(key)
+        buf.push_bytes(value)
         i += 2
     }
-    finish_record(mut aof.pending, start)
+    finish_record(mut buf, start)
+}
+
+fn aof_mset(mut aof: Aof, bytes: [u8], spans: [Span]) {
+    if !aof_enabled(aof) { return }
+    if aof.in_tx {
+        encode_mset(mut aof.tx_buf, bytes, spans)
+    } else {
+        encode_mset(mut aof.pending, bytes, spans)
+    }
 }
 
 fn aof_mdel_begin(mut aof: Aof) -> u64 {
-    let start = aof.pending.len()
-    aof.pending.push_u64_le(0u64)
-    aof.pending.push_byte(TAG_MDEL)
-    aof.pending.push_u32_le(0u32)
-    start
+    if aof.in_tx {
+        let start = aof.tx_buf.len()
+        aof.tx_buf.push_u64_le(0u64)
+        aof.tx_buf.push_byte(TAG_MDEL)
+        aof.tx_buf.push_u32_le(0u32)
+        start
+    } else {
+        let start = aof.pending.len()
+        aof.pending.push_u64_le(0u64)
+        aof.pending.push_byte(TAG_MDEL)
+        aof.pending.push_u32_le(0u32)
+        start
+    }
 }
 
 fn aof_mdel_key(mut aof: Aof, key: [u8]) {
-    aof.pending.push_u32_le(key.len().to_u32())
-    aof.pending.push_bytes(key)
+    if aof.in_tx {
+        aof.tx_buf.push_u32_le(key.len().to_u32())
+        aof.tx_buf.push_bytes(key)
+    } else {
+        aof.pending.push_u32_le(key.len().to_u32())
+        aof.pending.push_bytes(key)
+    }
 }
 
 fn aof_mdel_finish(mut aof: Aof, start: u64, count: u64) {
-    aof.pending.put_u32_le(start + 9, count.to_u32())
+    if aof.in_tx {
+        aof.tx_buf.put_u32_le(start + 9, count.to_u32())
+        finish_record(mut aof.tx_buf, start)
+    } else {
+        aof.pending.put_u32_le(start + 9, count.to_u32())
+        finish_record(mut aof.pending, start)
+    }
+}
+
+priv fn encode_kv_tag(mut buf: std.bytes.Bytes, tag: u8, key: [u8], field: [u8], value: [u8]) {
+    let start = buf.len()
+    buf.push_u64_le(0u64)
+    buf.push_byte(tag)
+    buf.push_u32_le(key.len().to_u32())
+    buf.push_u32_le(field.len().to_u32())
+    buf.push_u32_le(value.len().to_u32())
+    buf.push_bytes(key)
+    buf.push_bytes(field)
+    buf.push_bytes(value)
+    finish_record(mut buf, start)
+}
+
+priv fn encode_k1_tag(mut buf: std.bytes.Bytes, tag: u8, key: [u8], arg1: [u8]) {
+    let start = buf.len()
+    buf.push_u64_le(0u64)
+    buf.push_byte(tag)
+    buf.push_u32_le(key.len().to_u32())
+    buf.push_u32_le(arg1.len().to_u32())
+    buf.push_bytes(key)
+    buf.push_bytes(arg1)
+    finish_record(mut buf, start)
+}
+
+priv fn encode_pop_tag(mut buf: std.bytes.Bytes, tag: u8, key: [u8], count: u64) {
+    let start = buf.len()
+    buf.push_u64_le(0u64)
+    buf.push_byte(tag)
+    buf.push_u32_le(key.len().to_u32())
+    buf.push_u64_le(count)
+    buf.push_bytes(key)
+    finish_record(mut buf, start)
+}
+
+priv fn encode_lset(mut buf: std.bytes.Bytes, key: [u8], idx: i64, elem: [u8]) {
+    let start = buf.len()
+    buf.push_u64_le(0u64)
+    buf.push_byte(TAG_LSET)
+    buf.push_u32_le(key.len().to_u32())
+    buf.push_u64_le(idx.to_u64())
+    buf.push_u32_le(elem.len().to_u32())
+    buf.push_bytes(key)
+    buf.push_bytes(elem)
+    finish_record(mut buf, start)
+}
+
+priv fn encode_ltrim(mut buf: std.bytes.Bytes, key: [u8], s: i64, t: i64) {
+    let start = buf.len()
+    buf.push_u64_le(0u64)
+    buf.push_byte(TAG_LTRIM)
+    buf.push_u32_le(key.len().to_u32())
+    buf.push_u64_le(s.to_u64())
+    buf.push_u64_le(t.to_u64())
+    buf.push_bytes(key)
+    finish_record(mut buf, start)
+}
+
+priv fn encode_lrem(mut buf: std.bytes.Bytes, key: [u8], rem_count: i64, elem: [u8]) {
+    let start = buf.len()
+    buf.push_u64_le(0u64)
+    buf.push_byte(TAG_LREM)
+    buf.push_u32_le(key.len().to_u32())
+    buf.push_u64_le(rem_count.to_u64())
+    buf.push_u32_le(elem.len().to_u32())
+    buf.push_bytes(key)
+    buf.push_bytes(elem)
+    finish_record(mut buf, start)
+}
+
+priv fn encode_lmove(mut buf: std.bytes.Bytes, src: [u8], dst: [u8], from_left: bool, to_left: bool) {
+    let start = buf.len()
+    buf.push_u64_le(0u64)
+    buf.push_byte(TAG_LMOVE)
+    let flags: u8 = (if from_left { 1u8 } else { 0u8 }) | (if to_left { 2u8 } else { 0u8 })
+    buf.push_byte(flags)
+    buf.push_u32_le(src.len().to_u32())
+    buf.push_u32_le(dst.len().to_u32())
+    buf.push_bytes(src)
+    buf.push_bytes(dst)
+    finish_record(mut buf, start)
+}
+
+priv fn encode_zadd(mut buf: std.bytes.Bytes, key: [u8], member: [u8], score: f64) {
+    let start = buf.len()
+    buf.push_u64_le(0u64)
+    buf.push_byte(TAG_ZADD)
+    buf.push_u32_le(key.len().to_u32())
+    buf.push_u32_le(member.len().to_u32())
+    buf.push_u64_le(std.f64.to_bits(score))
+    buf.push_bytes(key)
+    buf.push_bytes(member)
+    finish_record(mut buf, start)
+}
+
+fn aof_hset(mut aof: Aof, key: [u8], field: [u8], value: [u8]) {
+    if !aof_enabled(aof) { return }
+    if aof.in_tx { encode_kv_tag(mut aof.tx_buf, TAG_HSET, key, field, value) }
+    else { encode_kv_tag(mut aof.pending, TAG_HSET, key, field, value) }
+}
+
+fn aof_hdel(mut aof: Aof, key: [u8], field: [u8]) {
+    if !aof_enabled(aof) { return }
+    if aof.in_tx { encode_k1_tag(mut aof.tx_buf, TAG_HDEL, key, field) }
+    else { encode_k1_tag(mut aof.pending, TAG_HDEL, key, field) }
+}
+
+fn aof_lpush(mut aof: Aof, key: [u8], elem: [u8]) {
+    if !aof_enabled(aof) { return }
+    if aof.in_tx { encode_k1_tag(mut aof.tx_buf, TAG_LPUSH, key, elem) }
+    else { encode_k1_tag(mut aof.pending, TAG_LPUSH, key, elem) }
+}
+
+fn aof_rpush(mut aof: Aof, key: [u8], elem: [u8]) {
+    if !aof_enabled(aof) { return }
+    if aof.in_tx { encode_k1_tag(mut aof.tx_buf, TAG_RPUSH, key, elem) }
+    else { encode_k1_tag(mut aof.pending, TAG_RPUSH, key, elem) }
+}
+
+fn aof_lpop(mut aof: Aof, key: [u8], count: u64) {
+    if !aof_enabled(aof) { return }
+    if aof.in_tx { encode_pop_tag(mut aof.tx_buf, TAG_LPOP, key, count) }
+    else { encode_pop_tag(mut aof.pending, TAG_LPOP, key, count) }
+}
+
+fn aof_rpop(mut aof: Aof, key: [u8], count: u64) {
+    if !aof_enabled(aof) { return }
+    if aof.in_tx { encode_pop_tag(mut aof.tx_buf, TAG_RPOP, key, count) }
+    else { encode_pop_tag(mut aof.pending, TAG_RPOP, key, count) }
+}
+
+fn aof_lset(mut aof: Aof, key: [u8], idx: i64, elem: [u8]) {
+    if !aof_enabled(aof) { return }
+    if aof.in_tx { encode_lset(mut aof.tx_buf, key, idx, elem) }
+    else { encode_lset(mut aof.pending, key, idx, elem) }
+}
+
+fn aof_ltrim(mut aof: Aof, key: [u8], s: i64, t: i64) {
+    if !aof_enabled(aof) { return }
+    if aof.in_tx { encode_ltrim(mut aof.tx_buf, key, s, t) }
+    else { encode_ltrim(mut aof.pending, key, s, t) }
+}
+
+fn aof_lrem(mut aof: Aof, key: [u8], rem_count: i64, elem: [u8]) {
+    if !aof_enabled(aof) { return }
+    if aof.in_tx { encode_lrem(mut aof.tx_buf, key, rem_count, elem) }
+    else { encode_lrem(mut aof.pending, key, rem_count, elem) }
+}
+
+priv fn aof_lmove(mut aof: Aof, src: [u8], dst: [u8], from_left: bool, to_left: bool) {
+    if !aof_enabled(aof) { return }
+    if aof.in_tx { encode_lmove(mut aof.tx_buf, src, dst, from_left, to_left) }
+    else { encode_lmove(mut aof.pending, src, dst, from_left, to_left) }
+}
+
+fn aof_sadd(mut aof: Aof, key: [u8], member: [u8]) {
+    if !aof_enabled(aof) { return }
+    if aof.in_tx { encode_k1_tag(mut aof.tx_buf, TAG_SADD, key, member) }
+    else { encode_k1_tag(mut aof.pending, TAG_SADD, key, member) }
+}
+
+fn aof_srem(mut aof: Aof, key: [u8], member: [u8]) {
+    if !aof_enabled(aof) { return }
+    if aof.in_tx { encode_k1_tag(mut aof.tx_buf, TAG_SREM, key, member) }
+    else { encode_k1_tag(mut aof.pending, TAG_SREM, key, member) }
+}
+
+fn aof_zadd(mut aof: Aof, key: [u8], member: [u8], score: f64) {
+    if !aof_enabled(aof) { return }
+    if aof.in_tx { encode_zadd(mut aof.tx_buf, key, member, score) }
+    else { encode_zadd(mut aof.pending, key, member, score) }
+}
+
+fn aof_zrem(mut aof: Aof, key: [u8], member: [u8]) {
+    if !aof_enabled(aof) { return }
+    if aof.in_tx { encode_k1_tag(mut aof.tx_buf, TAG_ZREM, key, member) }
+    else { encode_k1_tag(mut aof.pending, TAG_ZREM, key, member) }
+}
+
+fn aof_tx_begin(mut aof: Aof) {
+    if !aof_enabled(aof) { return }
+    aof.tx_buf.clear()
+    aof.in_tx = true
+}
+
+fn aof_tx_commit(mut aof: Aof) {
+    if !aof.in_tx { return }
+    aof.in_tx = false
+    if aof.tx_buf.is_empty() { return }
+    if aof.tx_buf.len() + 1 > MAX_TX_RECORD_LEN {
+        let bs = aof.pending.len()
+        aof.pending.push_u64_le(0u64)
+        aof.pending.push_byte(TAG_TX_BEGIN)
+        finish_record(mut aof.pending, bs)
+        aof.pending.push_bytes(aof.tx_buf)
+        let es = aof.pending.len()
+        aof.pending.push_u64_le(0u64)
+        aof.pending.push_byte(TAG_TX_END)
+        finish_record(mut aof.pending, es)
+        aof.tx_buf.clear()
+        return
+    }
+    let start = aof.pending.len()
+    aof.pending.push_u64_le(0u64)
+    aof.pending.push_byte(TAG_TX)
+    aof.pending.push_bytes(aof.tx_buf)
     finish_record(mut aof.pending, start)
+    aof.tx_buf.clear()
 }
 
 priv fn mono_from_abs(mono_now_ms: i64, wall_now_ms: i64, abs_ms: i64) -> Option<i64> {
@@ -263,10 +581,261 @@ priv fn abs_from_mono(mono_now_ms: i64, wall_now_ms: i64, mono_deadline_ms: i64)
     } catch { std.Overflow {} => std.i64.MAX }
 }
 
+priv fn validate_inner_record(body: [u8]) fails { CorruptLog } {
+    let rec_len = body.len()
+    if rec_len == 0 { fail CorruptLog { reason: "malformed AOF record" } }
+    let tag = body[0]
+    if tag == TAG_PUT {
+        if rec_len < 18 { fail CorruptLog { reason: "malformed AOF record" } }
+        let key_len = std.bytes.load_u32_le(body, 1).to_u64()
+        let val_len = std.bytes.load_u32_le(body, 5).to_u64()
+        let has_exp = body[9]
+        if (has_exp != 0u8 && has_exp != 1u8) || rec_len != 18 + key_len + val_len {
+            fail CorruptLog { reason: "malformed AOF record" }
+        }
+    } else if tag == TAG_DEL || tag == TAG_PERSIST {
+        if rec_len < 5 { fail CorruptLog { reason: "malformed AOF record" } }
+        let key_len = std.bytes.load_u32_le(body, 1).to_u64()
+        if rec_len != 5 + key_len { fail CorruptLog { reason: "malformed AOF record" } }
+    } else if tag == TAG_EXPIRE {
+        if rec_len < 13 { fail CorruptLog { reason: "malformed AOF record" } }
+        let key_len = std.bytes.load_u32_le(body, 1).to_u64()
+        if rec_len != 13 + key_len { fail CorruptLog { reason: "malformed AOF record" } }
+    } else if tag == TAG_CLEAR {
+        if rec_len != 1 { fail CorruptLog { reason: "malformed AOF record" } }
+    } else if tag == TAG_RENAME {
+        if rec_len < 9 { fail CorruptLog { reason: "malformed AOF record" } }
+        let key_len = std.bytes.load_u32_le(body, 1).to_u64()
+        let new_len = std.bytes.load_u32_le(body, 5).to_u64()
+        if rec_len != 9 + key_len + new_len { fail CorruptLog { reason: "malformed AOF record" } }
+    } else if tag == TAG_MSET {
+        if rec_len < 5 { fail CorruptLog { reason: "malformed AOF record" } }
+        let pair_count = std.bytes.load_u32_le(body, 1).to_u64()
+        let pos: u64 = 5
+        for _ in 0..pair_count {
+            if rec_len - pos < 8 { fail CorruptLog { reason: "malformed AOF record" } }
+            let klen = std.bytes.load_u32_le(body, pos).to_u64()
+            let vlen = std.bytes.load_u32_le(body, pos + 4).to_u64()
+            pos += 8
+            if klen > rec_len - pos { fail CorruptLog { reason: "malformed AOF record" } }
+            pos += klen
+            if vlen > rec_len - pos { fail CorruptLog { reason: "malformed AOF record" } }
+            pos += vlen
+        }
+        if pos != rec_len { fail CorruptLog { reason: "malformed AOF record" } }
+    } else if tag == TAG_MDEL {
+        if rec_len < 5 { fail CorruptLog { reason: "malformed AOF record" } }
+        let key_count = std.bytes.load_u32_le(body, 1).to_u64()
+        let pos: u64 = 5
+        for _ in 0..key_count {
+            if rec_len - pos < 4 { fail CorruptLog { reason: "malformed AOF record" } }
+            let klen = std.bytes.load_u32_le(body, pos).to_u64()
+            pos += 4
+            if klen > rec_len - pos { fail CorruptLog { reason: "malformed AOF record" } }
+            pos += klen
+        }
+        if pos != rec_len { fail CorruptLog { reason: "malformed AOF record" } }
+    } else if tag == TAG_PUT_INT {
+        if rec_len < 22 { fail CorruptLog { reason: "malformed AOF record" } }
+        let key_len = std.bytes.load_u32_le(body, 1).to_u64()
+        let has_exp = body[5]
+        if (has_exp != 0u8 && has_exp != 1u8) || rec_len != 22 + key_len {
+            fail CorruptLog { reason: "malformed AOF record" }
+        }
+    } else if tag == TAG_HSET {
+        if rec_len < 13 { fail CorruptLog { reason: "malformed AOF record" } }
+        let kl = std.bytes.load_u32_le(body, 1).to_u64()
+        let fl = std.bytes.load_u32_le(body, 5).to_u64()
+        let vl = std.bytes.load_u32_le(body, 9).to_u64()
+        if rec_len != 13 + kl + fl + vl { fail CorruptLog { reason: "malformed AOF record" } }
+    } else if tag == TAG_HDEL || tag == TAG_LPUSH || tag == TAG_RPUSH || tag == TAG_SADD || tag == TAG_SREM || tag == TAG_ZREM {
+        if rec_len < 9 { fail CorruptLog { reason: "malformed AOF record" } }
+        let kl = std.bytes.load_u32_le(body, 1).to_u64()
+        let al = std.bytes.load_u32_le(body, 5).to_u64()
+        if rec_len != 9 + kl + al { fail CorruptLog { reason: "malformed AOF record" } }
+    } else if tag == TAG_LPOP || tag == TAG_RPOP {
+        if rec_len < 13 { fail CorruptLog { reason: "malformed AOF record" } }
+        let kl = std.bytes.load_u32_le(body, 1).to_u64()
+        if rec_len != 13 + kl { fail CorruptLog { reason: "malformed AOF record" } }
+    } else if tag == TAG_LSET || tag == TAG_LREM {
+        if rec_len < 17 { fail CorruptLog { reason: "malformed AOF record" } }
+        let kl = std.bytes.load_u32_le(body, 1).to_u64()
+        let el = std.bytes.load_u32_le(body, 13).to_u64()
+        if rec_len != 17 + kl + el { fail CorruptLog { reason: "malformed AOF record" } }
+    } else if tag == TAG_LTRIM {
+        if rec_len < 21 { fail CorruptLog { reason: "malformed AOF record" } }
+        let kl = std.bytes.load_u32_le(body, 1).to_u64()
+        if rec_len != 21 + kl { fail CorruptLog { reason: "malformed AOF record" } }
+    } else if tag == TAG_LMOVE {
+        if rec_len < 10 { fail CorruptLog { reason: "malformed AOF record" } }
+        let sl = std.bytes.load_u32_le(body, 2).to_u64()
+        let dl = std.bytes.load_u32_le(body, 6).to_u64()
+        if rec_len != 10 + sl + dl { fail CorruptLog { reason: "malformed AOF record" } }
+    } else if tag == TAG_ZADD {
+        if rec_len < 17 { fail CorruptLog { reason: "malformed AOF record" } }
+        let kl = std.bytes.load_u32_le(body, 1).to_u64()
+        let ml = std.bytes.load_u32_le(body, 5).to_u64()
+        if rec_len != 17 + kl + ml { fail CorruptLog { reason: "malformed AOF record" } }
+    } else {
+        fail CorruptLog { reason: "malformed AOF record" }
+    }
+}
+
+priv fn apply_inner_record(body: [u8], mut store: Store, mono_now_ms: i64, wall_now_ms: i64, expired_at: i64) fails { CorruptLog } {
+    validate_inner_record(body)?
+    let rec_len = body.len()
+    let tag = body[0]
+    if tag == TAG_PUT {
+        let key_len = std.bytes.load_u32_le(body, 1).to_u64()
+        let has_exp = body[9]
+        let abs_ms = std.bytes.load_u64_le(body, 10).to_i64()
+        let key = body[18..18 + key_len]
+        let value = body[18 + key_len..rec_len]
+        if has_exp == 1u8 {
+            let deadline = mono_from_abs(mono_now_ms, wall_now_ms, abs_ms) ?? expired_at
+            set(mut store, key, value, deadline, NO_EXPIRY)
+        } else {
+            set(mut store, key, value, NO_EXPIRY, NO_EXPIRY)
+        }
+    } else if tag == TAG_DEL {
+        let key_len = std.bytes.load_u32_le(body, 1).to_u64()
+        let _ = remove_key(mut store, body[5..5 + key_len])
+    } else if tag == TAG_EXPIRE {
+        let key_len = std.bytes.load_u32_le(body, 1).to_u64()
+        let abs_ms = std.bytes.load_u64_le(body, 5).to_i64()
+        let deadline = mono_from_abs(mono_now_ms, wall_now_ms, abs_ms) ?? expired_at
+        set_expiry_at(mut store, body[13..13 + key_len], deadline)
+    } else if tag == TAG_PERSIST {
+        let key_len = std.bytes.load_u32_le(body, 1).to_u64()
+        set_expiry_at(mut store, body[5..5 + key_len], NO_EXPIRY)
+    } else if tag == TAG_CLEAR {
+        clear(mut store)
+    } else if tag == TAG_RENAME {
+        let key_len = std.bytes.load_u32_le(body, 1).to_u64()
+        let key = body[9..9 + key_len]
+        let newkey = body[9 + key_len..rec_len]
+        let h_src = hash_key(store.sip_key, key)
+        if table_find_entry(store, key, h_src) is .Some(_) {
+            let _ = rename_key(mut store, key, newkey, false, NO_EXPIRY)
+        }
+    } else if tag == TAG_MSET {
+        let pair_count = std.bytes.load_u32_le(body, 1).to_u64()
+        let pos: u64 = 5
+        for _ in 0..pair_count {
+            let klen = std.bytes.load_u32_le(body, pos).to_u64()
+            let vlen = std.bytes.load_u32_le(body, pos + 4).to_u64()
+            pos += 8
+            let key = body[pos..pos + klen]
+            pos += klen
+            let value = body[pos..pos + vlen]
+            pos += vlen
+            set(mut store, key, value, NO_EXPIRY, NO_EXPIRY)
+        }
+    } else if tag == TAG_MDEL {
+        let key_count = std.bytes.load_u32_le(body, 1).to_u64()
+        let pos: u64 = 5
+        for _ in 0..key_count {
+            let klen = std.bytes.load_u32_le(body, pos).to_u64()
+            pos += 4
+            let _ = remove_key(mut store, body[pos..pos + klen])
+            pos += klen
+        }
+    } else if tag == TAG_PUT_INT {
+        let key_len = std.bytes.load_u32_le(body, 1).to_u64()
+        let has_exp = body[5]
+        let abs_ms = std.bytes.load_u64_le(body, 6).to_i64()
+        let val = std.bytes.load_u64_le(body, 14).to_i64()
+        let key = body[22..22 + key_len]
+        if has_exp == 1u8 {
+            let deadline = mono_from_abs(mono_now_ms, wall_now_ms, abs_ms) ?? expired_at
+            set_int(mut store, key, val, deadline, NO_EXPIRY)
+        } else {
+            set_int(mut store, key, val, NO_EXPIRY, NO_EXPIRY)
+        }
+    } else if tag == TAG_HSET {
+        let kl = std.bytes.load_u32_le(body, 1).to_u64()
+        let fl = std.bytes.load_u32_le(body, 5).to_u64()
+        let key = body[13..13 + kl]
+        let field = body[13 + kl..13 + kl + fl]
+        let value = body[13 + kl + fl..rec_len]
+        let _ = try { hash_set_field(mut store, key, field, value, NO_EXPIRY)? } catch { WrongType {} => fail CorruptLog { reason: "type mismatch in AOF" }, OutOfMemory {} => fail CorruptLog { reason: "arena limit in AOF" } }
+    } else if tag == TAG_HDEL {
+        let kl = std.bytes.load_u32_le(body, 1).to_u64()
+        let _ = try { hash_del_field(mut store, body[9..9 + kl], body[9 + kl..rec_len], NO_EXPIRY)? } catch { WrongType {} => fail CorruptLog { reason: "type mismatch in AOF" } }
+    } else if tag == TAG_LPUSH || tag == TAG_RPUSH {
+        let kl = std.bytes.load_u32_le(body, 1).to_u64()
+        let _ = try { list_push_one(mut store, body[9..9 + kl], body[9 + kl..rec_len], tag == TAG_LPUSH, NO_EXPIRY)? } catch { WrongType {} => fail CorruptLog { reason: "type mismatch in AOF" }, OutOfMemory {} => fail CorruptLog { reason: "arena limit in AOF" } }
+    } else if tag == TAG_LPOP || tag == TAG_RPOP {
+        let kl = std.bytes.load_u32_le(body, 1).to_u64()
+        let n = std.bytes.load_u64_le(body, 5)
+        let key = body[13..13 + kl]
+        for _ in 0..n {
+            let popped = try { list_pop_one(mut store, key, tag == TAG_LPOP, NO_EXPIRY)? } catch { WrongType {} => fail CorruptLog { reason: "type mismatch in AOF" } }
+            if popped is .None { break }
+        }
+    } else if tag == TAG_LSET {
+        let kl = std.bytes.load_u32_le(body, 1).to_u64()
+        let idx = std.bytes.load_u64_le(body, 5).to_i64()
+        let _ = try { list_apply_set(mut store, body[17..17 + kl], idx, body[17 + kl..rec_len], NO_EXPIRY)? } catch { WrongType {} => fail CorruptLog { reason: "type mismatch in AOF" }, OutOfMemory {} => fail CorruptLog { reason: "arena limit in AOF" } }
+    } else if tag == TAG_LTRIM {
+        let kl = std.bytes.load_u32_le(body, 1).to_u64()
+        let s = std.bytes.load_u64_le(body, 5).to_i64()
+        let t = std.bytes.load_u64_le(body, 13).to_i64()
+        try { list_apply_trim(mut store, body[21..21 + kl], s, t, NO_EXPIRY)? } catch { WrongType {} => fail CorruptLog { reason: "type mismatch in AOF" } }
+    } else if tag == TAG_LREM {
+        let kl = std.bytes.load_u32_le(body, 1).to_u64()
+        let rc = std.bytes.load_u64_le(body, 5).to_i64()
+        let _ = try { list_apply_rem(mut store, body[17..17 + kl], rc, body[17 + kl..rec_len], NO_EXPIRY)? } catch { WrongType {} => fail CorruptLog { reason: "type mismatch in AOF" } }
+    } else if tag == TAG_LMOVE {
+        let flags = body[1]
+        let sl = std.bytes.load_u32_le(body, 2).to_u64()
+        let _ = try { list_apply_move(mut store, body[10..10 + sl], body[10 + sl..rec_len], (flags & 1u8) != 0u8, (flags & 2u8) != 0u8, NO_EXPIRY)? } catch { WrongType {} => fail CorruptLog { reason: "type mismatch in AOF" }, OutOfMemory {} => fail CorruptLog { reason: "arena limit in AOF" } }
+    } else if tag == TAG_SADD {
+        let kl = std.bytes.load_u32_le(body, 1).to_u64()
+        let _ = try { set_add_member(mut store, body[9..9 + kl], body[9 + kl..rec_len], NO_EXPIRY)? } catch { WrongType {} => fail CorruptLog { reason: "type mismatch in AOF" }, OutOfMemory {} => fail CorruptLog { reason: "arena limit in AOF" } }
+    } else if tag == TAG_SREM {
+        let kl = std.bytes.load_u32_le(body, 1).to_u64()
+        let _ = try { set_rem_member(mut store, body[9..9 + kl], body[9 + kl..rec_len], NO_EXPIRY)? } catch { WrongType {} => fail CorruptLog { reason: "type mismatch in AOF" } }
+    } else if tag == TAG_ZADD {
+        let kl = std.bytes.load_u32_le(body, 1).to_u64()
+        let ml = std.bytes.load_u32_le(body, 5).to_u64()
+        let sc = std.f64.from_bits(std.bytes.load_u64_le(body, 9))
+        let _ = try { zset_add_member(mut store, body[17..17 + kl], body[17 + kl..17 + kl + ml], sc, ZAddFlags {}, NO_EXPIRY)? } catch { WrongType {} => fail CorruptLog { reason: "type mismatch in AOF" }, OutOfMemory {} => fail CorruptLog { reason: "arena limit in AOF" } }
+    } else if tag == TAG_ZREM {
+        let kl = std.bytes.load_u32_le(body, 1).to_u64()
+        let _ = try { zset_rem_member(mut store, body[9..9 + kl], body[9 + kl..rec_len], NO_EXPIRY)? } catch { WrongType {} => fail CorruptLog { reason: "type mismatch in AOF" } }
+    } else {
+        fail CorruptLog { reason: "malformed AOF record" }
+    }
+}
+
+priv fn validate_tx_stream(stream: [u8]) fails { CorruptLog } {
+    let pos: u64 = 0
+    while pos < stream.len() {
+        if stream.len() - pos < 8 { fail CorruptLog { reason: "malformed AOF transaction" } }
+        let raw_len = std.bytes.load_u32_le(stream, pos)
+        let expected_crc = std.bytes.load_u32_le(stream, pos + 4)
+        let rec_len = (raw_len & LEN_MASK).to_u64()
+        let rec_tag = (raw_len >> LEN_TAG_SHIFT) & 0x3ffu32
+        if rec_len == 0 || rec_len > MAX_RECORD_LEN || rec_tag != len_tag(rec_len.to_u32()) {
+            fail CorruptLog { reason: "invalid AOF record length" }
+        }
+        if rec_len > stream.len() - pos - 8 {
+            fail CorruptLog { reason: "malformed AOF transaction" }
+        }
+        let body = stream[pos + 8..pos + 8 + rec_len]
+        if std.hash.crc32c(body) != expected_crc {
+            fail CorruptLog { reason: "corrupt AOF record checksum" }
+        }
+        validate_inner_record(body)?
+        pos += 8 + rec_len
+    }
+}
+
 fn replay_aof(bytes: [u8], mut store: Store, mono_now_ms: i64, wall_now_ms: i64) -> u64 fails { CorruptLog } {
     if bytes.len() == 0 { return 0 }
     if bytes.len() < 8 {
-        let hdr: [u8; 8] = ['M', 'R', 'W', 'A', 'O', 'F', 0u8, 1u8]
+        let hdr: [u8; 8] = ['X', '2', 'B', 'A', 'O', 'F', 0u8, 1u8]
         let all_zero = true
         let is_prefix = true
         for i in 0..bytes.len() {
@@ -293,7 +862,7 @@ fn replay_aof(bytes: [u8], mut store: Store, mono_now_ms: i64, wall_now_ms: i64)
         }
         let rec_len = (raw_len & LEN_MASK).to_u64()
         let rec_tag = (raw_len >> LEN_TAG_SHIFT) & 0x3ffu32
-        if rec_len == 0 || rec_len > MAX_RECORD_LEN || rec_tag != len_tag(rec_len.to_u32()) {
+        if rec_len == 0 || rec_len > MAX_TX_RECORD_LEN || rec_tag != len_tag(rec_len.to_u32()) {
             fail CorruptLog { reason: "invalid AOF record length" }
         }
         // Only treat a record as truncated at EOF after its length tag checks out.
@@ -304,117 +873,74 @@ fn replay_aof(bytes: [u8], mut store: Store, mono_now_ms: i64, wall_now_ms: i64)
         if std.hash.crc32c(body) != expected_crc {
             fail CorruptLog { reason: "corrupt AOF record checksum" }
         }
-        let tag = body[0]
-        if tag == TAG_PUT {
-            if rec_len < 18 { fail CorruptLog { reason: "malformed AOF record" } }
-            let key_len = std.bytes.load_u32_le(body, 1).to_u64()
-            let val_len = std.bytes.load_u32_le(body, 5).to_u64()
-            let has_exp = body[9]
-            let abs_ms = std.bytes.load_u64_le(body, 10).to_i64()
-            if (has_exp != 0u8 && has_exp != 1u8) || rec_len != 18 + key_len + val_len {
-                fail CorruptLog { reason: "malformed AOF record" }
+        if body[0] == TAG_TX {
+            let stream = body[1..rec_len]
+            validate_tx_stream(stream)?
+            let pos: u64 = 0
+            while pos < stream.len() {
+                let inner_raw = std.bytes.load_u32_le(stream, pos)
+                let inner_len = (inner_raw & LEN_MASK).to_u64()
+                apply_inner_record(stream[pos + 8..pos + 8 + inner_len], mut store, mono_now_ms, wall_now_ms, expired_at)?
+                pos += 8 + inner_len
             }
-            let key = body[18..18 + key_len]
-            let value = body[18 + key_len..rec_len]
-            if has_exp == 1u8 {
-                let deadline = mono_from_abs(mono_now_ms, wall_now_ms, abs_ms) ?? expired_at
-                set(mut store, key, value, deadline, mono_now_ms)
-            } else {
-                set(mut store, key, value, NO_EXPIRY, mono_now_ms)
+        } else if body[0] == TAG_TX_BEGIN {
+            if rec_len != 1 {
+                fail CorruptLog { reason: "malformed AOF transaction marker" }
             }
-        } else if tag == TAG_DEL {
-            if rec_len < 5 { fail CorruptLog { reason: "malformed AOF record" } }
-            let key_len = std.bytes.load_u32_le(body, 1).to_u64()
-            if rec_len != 5 + key_len {
-                fail CorruptLog { reason: "malformed AOF record" }
+            let scan = body_end
+            let closed = false
+            let end_offset: u64 = 0
+            while scan < bytes.len() {
+                if bytes.len() - scan < 8 { break }
+                let s_raw = std.bytes.load_u32_le(bytes, scan)
+                let s_crc = std.bytes.load_u32_le(bytes, scan + 4)
+                if s_raw == 0u32 {
+                    let all_zero = for i in scan..bytes.len() {
+                        if bytes[i] != 0u8 { break false }
+                    } else { true }
+                    if all_zero { break }
+                    fail CorruptLog { reason: "invalid AOF record length" }
+                }
+                let s_len = (s_raw & LEN_MASK).to_u64()
+                let s_tag = (s_raw >> LEN_TAG_SHIFT) & 0x3ffu32
+                if s_len == 0 || s_len > MAX_RECORD_LEN || s_tag != len_tag(s_len.to_u32()) {
+                    fail CorruptLog { reason: "invalid AOF record length" }
+                }
+                if s_len > bytes.len() - scan - 8 { break }
+                let s_body = bytes[scan + 8..scan + 8 + s_len]
+                if std.hash.crc32c(s_body) != s_crc {
+                    fail CorruptLog { reason: "corrupt AOF record checksum" }
+                }
+                if s_body[0] == TAG_TX_END {
+                    if s_len != 1 {
+                        fail CorruptLog { reason: "malformed AOF transaction marker" }
+                    }
+                    closed = true
+                    end_offset = scan + 8 + s_len
+                    break
+                }
+                if s_body[0] == TAG_TX || s_body[0] == TAG_TX_BEGIN {
+                    fail CorruptLog { reason: "nested AOF transaction" }
+                }
+                validate_inner_record(s_body)?
+                scan += 8 + s_len
             }
-            let key = body[5..5 + key_len]
-            let _ = remove_key(mut store, key)
-        } else if tag == TAG_EXPIRE {
-            if rec_len < 13 { fail CorruptLog { reason: "malformed AOF record" } }
-            let key_len = std.bytes.load_u32_le(body, 1).to_u64()
-            let abs_ms = std.bytes.load_u64_le(body, 5).to_i64()
-            if rec_len != 13 + key_len {
-                fail CorruptLog { reason: "malformed AOF record" }
+            if !closed { break }
+            let pos = body_end
+            while pos < end_offset - 9 {
+                let inner_raw = std.bytes.load_u32_le(bytes, pos)
+                let inner_len = (inner_raw & LEN_MASK).to_u64()
+                apply_inner_record(bytes[pos + 8..pos + 8 + inner_len], mut store, mono_now_ms, wall_now_ms, expired_at)?
+                pos += 8 + inner_len
             }
-            let key = body[13..13 + key_len]
-            let deadline = mono_from_abs(mono_now_ms, wall_now_ms, abs_ms) ?? expired_at
-            set_expiry_at(mut store, key, deadline)
-        } else if tag == TAG_PERSIST {
-            if rec_len < 5 { fail CorruptLog { reason: "malformed AOF record" } }
-            let key_len = std.bytes.load_u32_le(body, 1).to_u64()
-            if rec_len != 5 + key_len {
-                fail CorruptLog { reason: "malformed AOF record" }
-            }
-            let key = body[5..5 + key_len]
-            set_expiry_at(mut store, key, NO_EXPIRY)
-        } else if tag == TAG_CLEAR {
-            if rec_len != 1 { fail CorruptLog { reason: "malformed AOF record" } }
-            clear(mut store)
-        } else if tag == TAG_MSET {
-            if rec_len < 5 { fail CorruptLog { reason: "malformed AOF record" } }
-            let pair_count = std.bytes.load_u32_le(body, 1).to_u64()
-            let pos: u64 = 5
-            for _ in 0..pair_count {
-                if rec_len - pos < 8 { fail CorruptLog { reason: "malformed AOF record" } }
-                let klen = std.bytes.load_u32_le(body, pos).to_u64()
-                let vlen = std.bytes.load_u32_le(body, pos + 4).to_u64()
-                pos += 8
-                if klen > rec_len - pos { fail CorruptLog { reason: "malformed AOF record" } }
-                pos += klen
-                if vlen > rec_len - pos { fail CorruptLog { reason: "malformed AOF record" } }
-                pos += vlen
-            }
-            if pos != rec_len { fail CorruptLog { reason: "malformed AOF record" } }
-            pos = 5
-            for _ in 0..pair_count {
-                let klen = std.bytes.load_u32_le(body, pos).to_u64()
-                let vlen = std.bytes.load_u32_le(body, pos + 4).to_u64()
-                pos += 8
-                let key = body[pos..pos + klen]
-                pos += klen
-                let value = body[pos..pos + vlen]
-                pos += vlen
-                set(mut store, key, value, NO_EXPIRY, mono_now_ms)
-            }
-        } else if tag == TAG_MDEL {
-            if rec_len < 5 { fail CorruptLog { reason: "malformed AOF record" } }
-            let key_count = std.bytes.load_u32_le(body, 1).to_u64()
-            let pos: u64 = 5
-            for _ in 0..key_count {
-                if rec_len - pos < 4 { fail CorruptLog { reason: "malformed AOF record" } }
-                let klen = std.bytes.load_u32_le(body, pos).to_u64()
-                pos += 4
-                if klen > rec_len - pos { fail CorruptLog { reason: "malformed AOF record" } }
-                pos += klen
-            }
-            if pos != rec_len { fail CorruptLog { reason: "malformed AOF record" } }
-            pos = 5
-            for _ in 0..key_count {
-                let klen = std.bytes.load_u32_le(body, pos).to_u64()
-                pos += 4
-                let key = body[pos..pos + klen]
-                pos += klen
-                let _ = remove_key(mut store, key)
-            }
-        } else if tag == TAG_PUT_INT {
-            if rec_len < 22 { fail CorruptLog { reason: "malformed AOF record" } }
-            let key_len = std.bytes.load_u32_le(body, 1).to_u64()
-            let has_exp = body[5]
-            let abs_ms = std.bytes.load_u64_le(body, 6).to_i64()
-            let val = std.bytes.load_u64_le(body, 14).to_i64()
-            if (has_exp != 0u8 && has_exp != 1u8) || rec_len != 22 + key_len {
-                fail CorruptLog { reason: "malformed AOF record" }
-            }
-            let key = body[22..22 + key_len]
-            if has_exp == 1u8 {
-                let deadline = mono_from_abs(mono_now_ms, wall_now_ms, abs_ms) ?? expired_at
-                set_int(mut store, key, val, deadline, mono_now_ms)
-            } else {
-                set_int(mut store, key, val, NO_EXPIRY, mono_now_ms)
-            }
+            body_end = end_offset
+        } else if body[0] == TAG_TX_END {
+            fail CorruptLog { reason: "unexpected AOF transaction end" }
         } else {
-            fail CorruptLog { reason: "malformed AOF record" }
+            if rec_len > MAX_RECORD_LEN {
+                fail CorruptLog { reason: "invalid AOF record length" }
+            }
+            apply_inner_record(body, mut store, mono_now_ms, wall_now_ms, expired_at)?
         }
         offset = body_end
     }
@@ -466,6 +992,8 @@ fn aof_open(
         auto_compact_min_bytes,
         compact_requested: false,
         dirty: false,
+        in_tx: false,
+        tx_buf: std.bytes.Bytes.new(),
     }
 }
 
@@ -473,11 +1001,18 @@ fn aof_flush(mut aof: Aof, now_ms: i64) needs { std.sys.Fs } fails { AofError } 
     if aof.pending.is_empty() { return }
     if aof.fd is .Some(fd) {
         try { std.sys.Fs.write_all(fd, aof.pending)? } catch {
-            err => fail AofError { message: err.kind.message() },
+            err => {
+                // Drop the buffered slice so defer aof_close never re-writes a partial write.
+                aof.pending.clear()
+                aof.dirty = false
+                fail AofError { message: err.kind.message() }
+            },
         }
         aof.file_bytes += aof.pending.len()
         aof.pending.clear()
-        aof.dirty = true
+        if !(aof.sync is .No) {
+            aof.dirty = true
+        }
         if aof.sync is .Always || (aof.sync is .EverySec && now_ms >= aof.last_sync_ms + SYNC_INTERVAL_MS) {
             try { std.sys.Fs.sync(fd, .Ordered)? } catch {
                 err => fail AofError { message: err.kind.message() },
@@ -537,10 +1072,81 @@ priv fn write_compacted_aof(
         let entry = store.entries[i]
         if expired(entry, mono_now_ms) { continue }
         let abs_exp = abs_from_mono(mono_now_ms, wall_now_ms, entry.expires_at_ms)
-        if entry_is_int(store, i) {
-            encode_put_i64(mut buf, entry_key(store, i), entry_int(store, i), abs_exp)
-        } else {
-            encode_put(mut buf, entry_key(store, i), entry_bytes_val(store, i), abs_exp)
+        let key = entry_key(store, i)
+        let k = entry.meta.kind()
+        if k is .StrInt {
+            encode_put_i64(mut buf, key, entry_int(store, i), abs_exp)
+        } else if k is .StrBytes {
+            encode_put(mut buf, key, entry_bytes_val(store, i), abs_exp)
+        } else if k is .HashPacked {
+            let packed = pool_slice(store.pool, ref_from_word(entry.val_word))
+            let n = hash_packed_count(packed)
+            let pos: u64 = 2
+            for _ in 0..n {
+                let flen = std.bytes.load_u16_le(packed, pos).to_u64()
+                let vlen = std.bytes.load_u16_le(packed, pos + 2).to_u64()
+                let fs = pos + 4
+                let vs = fs + flen
+                let nx = vs + vlen
+                encode_kv_tag(mut buf, TAG_HSET, key, packed[fs..vs], packed[vs..nx])
+                if buf.len() >= 32768 {
+                    std.sys.Fs.write_all(tmp_fd, buf)?
+                    written += buf.len()
+                    buf.clear()
+                }
+                pos = nx
+            }
+            if abs_exp != NO_EXPIRY { encode_expire(mut buf, key, abs_exp) }
+        } else if k is .Hash {
+            let h = store.hashes[entry.val_word]
+            for fe in h.fields {
+                let fb = h.data[fe.f_off.to_u64()..fe.f_off.to_u64() + fe.f_len.to_u64()]
+                let vb = h.data[fe.v_off.to_u64()..fe.v_off.to_u64() + fe.v_len.to_u64()]
+                encode_kv_tag(mut buf, TAG_HSET, key, fb, vb)
+                if buf.len() >= 32768 {
+                    std.sys.Fs.write_all(tmp_fd, buf)?
+                    written += buf.len()
+                    buf.clear()
+                }
+            }
+            if abs_exp != NO_EXPIRY { encode_expire(mut buf, key, abs_exp) }
+        } else if k is .List {
+            let l = store.lists[entry.val_word]
+            for li in 0..list_val_len(l) {
+                if list_val_get(l, li) is .Some(elem) {
+                    encode_k1_tag(mut buf, TAG_RPUSH, key, elem)
+                    if buf.len() >= 32768 {
+                        std.sys.Fs.write_all(tmp_fd, buf)?
+                        written += buf.len()
+                        buf.clear()
+                    }
+                }
+            }
+            if abs_exp != NO_EXPIRY { encode_expire(mut buf, key, abs_exp) }
+        } else if k is .Set {
+            let s = store.sets[entry.val_word]
+            let tmp = std.bytes.Bytes.with_capacity(24)
+            for si in 0..set_val_len(s) {
+                encode_k1_tag(mut buf, TAG_SADD, key, set_val_member_at(s, si, mut tmp))
+                if buf.len() >= 32768 {
+                    std.sys.Fs.write_all(tmp_fd, buf)?
+                    written += buf.len()
+                    buf.clear()
+                }
+            }
+            if abs_exp != NO_EXPIRY { encode_expire(mut buf, key, abs_exp) }
+        } else if k is .ZSet {
+            let z = store.zsets[entry.val_word]
+            for zi in 0..zset_val_len(z) {
+                let m = z.members[zi]
+                encode_zadd(mut buf, key, zmember_bytes(z, zi), m.score)
+                if buf.len() >= 32768 {
+                    std.sys.Fs.write_all(tmp_fd, buf)?
+                    written += buf.len()
+                    buf.clear()
+                }
+            }
+            if abs_exp != NO_EXPIRY { encode_expire(mut buf, key, abs_exp) }
         }
         if buf.len() >= 65536 {
             std.sys.Fs.write_all(tmp_fd, buf)?
@@ -587,6 +1193,8 @@ fn aof_compact(mut aof: Aof, mut store: Store, mono_now_ms: i64, wall_now_ms: i6
         .None => (),
     }
     aof.pending.clear()
+    aof.tx_buf.clear()
+    aof.in_tx = false
     aof.file_bytes = written
     aof.base_bytes = written
     aof.dirty = false
@@ -609,11 +1217,17 @@ fn aof_finish(mut aof: Aof) needs { std.sys.Fs } fails { AofError } {
     if aof.fd is .Some(fd) {
         if !aof.pending.is_empty() {
             try { std.sys.Fs.write_all(fd, aof.pending)? } catch {
-                err => fail AofError { message: err.kind.message() },
+                err => {
+                    aof.pending.clear()
+                    aof.dirty = false
+                    fail AofError { message: err.kind.message() }
+                },
             }
             aof.file_bytes += aof.pending.len()
             aof.pending.clear()
-            aof.dirty = true
+            if !(aof.sync is .No) {
+                aof.dirty = true
+            }
         }
         if aof.dirty && !(aof.sync is .No) {
             try { std.sys.Fs.sync(fd, .Ordered)? } catch {
@@ -645,7 +1259,7 @@ test "AOF preserves binary data, updates, and absolute expiry across restarts" {
     provide { std.sys.MemFs() } {
         let store = Store {}
         {
-            let aof = aof_open("marrow.aof", .Always, 0, mut store, 100, 1000)?
+            let aof = aof_open("x2b.aof", .Always, 0, mut store, 100, 1000)?
             defer aof_close(move aof)
             let bin_key: Vec<u8> = [0u8, 'k', 255u8]
             let bin_val: Vec<u8> = ['v', 0u8, '\r', '\n']
@@ -660,7 +1274,7 @@ test "AOF preserves binary data, updates, and absolute expiry across restarts" {
         }
 
         let reopened = Store {}
-        let aof2 = aof_open("marrow.aof", .Always, 0, mut reopened, 500, 1300)?
+        let aof2 = aof_open("x2b.aof", .Always, 0, mut reopened, 500, 1300)?
         defer aof_close(move aof2)
         let bin_key: Vec<u8> = [0u8, 'k', 255u8]
         let bin_val: Vec<u8> = ['v', 0u8, '\r', '\n']
@@ -745,7 +1359,7 @@ test "AOF rejects mid-file corruption and bad headers" {
         assert rejected_short
 
         let hdr_prefix = std.bytes.Bytes.new()
-        hdr_prefix.push_str("MRW")
+        hdr_prefix.push_str("X2B")
         let s_pfx = Store {}
         assert replay_aof(hdr_prefix, mut s_pfx, 0, 1000)? == 0
 
@@ -1135,5 +1749,324 @@ test "AOF survives simulated power loss at every write, sync, and compaction edg
             assert lookup(mut rec, "k2", 4) is .Some(_)
             assert lookup(mut rec, "k3", 4) is .Some(_)
         }
+    }
+}
+
+test "AOF replays TAG_TX atomically across truncation, inner corruption, and RENAME" {
+    provide { std.sys.MemFs() } {
+        let store = Store {}
+        let base_len: u64 = 0
+        {
+            let aof = aof_open("tx.aof", .Always, 0, mut store, 0, 1000)?
+            defer aof_close(move aof)
+            aof_put(mut aof, "base", "0", NO_EXPIRY)
+            aof_flush(mut aof, 0)?
+            let b = std.bytes.Bytes.new()
+            std.sys.Fs.read_into("tx.aof", mut b)?
+            base_len = b.len()
+
+            aof_tx_begin(mut aof)
+            aof_put(mut aof, "t1", "one", NO_EXPIRY)
+            aof_put_i64(mut aof, "t2", 42, 5000)
+            aof_rename(mut aof, "t2", "t2r")
+            aof_tx_commit(mut aof)
+            aof_flush(mut aof, 1)?
+        }
+
+        let full = std.bytes.Bytes.new()
+        std.sys.Fs.read_into("tx.aof", mut full)?
+        assert full.len() > base_len
+
+        // Truncating any byte of TAG_TX rolls back the entire transaction.
+        for cut in base_len + 1..full.len() {
+            std.sys.Fs.write("tx_cut.aof", full.view_range(0, cut).to_vec())?
+            let rs = Store {}
+            let ra = aof_open("tx_cut.aof", .Always, 0, mut rs, 2, 1002)?
+            aof_close(move ra)
+            assert lookup(mut rs, "base", 2) is .Some(_)
+            assert lookup(mut rs, "t1", 2) is .None
+            assert lookup(mut rs, "t2", 2) is .None
+            assert lookup(mut rs, "t2r", 2) is .None
+        }
+
+        // Complete TAG_TX applies all records including RENAME preserving int + expiry.
+        let ok_s = Store {}
+        let ok_a = aof_open("tx.aof", .Always, 0, mut ok_s, 2, 1002)?
+        aof_close(move ok_a)
+        assert lookup(mut ok_s, "t1", 2) is .Some(_)
+        assert lookup(mut ok_s, "t2", 2) is .None
+        let .Some(ridx) = lookup(mut ok_s, "t2r", 2) else { assert false; return }
+        assert entry_is_int(ok_s, ridx) && entry_int(ok_s, ridx) == 42
+        assert pttl(mut ok_s, "t2r", 2) == 3998
+
+        // Corrupt inner record inside valid outer CRC32C must fail atomically.
+        let bad = std.bytes.Bytes.new()
+        bad.push_bytes(full.view_range(0, base_len))
+        let inner = full.view_range(base_len + 9, full.len()).to_vec()
+        inner[inner.len() - 1] = inner[inner.len() - 1] ^ 1u8
+        let tx_start = bad.len()
+        bad.push_u64_le(0u64)
+        bad.push_byte(TAG_TX)
+        bad.push_bytes(inner)
+        finish_record(mut bad, tx_start)
+        let bad_s = Store {}
+        let rejected = try {
+            let _ = replay_aof(bad, mut bad_s, 2, 1002)?
+            false
+        } catch { CorruptLog { .. } => true }
+        assert rejected
+        assert lookup(mut bad_s, "t1", 2) is .None
+        assert lookup(mut bad_s, "t2r", 2) is .None
+    }
+}
+
+priv layer TxCrashTarget: std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        let s = Store {}
+        let aof = try { aof_open("tx_crash.aof", .Always, 0, mut s, 0, 1000)? } catch {
+            CorruptLog { reason } => fail std.sys.IoError { kind: .Invalid, path: reason },
+            err => fail err,
+        }
+        defer aof_close(move aof)
+        aof_put(mut aof, "init", "ok", NO_EXPIRY)
+        try { aof_flush(mut aof, 0)? } catch {
+            AofError { message } => fail std.sys.IoError { kind: .Other(std.sim.CUT_ERRNO), path: message },
+        }
+    }
+
+    fn run() fails { std.sys.IoError } {
+        let s = Store {}
+        let aof = try { aof_open("tx_crash.aof", .Always, 0, mut s, 1, 1001)? } catch {
+            CorruptLog { reason } => fail std.sys.IoError { kind: .Invalid, path: reason },
+            err => fail err,
+        }
+        defer aof_close(move aof)
+        aof_tx_begin(mut aof)
+        aof_put(mut aof, "a", "1", NO_EXPIRY)
+        aof_put(mut aof, "b", "2", NO_EXPIRY)
+        aof_tx_commit(mut aof)
+        try { aof_flush(mut aof, 1)? } catch {
+            AofError { message } => fail std.sys.IoError { kind: .Other(std.sim.CUT_ERRNO), path: message },
+        }
+    }
+
+    fn verify() -> bool fails { std.sys.IoError } {
+        let s = Store {}
+        let ok = try {
+            let aof = aof_open("tx_crash.aof", .Always, 0, mut s, 2, 1002)?
+            aof_close(move aof)
+            true
+        } catch {
+            CorruptLog { .. } => false,
+            std.sys.IoError { .. } => false,
+        }
+        if !ok { return false }
+        let init_ok = lookup(mut s, "init", 2) is .Some(_)
+        let has_a = lookup(mut s, "a", 2) is .Some(_)
+        let has_b = lookup(mut s, "b", 2) is .Some(_)
+        init_ok && (has_a == has_b)
+    }
+}
+
+test "AOF multi-key MULTI/EXEC transaction survives simulated power loss atomically" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, TxCrashTarget } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.passed()
+        assert sweep.baseline()
+        assert sweep.edges() > 0
+    }
+}
+
+test "AOF replay handles mid-replay expiry, large transactions, WRONGTYPE isolation, and sync=no dirty state" {
+    provide { std.sys.MemFs() } {
+        // Scenario A: HSET f, PEXPIRE past, HSET g, PERSIST -> {f, g}
+        // Scenario B: RPUSH a, PEXPIRE past, RPUSH b -> absent after replay
+        let log_ab = std.bytes.Bytes.new()
+        push_header(mut log_ab)
+        encode_kv_tag(mut log_ab, TAG_HSET, "ha", "f", "1")
+        encode_expire(mut log_ab, "ha", 500)
+        encode_kv_tag(mut log_ab, TAG_HSET, "ha", "g", "2")
+        encode_persist(mut log_ab, "ha")
+        encode_k1_tag(mut log_ab, TAG_RPUSH, "lb", "a")
+        encode_expire(mut log_ab, "lb", 500)
+        encode_k1_tag(mut log_ab, TAG_RPUSH, "lb", "b")
+        let s_ab = Store {}
+        let _ = replay_aof(log_ab, mut s_ab, 100, 1000)?
+        let .Some(ha_idx) = lookup(mut s_ab, "ha", 100) else { assert false }
+        assert hash_len_at(s_ab, ha_idx) == 2
+        assert lookup(mut s_ab, "lb", 100) is .None
+
+        // Scenario C: runtime expiry + recreate -> only [b] with no TTL
+        let s_c = Store {}
+        {
+            let aof = aof_open("sc_c.aof", .Always, 0, mut s_c, 100, 1000)?
+            defer aof_close(move aof)
+            let sess = Session {}
+            let ps = PubSub {}
+            let ctrl = ServerControl {}
+            let out = std.bytes.Bytes.new()
+            let buf = std.bytes.Bytes.new()
+            buf.push_str("RPUSHlca")
+            execute(mut s_c, mut sess, mut aof, mut ps, buf, [Span { start: 0, end: 5 }, Span { start: 5, end: 7 }, Span { start: 7, end: 8 }], 100, 900, ServerStats {}, mut ctrl, mut out)
+            buf.clear()
+            buf.push_str("PEXPIRElc50")
+            execute(mut s_c, mut sess, mut aof, mut ps, buf, [Span { start: 0, end: 7 }, Span { start: 7, end: 9 }, Span { start: 9, end: 11 }], 100, 900, ServerStats {}, mut ctrl, mut out)
+            buf.clear()
+            buf.push_str("RPUSHlcb")
+            execute(mut s_c, mut sess, mut aof, mut ps, buf, [Span { start: 0, end: 5 }, Span { start: 5, end: 7 }, Span { start: 7, end: 8 }], 200, 900, ServerStats {}, mut ctrl, mut out)
+            assert out.to_str()? == ":1\r\n:1\r\n:1\r\n"
+            aof_flush(mut aof, 200)?
+        }
+        let s_c2 = Store {}
+        let aof_c2 = aof_open("sc_c.aof", .Always, 0, mut s_c2, 300, 1200)?
+        defer aof_close(move aof_c2)
+        let .Some(lc_idx) = lookup(mut s_c2, "lc", 300) else { assert false }
+        assert entry_kind(s_c2, lc_idx) is .List
+        let lc_val = s_c2.lists[s_c2.entries[lc_idx].val_word]
+        assert list_val_len(lc_val) == 1
+        let .Some(lc_first) = list_val_get(lc_val, 0) else { assert false }
+        assert std.bytes.eq(lc_first, "b")
+        assert pttl(mut s_c2, "lc", 300) == -1
+
+        // Large > 4 MiB TX wrapped with TAG_TX_BEGIN..TAG_TX_END: complete & truncated mid-stream
+        let s_tx = Store {}
+        let big_val: Vec<u8> = Vec.filled(65536, 'z')
+        let path_big = "big_tx.aof"
+        {
+            let aof = aof_open(path_big, .Always, 0, mut s_tx, 0, 1000)?
+            defer aof_close(move aof)
+            aof_put(mut aof, "base", "ok", NO_EXPIRY)
+            aof_tx_begin(mut aof)
+            for i in 0..70 {
+                aof_put(mut aof, "tx:$i", big_val, NO_EXPIRY)
+            }
+            aof_tx_commit(mut aof)
+            aof_flush(mut aof, 0)?
+        }
+        let raw_big = std.sys.Fs.read(path_big)?
+        let s_full = Store {}
+        let _ = replay_aof(raw_big, mut s_full, 0, 1000)?
+        assert lookup(mut s_full, "base", 0) is .Some(_)
+        assert lookup(mut s_full, "tx:0", 0) is .Some(_)
+        assert lookup(mut s_full, "tx:69", 0) is .Some(_)
+        let s_trunc = Store {}
+        let _ = replay_aof(raw_big[0..raw_big.len() - 10], mut s_trunc, 0, 1000)?
+        assert lookup(mut s_trunc, "base", 0) is .Some(_)
+        assert lookup(mut s_trunc, "tx:0", 0) is .None
+        assert lookup(mut s_trunc, "tx:69", 0) is .None
+
+        // Multi-element HSET truncation atomicity
+        let s_mh = Store {}
+        let path_mh = "mh.aof"
+        {
+            let aof = aof_open(path_mh, .Always, 0, mut s_mh, 0, 1000)?
+            defer aof_close(move aof)
+            let sess = Session {}
+            let ps = PubSub {}
+            let ctrl = ServerControl {}
+            let out = std.bytes.Bytes.new()
+            let buf = std.bytes.Bytes.new()
+            buf.push_str("HSETh1f1v1f2v2")
+            execute(mut s_mh, mut sess, mut aof, mut ps, buf, [
+                Span { start: 0, end: 4 },
+                Span { start: 4, end: 6 },
+                Span { start: 6, end: 8 },
+                Span { start: 8, end: 10 },
+                Span { start: 10, end: 12 },
+                Span { start: 12, end: 14 },
+            ], 0, 1000, ServerStats {}, mut ctrl, mut out)
+            assert out.to_str()? == ":2\r\n"
+            aof_flush(mut aof, 0)?
+        }
+        let raw_mh = std.sys.Fs.read(path_mh)?
+        let s_mh2 = Store {}
+        let _ = replay_aof(raw_mh[0..raw_mh.len() - 4], mut s_mh2, 0, 1000)?
+        assert lookup(mut s_mh2, "h1", 0) is .None
+
+        // sync=no leaves dirty == false after flush
+        let s_no = Store {}
+        {
+            let aof = aof_open("no.aof", .No, 0, mut s_no, 0, 1000)?
+            defer aof_close(move aof)
+            aof_put(mut aof, "flushed", "1", NO_EXPIRY)
+            aof_flush(mut aof, 0)?
+            assert !aof.dirty
+        }
+        let s_no2 = Store {}
+        let aof_no2 = aof_open("no.aof", .No, 0, mut s_no2, 0, 1000)?
+        defer aof_close(move aof_no2)
+        assert lookup(mut s_no2, "flushed", 0) is .Some(_)
+
+        // HDEL, SREM, and ZREM WRONGTYPE errors must not leak aof.in_tx.
+        // RPUSH->expire->GET->RPUSH and SET->expire->GET->SADD must replay cleanly.
+        let s_s3 = Store {}
+        let path_s3 = "s3_replay.aof"
+        {
+            let aof = aof_open(path_s3, .Always, 0, mut s_s3, 100, 1000)?
+            defer aof_close(move aof)
+            let sess = Session {}
+            let ps = PubSub {}
+            let ctrl = ServerControl {}
+            let out = std.bytes.Bytes.new()
+            let buf = std.bytes.Bytes.new()
+            buf.push_str("SETskval")
+            execute(mut s_s3, mut sess, mut aof, mut ps, buf, [Span { start: 0, end: 3 }, Span { start: 3, end: 5 }, Span { start: 5, end: 8 }], 100, 900, ServerStats {}, mut ctrl, mut out)
+            buf.clear(); buf.push_str("HDELskf1f2")
+            execute(mut s_s3, mut sess, mut aof, mut ps, buf, [Span { start: 0, end: 4 }, Span { start: 4, end: 6 }, Span { start: 6, end: 8 }, Span { start: 8, end: 10 }], 100, 900, ServerStats {}, mut ctrl, mut out)
+            assert !aof.in_tx
+            buf.clear(); buf.push_str("SREMskm1m2")
+            execute(mut s_s3, mut sess, mut aof, mut ps, buf, [Span { start: 0, end: 4 }, Span { start: 4, end: 6 }, Span { start: 6, end: 8 }, Span { start: 8, end: 10 }], 100, 900, ServerStats {}, mut ctrl, mut out)
+            assert !aof.in_tx
+            buf.clear(); buf.push_str("ZREMskz1z2")
+            execute(mut s_s3, mut sess, mut aof, mut ps, buf, [Span { start: 0, end: 4 }, Span { start: 4, end: 6 }, Span { start: 6, end: 8 }, Span { start: 8, end: 10 }], 100, 900, ServerStats {}, mut ctrl, mut out)
+            assert !aof.in_tx
+            buf.clear(); buf.push_str("SETok1")
+            execute(mut s_s3, mut sess, mut aof, mut ps, buf, [Span { start: 0, end: 3 }, Span { start: 3, end: 5 }, Span { start: 5, end: 6 }], 100, 900, ServerStats {}, mut ctrl, mut out)
+
+            // RPUSH -> PEXPIRE -> GET (expired) -> RPUSH
+            buf.clear(); buf.push_str("RPUSHlra")
+            execute(mut s_s3, mut sess, mut aof, mut ps, buf, [Span { start: 0, end: 5 }, Span { start: 5, end: 7 }, Span { start: 7, end: 8 }], 100, 900, ServerStats {}, mut ctrl, mut out)
+            buf.clear(); buf.push_str("PEXPIRElr50")
+            execute(mut s_s3, mut sess, mut aof, mut ps, buf, [Span { start: 0, end: 7 }, Span { start: 7, end: 9 }, Span { start: 9, end: 11 }], 100, 900, ServerStats {}, mut ctrl, mut out)
+            buf.clear(); buf.push_str("GETlr")
+            execute(mut s_s3, mut sess, mut aof, mut ps, buf, [Span { start: 0, end: 3 }, Span { start: 3, end: 5 }], 200, 900, ServerStats {}, mut ctrl, mut out)
+            buf.clear(); buf.push_str("RPUSHlrb")
+            execute(mut s_s3, mut sess, mut aof, mut ps, buf, [Span { start: 0, end: 5 }, Span { start: 5, end: 7 }, Span { start: 7, end: 8 }], 200, 900, ServerStats {}, mut ctrl, mut out)
+
+            // SET -> PEXPIRE -> GET (expired) -> SADD
+            buf.clear(); buf.push_str("SETsrold")
+            execute(mut s_s3, mut sess, mut aof, mut ps, buf, [Span { start: 0, end: 3 }, Span { start: 3, end: 5 }, Span { start: 5, end: 8 }], 100, 900, ServerStats {}, mut ctrl, mut out)
+            buf.clear(); buf.push_str("PEXPIREsr50")
+            execute(mut s_s3, mut sess, mut aof, mut ps, buf, [Span { start: 0, end: 7 }, Span { start: 7, end: 9 }, Span { start: 9, end: 11 }], 100, 900, ServerStats {}, mut ctrl, mut out)
+            buf.clear(); buf.push_str("GETsr")
+            execute(mut s_s3, mut sess, mut aof, mut ps, buf, [Span { start: 0, end: 3 }, Span { start: 3, end: 5 }], 200, 900, ServerStats {}, mut ctrl, mut out)
+            buf.clear(); buf.push_str("SADDsrm1")
+            execute(mut s_s3, mut sess, mut aof, mut ps, buf, [Span { start: 0, end: 4 }, Span { start: 4, end: 6 }, Span { start: 6, end: 8 }], 200, 900, ServerStats {}, mut ctrl, mut out)
+            aof_flush(mut aof, 200)?
+        }
+        let s_s3r = Store {}
+        let aof_s3r = aof_open(path_s3, .Always, 0, mut s_s3r, 300, 1200)?
+        defer aof_close(move aof_s3r)
+        assert lookup(mut s_s3r, "ok", 300) is .Some(_)
+        let .Some(lr_idx) = lookup(mut s_s3r, "lr", 300) else { assert false }
+        assert list_val_len(s_s3r.lists[s_s3r.entries[lr_idx].val_word]) == 1
+        let .Some(sr_idx) = lookup(mut s_s3r, "sr", 300) else { assert false }
+        assert entry_kind(s_s3r, sr_idx) is .Set
+        assert set_val_len(s_s3r.sets[s_s3r.entries[sr_idx].val_word]) == 1
+
+        // aof_flush error clears pending and dirty (preventing double-write in defer aof_close)
+        let s_err = Store {}
+        let aof_err = aof_open("err_flush.aof", .Always, 0, mut s_err, 0, 1000)?
+        defer aof_close(move aof_err)
+        let seed_fd = std.sys.Fs.open("err_ro.aof", .Append)?
+        std.sys.Fs.close_quiet(move seed_fd)
+        let ro_fd = std.sys.Fs.open("err_ro.aof", .Read)?
+        if std.mem.replace(mut aof_err.fd, .Some(move ro_fd)) is .Some(old_fd) {
+            std.sys.Fs.close_quiet(move old_fd)
+        }
+        aof_put(mut aof_err, "k", "v", NO_EXPIRY)
+        let failed = try { aof_flush(mut aof_err, 0)?; false } catch { AofError { .. } => true }
+        assert failed
+        assert aof_err.pending.is_empty() && !aof_err.dirty
     }
 }

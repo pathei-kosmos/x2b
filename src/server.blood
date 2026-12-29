@@ -1,4 +1,4 @@
-namespace marrow
+namespace x2b
 
 const DEFAULT_MAX_CLIENTS: u64 = 1024
 priv const SIGNAL_TOKEN: u64 = std.u64.MAX
@@ -7,8 +7,23 @@ priv const READ_CHUNK: u64 = 65536
 priv const OUTPUT_LIMIT: u64 = 131072
 priv const COMMAND_LIMIT: u64 = 64
 priv const ACCEPT_LIMIT: u64 = 16
+priv const PIPELINE_BATCH: u64 = 16
 priv const RECLAIM_MS: i64 = 10
 priv const RETRY_MS: i64 = 100
+
+priv struct BatchFrames {
+    spans: Vec<Span> = [],
+    offsets: Vec<u64> = [],
+    ends: Vec<u64> = [],
+}
+
+priv fn batch_frames_new() -> BatchFrames {
+    BatchFrames {
+        spans: Vec.with_capacity(ARG_LIMIT * PIPELINE_BATCH),
+        offsets: Vec.with_capacity(PIPELINE_BATCH + 1),
+        ends: Vec.with_capacity(PIPELINE_BATCH),
+    }
+}
 
 @derive(Copy)
 priv enum Next {
@@ -27,8 +42,11 @@ priv struct Client {
 
 priv struct Server {
     store: Store = Store {},
+    pubsub: PubSub = PubSub {},
     spans: Vec<Span> = Vec.with_capacity(ARG_LIMIT),
+    batch: BatchFrames = BatchFrames {},
     clients: Map<i32, Client> = Map.new(),
+    id_to_fd: Map<u64, i32> = Map.new(),
     next_id: u64 = 1,
     reclaim_at_ms: i64 = 0,
     retry_at_ms: i64 = 0,
@@ -50,26 +68,114 @@ priv fn reply(
     mut store: Store,
     mut session: Session,
     mut aof: Aof,
+    mut pubsub: PubSub,
     mut spans: Vec<Span>,
+    mut batch: BatchFrames,
     mut input: std.bytes.Bytes,
     now: i64,
     wall_offset_ms: i64,
     stats: ServerStats,
+    mut ctrl: ServerControl,
     mut output: std.bytes.Bytes,
 ) -> Next {
     let at: u64 = 0
-    for _ in 0..COMMAND_LIMIT {
-        if at == input.len() || (output.len() > 0 && output.len() + MAX_REPLY > OUTPUT_LIMIT) { break }
+    let done: u64 = 0
+    let input_len = input.len()
+    while done < COMMAND_LIMIT {
+        if at == input_len || (output.len() > 0 && output.len() + MAX_REPLY > OUTPUT_LIMIT) { break }
+        let remaining = COMMAND_LIMIT - done
+        if input_len - at > 24 && remaining > 1 && input.view_of()[at] == '*' {
+            let max_batch = if remaining < PIPELINE_BATCH { remaining } else { PIPELINE_BATCH }
+            batch.spans.clear()
+            batch.offsets.clear()
+            batch.ends.clear()
+            batch.offsets.push(0)
+            let scan_at = at
+            let bad_end = false
+            let incomplete_end = false
+            for _ in 0..max_batch {
+                if scan_at == input_len { break }
+                if input.view_of()[scan_at] != '*' { break }
+                let frame_start = scan_at
+                let ok = try {
+                    read_frame(input, mut scan_at, mut spans)?
+                    true
+                } catch {
+                    Incomplete {} => {
+                        scan_at = frame_start
+                        incomplete_end = true
+                        false
+                    },
+                    Invalid {} => {
+                        bad_end = true
+                        false
+                    },
+                }
+                if !ok { break }
+                for sp in spans {
+                    batch.spans.push(sp)
+                }
+                batch.offsets.push(batch.spans.len())
+                batch.ends.push(scan_at)
+            }
+            let nframes = batch.ends.len()
+            if nframes > 0 {
+                let stopped = for fi in 0..nframes {
+                    if output.len() > 0 && output.len() + MAX_REPLY > OUTPUT_LIMIT {
+                        break true
+                    }
+                    let s0 = batch.offsets[fi]
+                    let s1 = batch.offsets[fi + 1]
+                    if s1 > s0 {
+                        execute(mut store, mut session, mut aof, mut pubsub, input, batch.spans[s0..s1], now, wall_offset_ms, stats, mut ctrl, mut output)
+                    }
+                    at = batch.ends[fi]
+                    done += 1
+                    if session.closing || ctrl.shutdown_requested {
+                        break false
+                    }
+                } else { false }
+                if session.closing {
+                    input.consume(at)
+                    return .Close
+                }
+                if ctrl.shutdown_requested {
+                    input.consume(at)
+                    return .Read
+                }
+                if stopped {
+                    input.consume(at)
+                    return if input.len() == 0 { .Read } else { .Resume }
+                }
+                if bad_end { return .Close }
+                if incomplete_end {
+                    input.consume(at)
+                    return if input.len() >= INPUT_LIMIT { .Close } else { .Read }
+                }
+                continue
+            }
+        }
         let start = at
         try {
             read_frame(input, mut at, mut spans)?
-            execute(mut store, mut session, mut aof, input, spans, now, wall_offset_ms, stats, mut output)
+            if !spans.is_empty() {
+                execute(mut store, mut session, mut aof, mut pubsub, input, spans, now, wall_offset_ms, stats, mut ctrl, mut output)
+                done += 1
+            }
         } catch {
             Incomplete {} => {
                 input.consume(start)
                 return if input.len() >= INPUT_LIMIT { .Close } else { .Read }
             },
             Invalid {} => return .Close,
+        }
+        if session.closing {
+            input.consume(at)
+            return .Close
+        }
+        if ctrl.shutdown_requested {
+            input.consume(at)
+            return .Read
         }
     }
     input.consume(at)
@@ -81,15 +187,66 @@ priv fn wants_write(client: Client) -> bool {
     client.output.len() > 0 || client.next is .Resume
 }
 
+priv fn drain_pubsub_poll(
+    mut pubsub: PubSub,
+    mut store: Store,
+    mut poll: std.sys.Poller,
+    mut clients: Map<i32, Client>,
+    mut id_to_fd: Map<u64, i32>,
+) needs { std.sys.Net, std.sys.Poll } {
+    if pubsub.pending.is_empty() { return }
+    let to_close: Vec<i32> = []
+    for d in pubsub.pending {
+        let msg_len = pubsub_format_delivery_len(d)
+        for cid in d.targets {
+            let raw_opt: Option<i32> = try { .Some(id_to_fd.get(cid)?) } catch { std.NotFound {} => .None }
+            let .Some(raw) = raw_opt else { continue }
+            let idx_opt: Option<u64> = try { .Some(clients.index_of(raw)?) } catch { std.NotFound {} => .None }
+            let .Some(ci) = idx_opt else { continue }
+            let entries = clients.values_view_mut()
+            if entries[ci].next is .Close { continue }
+            if entries[ci].output.len() + msg_len > PUBSUB_MAX_OUTPUT {
+                entries[ci].next = .Close
+                to_close.push(raw)
+            } else {
+                let was_writing = wants_write(entries[ci])
+                let proto = entries[ci].session.proto
+                pubsub_format_delivery(d, proto, mut entries[ci].output)
+                if !was_writing {
+                    let token = std.sys.Token { raw: raw.to_u64() }
+                    std.sys.Poll.modify(mut poll, raw, token, std.sys.Interest.of(.Writable)) ?? ()
+                }
+            }
+        }
+    }
+    pubsub.pending.clear()
+    for raw in to_close {
+        let idx_opt: Option<u64> = try { .Some(clients.index_of(raw)?) } catch { std.NotFound {} => .None }
+        if idx_opt is .Some(idx) {
+            let entries2 = clients.values_view_mut()
+            let cid = entries2[idx].session.id
+            session_cleanup(mut store, mut entries2[idx].session)
+            pubsub_unsubscribe_all(mut pubsub, cid)
+            let _ = id_to_fd.remove(cid)
+            let _ = clients.remove(raw)
+            std.sys.Poll.deregister(mut poll, raw) ?? ()
+            std.sys.Net.close_quiet(std.os.from_raw(raw))
+        }
+    }
+}
+
 priv fn transfer(
     mut store: Store,
     mut aof: Aof,
+    mut pubsub: PubSub,
     mut spans: Vec<Span>,
+    mut batch: BatchFrames,
     fd: std.os.Fd,
     mut client: Client,
     now: i64,
     wall_offset_ms: i64,
     stats: ServerStats,
+    mut ctrl: ServerControl,
 ) -> bool needs { std.sys.Fs, std.sys.Net } fails { std.sys.IoError, AofError } {
     if client.output.len() == 0 {
         if client.next is .Read {
@@ -97,7 +254,7 @@ priv fn transfer(
             let room = if avail < READ_CHUNK { avail } else { READ_CHUNK }
             if std.sys.Net.recv_upto(fd, mut client.input, room)? == 0 { return false }
         }
-        client.next = reply(mut store, mut client.session, mut aof, mut spans, mut client.input, now, wall_offset_ms, stats, mut client.output)
+        client.next = reply(mut store, mut client.session, mut aof, mut pubsub, mut spans, mut batch, mut client.input, now, wall_offset_ms, stats, mut ctrl, mut client.output)
         aof_flush(mut aof, now)?
         if aof.compact_requested {
             aof_compact(mut aof, mut store, now, now + wall_offset_ms)?
@@ -117,13 +274,17 @@ priv fn transfer(
 priv fn update(
     mut store: Store,
     mut aof: Aof,
+    mut pubsub: PubSub,
     mut spans: Vec<Span>,
+    mut batch: BatchFrames,
     mut poll: std.sys.Poller,
     mut clients: Map<i32, Client>,
+    mut id_to_fd: Map<u64, i32>,
     token: std.sys.Token,
     now: i64,
     wall_offset_ms: i64,
     stats: ServerStats,
+    mut ctrl: ServerControl,
 ) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { AofError } {
     let raw = token.raw.to_i32()
     let idx = try { clients.index_of(raw)? } catch { std.NotFound {} => return }
@@ -132,7 +293,7 @@ priv fn update(
     errdefer std.sys.Net.close_quiet(move fd)
     let entries = clients.values_view_mut()
     let writing = wants_write(entries[idx])
-    let open = try { transfer(mut store, mut aof, mut spans, fd, mut entries[idx], now, wall_offset_ms, stats)? } catch {
+    let open = try { transfer(mut store, mut aof, mut pubsub, mut spans, mut batch, fd, mut entries[idx], now, wall_offset_ms, stats, mut ctrl)? } catch {
         AofError { message } => fail AofError { message },
         err => err.kind is .WouldBlock || err.is_interrupted(),
     }
@@ -147,6 +308,10 @@ priv fn update(
     if open {
         let _ = std.os.into_raw(move fd)
     } else {
+        let cid = entries[idx].session.id
+        session_cleanup(mut store, mut entries[idx].session)
+        pubsub_unsubscribe_all(mut pubsub, cid)
+        let _ = id_to_fd.remove(cid)
         let _ = clients.remove(raw)
         std.sys.Poll.deregister(mut poll, raw) ?? ()
         std.sys.Net.close_quiet(move fd)
@@ -159,7 +324,7 @@ priv fn watch(mut poll: std.sys.Poller, fd: std.os.Fd) needs { std.sys.Poll } fa
     std.sys.Poll.register(mut poll, raw, token, std.sys.Interest.of(.Readable))?
 }
 
-priv fn accept(listener: std.os.Fd, mut poll: std.sys.Poller, mut server: Server) -> bool needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+priv fn accept(listener: std.os.Fd, mut poll: std.sys.Poller, mut server: Server, requirepass: str) -> bool needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     let fd = try { std.sys.Net.accept_nonblocking(listener)? } catch {
         err => {
             if err.kind is .WouldBlock || err.is_interrupted() { return false }
@@ -173,7 +338,9 @@ priv fn accept(listener: std.os.Fd, mut poll: std.sys.Poller, mut server: Server
     watch(mut poll, fd)?
     let id = server.next_id
     server.next_id += 1
-    server.clients.insert(std.os.into_raw(move fd), Client { session: Session { id } })
+    let raw = std.os.into_raw(move fd)
+    server.clients.insert(raw, Client { session: Session { id, authenticated: requirepass.is_empty() } })
+    server.id_to_fd.insert(id, raw)
     true
 }
 
@@ -183,15 +350,19 @@ fn serve(
     mut aof: Aof,
     max_clients: u64,
     signals: std.sys.SignalWatcher,
+    force_poll: bool,
+    requirepass: str,
 ) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals } fails { std.sys.IoError, AofError } {
     std.sys.Net.set_nonblocking(listener, true)?
-    if std.sys.Net.native_fd(listener) is .Some(nfd) {
-        if std.sys.Uring.open(nfd) is .Some(ring) {
-            serve_uring(listener, move ring, move store, mut aof, max_clients, signals)?
-            return
+    if !force_poll {
+        if std.sys.Net.native_fd(listener) is .Some(nfd) {
+            if std.sys.Uring.open(nfd) is .Some(ring) {
+                serve_uring(listener, move ring, move store, mut aof, max_clients, signals, requirepass)?
+                return
+            }
         }
     }
-    serve_poll(listener, move store, mut aof, max_clients, signals)?
+    serve_poll(listener, move store, mut aof, max_clients, signals, requirepass)?
 }
 
 priv fn serve_poll(
@@ -200,6 +371,7 @@ priv fn serve_poll(
     mut aof: Aof,
     max_clients: u64,
     signals: std.sys.SignalWatcher,
+    requirepass: str,
 ) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals } fails { std.sys.IoError, AofError } {
     let poll = std.sys.Poll.open()?
     defer std.sys.Poll.close(mut poll) ?? ()
@@ -210,10 +382,11 @@ priv fn serve_poll(
         has_signal_fd = true
     }
     let wall_offset_ms = (std.sys.Clock.wall().ns - std.sys.Clock.now().to_i64()) / 1000000
-    let server = Server { store, max_clients, started_at_ms: now_ms(), wall_offset_ms, has_signal_fd }
+    let server = Server { store, batch: batch_frames_new(), max_clients, started_at_ms: now_ms(), wall_offset_ms, has_signal_fd }
     defer close_clients(server.clients)
     let ready = Vec.with_capacity(std.sys.POLL_BATCH)
-    while poll_once(mut server, mut aof, listener, mut poll, mut ready, signals)? {}
+    let ctrl = ServerControl { requirepass: requirepass.clone() }
+    while poll_once(mut server, mut aof, listener, mut poll, mut ready, signals, mut ctrl)? {}
 }
 
 @cold
@@ -243,6 +416,7 @@ priv fn accept_ready(
     mut poll: std.sys.Poller,
     mut server: Server,
     now: i64,
+    requirepass: str,
 ) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     if server.clients.len() >= server.max_clients {
         std.sys.Poll.deregister_fd(mut poll, listener.borrow())?
@@ -251,7 +425,7 @@ priv fn accept_ready(
         try {
             for _ in 0..ACCEPT_LIMIT {
                 if server.clients.len() >= server.max_clients { break }
-                if !accept(listener, mut poll, mut server)? { break }
+                if !accept(listener, mut poll, mut server, requirepass)? { break }
             }
         } catch {
             std.sys.IoError { .. } => {
@@ -270,13 +444,18 @@ priv fn poll_once(
     mut poll: std.sys.Poller,
     mut ready: Vec<std.sys.PollEvent>,
     signals: std.sys.SignalWatcher,
+    mut ctrl: ServerControl,
 ) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals } fails { std.sys.IoError, AofError } {
     let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(RETRY_MS.to_u64() * 1000000))?
     if !server.has_signal_fd && std.sys.Signals.try_recv(signals)? is .Some(_) { return false }
     let now = now_ms()
     let wall_offset_ms = server.wall_offset_ms
     let elapsed_s = (now - server.started_at_ms) / 1000
-    let stats = ServerStats { clients: server.clients.len(), uptime_s: if elapsed_s < 0 { 0 } else { elapsed_s } }
+    let stats = ServerStats {
+        clients: server.clients.len(),
+        uptime_s: if elapsed_s < 0 { 0 } else { elapsed_s },
+        wall_us: std.sys.Clock.wall().ns / 1000,
+    }
     if now >= server.reclaim_at_ms || aof.dirty || aof.compact_requested || (server.retry_at_ms != 0 && now >= server.retry_at_ms) {
         poll_housekeeping(mut server, mut aof, listener, mut poll, now, wall_offset_ms)?
     }
@@ -286,9 +465,13 @@ priv fn poll_once(
             continue
         }
         if event.token.raw == listener.borrow().raw_fd().to_u64() {
-            accept_ready(listener, mut poll, mut server, now)?
+            accept_ready(listener, mut poll, mut server, now, ctrl.requirepass)?
         } else {
-            update(mut server.store, mut aof, mut server.spans, mut poll, mut server.clients, event.token, now, wall_offset_ms, stats)?
+            update(mut server.store, mut aof, mut server.pubsub, mut server.spans, mut server.batch, mut poll, mut server.clients, mut server.id_to_fd, event.token, now, wall_offset_ms, stats, mut ctrl)?
+            if !server.pubsub.pending.is_empty() {
+                drain_pubsub_poll(mut server.pubsub, mut server.store, mut poll, mut server.clients, mut server.id_to_fd)
+            }
+            if ctrl.shutdown_requested { return false }
         }
     }
     if !server.has_signal_fd && std.sys.Signals.try_recv(signals)? is .Some(_) { false } else { true }
@@ -316,33 +499,34 @@ test "a partial request leaves another client free to pipeline" {
         defer close_clients(server.clients)
         watch(mut poll, listener)?
         let ready = Vec.with_capacity(std.sys.POLL_BATCH)
+        let ctrl = ServerControl {}
 
         let first = std.sys.Net.connect(addr, .None)?
         defer std.sys.Net.close_quiet(move first)
-        assert poll_once(mut server, mut aof, listener, mut poll, mut ready, signals)?
+        assert poll_once(mut server, mut aof, listener, mut poll, mut ready, signals, mut ctrl)?
         std.sys.Net.send(first, "*1\r\n$4\r\nPI")?
-        assert poll_once(mut server, mut aof, listener, mut poll, mut ready, signals)?
+        assert poll_once(mut server, mut aof, listener, mut poll, mut ready, signals, mut ctrl)?
 
         let second = std.sys.Net.connect(addr, .None)?
         defer std.sys.Net.close_quiet(move second)
-        assert poll_once(mut server, mut aof, listener, mut poll, mut ready, signals)?
+        assert poll_once(mut server, mut aof, listener, mut poll, mut ready, signals, mut ctrl)?
         let pipeline = std.bytes.Bytes.new()
         for _ in 0..COMMAND_LIMIT + 1 { pipeline.push_str("*1\r\n$4\r\nPING\r\n") }
         std.sys.Net.send(second, pipeline)?
         // Receive the whole request buffer, then send just one byte.
         std.sim.TapeCtrl.load([0, 1])
         std.sim.NetCtrl.set_faults(std.sim.NetFaults { short_io: true })
-        assert poll_once(mut server, mut aof, listener, mut poll, mut ready, signals)?
+        assert poll_once(mut server, mut aof, listener, mut poll, mut ready, signals, mut ctrl)?
         std.sim.NetCtrl.set_faults(std.sim.NetFaults {})
         assert std.sys.Net.readable(second)? == 1
 
         std.sys.Net.send(first, "NG\r\n")?
-        assert poll_once(mut server, mut aof, listener, mut poll, mut ready, signals)?
+        assert poll_once(mut server, mut aof, listener, mut poll, mut ready, signals, mut ctrl)?
         let replies = std.bytes.Bytes.new()
         assert std.sys.Net.recv_upto(first, mut replies, 64)? == 7
         assert replies.to_str()? == "+PONG\r\n"
         assert std.sys.Net.readable(second)? == COMMAND_LIMIT * 7
-        assert poll_once(mut server, mut aof, listener, mut poll, mut ready, signals)?
+        assert poll_once(mut server, mut aof, listener, mut poll, mut ready, signals, mut ctrl)?
         replies.clear()
         let expected = ""
         for _ in 0..COMMAND_LIMIT + 1 { expected.push("+PONG\r\n") }
@@ -369,33 +553,34 @@ test "disconnecting a slow or mid-frame client leaves other clients moving" {
         defer close_clients(server.clients)
         watch(mut poll, listener)?
         let ready = Vec.with_capacity(std.sys.POLL_BATCH)
+        let ctrl = ServerControl {}
 
         {
             let first = std.sys.Net.connect(addr, .None)?
             defer std.sys.Net.close_quiet(move first)
-            assert poll_once(mut server, mut aof, listener, mut poll, mut ready, signals)?
+            assert poll_once(mut server, mut aof, listener, mut poll, mut ready, signals, mut ctrl)?
             std.sys.Net.send(first, "*1\r\n$4\r\nPI")?
-            assert poll_once(mut server, mut aof, listener, mut poll, mut ready, signals)?
+            assert poll_once(mut server, mut aof, listener, mut poll, mut ready, signals, mut ctrl)?
         }
-        assert poll_once(mut server, mut aof, listener, mut poll, mut ready, signals)?
+        assert poll_once(mut server, mut aof, listener, mut poll, mut ready, signals, mut ctrl)?
 
         {
             let second = std.sys.Net.connect(addr, .None)?
             defer std.sys.Net.close_quiet(move second)
-            assert poll_once(mut server, mut aof, listener, mut poll, mut ready, signals)?
+            assert poll_once(mut server, mut aof, listener, mut poll, mut ready, signals, mut ctrl)?
             std.sys.Net.send(second, "*1\r\n$4\r\nPING\r\n*1\r\n$4\r\nPING\r\n")?
             std.sim.TapeCtrl.load([0, 1])
             std.sim.NetCtrl.set_faults(std.sim.NetFaults { short_io: true })
-            assert poll_once(mut server, mut aof, listener, mut poll, mut ready, signals)?
+            assert poll_once(mut server, mut aof, listener, mut poll, mut ready, signals, mut ctrl)?
             std.sim.NetCtrl.set_faults(std.sim.NetFaults {})
         }
-        assert poll_once(mut server, mut aof, listener, mut poll, mut ready, signals)?
+        assert poll_once(mut server, mut aof, listener, mut poll, mut ready, signals, mut ctrl)?
 
         let third = std.sys.Net.connect(addr, .None)?
         defer std.sys.Net.close_quiet(move third)
-        assert poll_once(mut server, mut aof, listener, mut poll, mut ready, signals)?
+        assert poll_once(mut server, mut aof, listener, mut poll, mut ready, signals, mut ctrl)?
         std.sys.Net.send(third, "*2\r\n$6\r\nCLIENT\r\n$2\r\nID\r\n*1\r\n$4\r\nPING\r\n")?
-        assert poll_once(mut server, mut aof, listener, mut poll, mut ready, signals)?
+        assert poll_once(mut server, mut aof, listener, mut poll, mut ready, signals, mut ctrl)?
         let replies = std.bytes.Bytes.new()
         assert std.sys.Net.recv_upto(third, mut replies, 64)? == 11
         assert replies.to_str()? == ":3\r\n+PONG\r\n"
@@ -421,7 +606,8 @@ test "SIGINT stops the poll loop cleanly" {
         let ready = Vec.with_capacity(std.sys.POLL_BATCH)
 
         std.sys.Signals.Test.inject(.Int)
-        assert !(poll_once(mut server, mut aof, listener, mut poll, mut ready, signals)?)
+        let ctrl = ServerControl {}
+        assert !(poll_once(mut server, mut aof, listener, mut poll, mut ready, signals, mut ctrl)?)
     }
 }
 
@@ -431,22 +617,25 @@ test "a pipelined binary SET survives every split and buffer reuse" {
         for split in 0..wire.len() {
             let store = Store {}
             let session = Session {}
-            let aof = aof_disabled()
-            defer aof_close(move aof)
-            let spans: Vec<Span> = Vec.with_capacity(ARG_LIMIT)
-            let input = std.bytes.Bytes.new()
-            let output = std.bytes.Bytes.new()
-            input.push_str("*1\r\n$4\r\nPING\r\n")
-            input.push_str(wire[0..split])
-            assert reply(mut store, mut session, mut aof, mut spans, mut input, 0, 0, ServerStats {}, mut output) is .Read
-            assert output.to_str()? == "+PONG\r\n"
-            assert store_len(store) == 0
-            input.push_str(wire[split..wire.len()])
-            assert reply(mut store, mut session, mut aof, mut spans, mut input, 0, 0, ServerStats {}, mut output) is .Read
-            input.push_str("*2\r\n$3\r\nGET\r\n$2\r\nk\0\r\n")
-            assert reply(mut store, mut session, mut aof, mut spans, mut input, 0, 0, ServerStats {}, mut output) is .Read
-            assert output.to_str()? == "+PONG\r\n+OK\r\n$4\r\nv\0\r\n\r\n"
-            assert input.len() == 0
+        let aof = aof_disabled()
+        let pubsub = PubSub {}
+        defer aof_close(move aof)
+        let spans: Vec<Span> = Vec.with_capacity(ARG_LIMIT)
+        let batch = batch_frames_new()
+        let input = std.bytes.Bytes.new()
+        let output = std.bytes.Bytes.new()
+        let ctrl = ServerControl {}
+        input.push_str("*1\r\n$4\r\nPING\r\n")
+        input.push_str(wire[0..split])
+        assert reply(mut store, mut session, mut aof, mut pubsub, mut spans, mut batch, mut input, 0, 0, ServerStats {}, mut ctrl, mut output) is .Read
+        assert output.to_str()? == "+PONG\r\n"
+        assert store_len(store) == 0
+        input.push_str(wire[split..wire.len()])
+        assert reply(mut store, mut session, mut aof, mut pubsub, mut spans, mut batch, mut input, 0, 0, ServerStats {}, mut ctrl, mut output) is .Read
+        input.push_str("*2\r\n$3\r\nGET\r\n$2\r\nk\0\r\n")
+        assert reply(mut store, mut session, mut aof, mut pubsub, mut spans, mut batch, mut input, 0, 0, ServerStats {}, mut ctrl, mut output) is .Read
+        assert output.to_str()? == "+PONG\r\n+OK\r\n$4\r\nv\0\r\n\r\n"
+        assert input.len() == 0
         }
     }
 }
@@ -456,14 +645,17 @@ test "command errors preserve framing but a bad bulk terminator closes the conne
         let store = Store {}
         let session = Session {}
         let aof = aof_disabled()
+        let pubsub = PubSub {}
         defer aof_close(move aof)
         let spans: Vec<Span> = Vec.with_capacity(ARG_LIMIT)
+        let batch = batch_frames_new()
         let input = std.bytes.Bytes.new()
         let output = std.bytes.Bytes.new()
+        let ctrl = ServerControl {}
         input.push_str("*2\r\n$4\r\nPING\r\n$3\r\n\0\r\n\r\n")
         input.push_str("*1\r\n$3\r\nBAD\r\n*1\r\n$4\r\nPING\r\n")
         input.push_str("*1\r\n$4\r\nPING!\n")
-        assert reply(mut store, mut session, mut aof, mut spans, mut input, 0, 0, ServerStats {}, mut output) is .Close
+        assert reply(mut store, mut session, mut aof, mut pubsub, mut spans, mut batch, mut input, 0, 0, ServerStats {}, mut ctrl, mut output) is .Close
         assert output.to_str()? == "$3\r\n\0\r\n\r\n-ERR unknown command\r\n+PONG\r\n"
     }
 }
@@ -473,8 +665,11 @@ test "large replies stop at the byte budget before the command limit" {
         let store = Store {}
         let session = Session {}
         let aof = aof_disabled()
+        let pubsub = PubSub {}
         defer aof_close(move aof)
         let spans: Vec<Span> = Vec.with_capacity(ARG_LIMIT)
+        let batch = batch_frames_new()
+        let ctrl = ServerControl {}
         let key: Vec<u8> = []
         set(mut store, key, Vec.filled(BULK_LIMIT, 0u8), NO_EXPIRY, 0)
         let input = std.bytes.Bytes.new()
@@ -483,7 +678,7 @@ test "large replies stop at the byte budget before the command limit" {
         let sent: u64 = 0
         let turns: u64 = 0
         while true {
-            let next = reply(mut store, mut session, mut aof, mut spans, mut input, 0, 0, ServerStats {}, mut output)
+            let next = reply(mut store, mut session, mut aof, mut pubsub, mut spans, mut batch, mut input, 0, 0, ServerStats {}, mut ctrl, mut output)
             assert output.len() <= OUTPUT_LIMIT
             sent += output.len()
             turns += 1

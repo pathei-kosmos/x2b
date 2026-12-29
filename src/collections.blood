@@ -1,0 +1,1536 @@
+namespace x2b
+
+const HASH_PACKED_MAX_FIELDS: u64 = 32
+const HASH_PACKED_MAX_BYTES: u64 = 4096
+priv const INTSET_MAX_ITEMS: u64 = 512
+priv const ZSET_LEAF_TARGET: u64 = 128
+priv const ZSET_LEAF_MAX: u64 = 256
+priv const COLL_OVERHEAD: u64 = 64
+priv const ARENA_MAX_BYTES: u64 = 0x7fffffffu64
+
+@inline
+priv fn pack_u32_pair(off: u64, len: u64) -> u64 {
+    (off << 32) | (len & 0xffffffffu64)
+}
+
+@inline
+priv fn pair_off(word: u64) -> u64 {
+    word >> 32
+}
+
+@inline
+priv fn pair_len(word: u64) -> u64 {
+    word & 0xffffffffu64
+}
+
+// Compact hash (HashPacked in BytePool)
+
+priv fn hash_packed_count(bytes: [u8]) -> u64 {
+    if bytes.len() < 2 { return 0 }
+    std.bytes.load_u16_le(bytes, 0).to_u64()
+}
+
+priv fn hash_packed_find(bytes: [u8], field: [u8]) -> Option<(u64, u64, u64)> {
+    // Returns (rec_pos, val_off, val_len) if found.
+    let count = hash_packed_count(bytes)
+    let pos: u64 = 2
+    for _ in 0..count {
+        if pos + 4 > bytes.len() { return .None }
+        let flen = std.bytes.load_u16_le(bytes, pos).to_u64()
+        let vlen = std.bytes.load_u16_le(bytes, pos + 2).to_u64()
+        let fstart = pos + 4
+        let vstart = fstart + flen
+        let next = vstart + vlen
+        if next > bytes.len() { return .None }
+        if flen == field.len() && std.bytes.eq(bytes[fstart..vstart], field) {
+            return .Some((pos, vstart, vlen))
+        }
+        pos = next
+    }
+    .None
+}
+
+priv fn hash_packed_get(bytes: [u8], field: [u8]) -> Option<[u8]> from { bytes } {
+    let .Some((_, vstart, vlen)) = hash_packed_find(bytes, field) else { return .None }
+    .Some(bytes[vstart..vstart + vlen])
+}
+
+priv fn vec_push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xffu16).to_u8())
+    out.push(((v >> 8) & 0xffu16).to_u8())
+}
+
+priv fn vec_put_u16_le(mut out: Vec<u8>, at: u64, v: u16) {
+    out[at] = (v & 0xffu16).to_u8()
+    out[at + 1] = ((v >> 8) & 0xffu16).to_u8()
+}
+
+priv fn hash_packed_set_into(bytes: [u8], field: [u8], value: [u8], mut out: Vec<u8>) -> bool {
+    // Returns true if field was newly added (false if updated).
+    out.clear()
+    let count = hash_packed_count(bytes)
+    let updated = false
+    vec_push_u16_le(mut out, 0u16)
+    let pos: u64 = 2
+    for _ in 0..count {
+        let flen = std.bytes.load_u16_le(bytes, pos).to_u64()
+        let vlen = std.bytes.load_u16_le(bytes, pos + 2).to_u64()
+        let fstart = pos + 4
+        let vstart = fstart + flen
+        let next = vstart + vlen
+        let fbytes = bytes[fstart..vstart]
+        if !updated && flen == field.len() && std.bytes.eq(fbytes, field) {
+            vec_push_u16_le(mut out, field.len().to_u16())
+            vec_push_u16_le(mut out, value.len().to_u16())
+            out.push_bytes(field)
+            out.push_bytes(value)
+            updated = true
+        } else {
+            vec_push_u16_le(mut out, flen.to_u16())
+            vec_push_u16_le(mut out, vlen.to_u16())
+            out.push_bytes(fbytes)
+            out.push_bytes(bytes[vstart..next])
+        }
+        pos = next
+    }
+    let new_count = if updated { count } else {
+        vec_push_u16_le(mut out, field.len().to_u16())
+        vec_push_u16_le(mut out, value.len().to_u16())
+        out.push_bytes(field)
+        out.push_bytes(value)
+        count + 1
+    }
+    vec_put_u16_le(mut out, 0, new_count.to_u16())
+    !updated
+}
+
+priv fn hash_packed_del_into(bytes: [u8], field: [u8], mut out: Vec<u8>) -> bool {
+    out.clear()
+    let count = hash_packed_count(bytes)
+    let removed = false
+    vec_push_u16_le(mut out, 0u16)
+    let pos: u64 = 2
+    for _ in 0..count {
+        let flen = std.bytes.load_u16_le(bytes, pos).to_u64()
+        let vlen = std.bytes.load_u16_le(bytes, pos + 2).to_u64()
+        let fstart = pos + 4
+        let vstart = fstart + flen
+        let next = vstart + vlen
+        let fbytes = bytes[fstart..vstart]
+        if !removed && flen == field.len() && std.bytes.eq(fbytes, field) {
+            removed = true
+        } else {
+            vec_push_u16_le(mut out, flen.to_u16())
+            vec_push_u16_le(mut out, vlen.to_u16())
+            out.push_bytes(fbytes)
+            out.push_bytes(bytes[vstart..next])
+        }
+        pos = next
+    }
+    let new_count = if removed { count - 1 } else { count }
+    vec_put_u16_le(mut out, 0, new_count.to_u16())
+    removed
+}
+
+priv fn hash_packed_can_fit(bytes: [u8], field: [u8], value: [u8]) -> bool {
+    let count = hash_packed_count(bytes)
+    let cur_len = if bytes.len() < 2 { 2 } else { bytes.len() }
+    match hash_packed_find(bytes, field) {
+        .Some((pos, _, old_vlen)) => {
+            let _ = pos
+            if value.len() > 65535 || field.len() > 65535 { return false }
+            let projected = cur_len - old_vlen + value.len()
+            count <= HASH_PACKED_MAX_FIELDS && projected <= HASH_PACKED_MAX_BYTES
+        },
+        .None => {
+            if value.len() > 65535 || field.len() > 65535 { return false }
+            let projected = cur_len + 4 + field.len() + value.len()
+            count + 1 <= HASH_PACKED_MAX_FIELDS && projected <= HASH_PACKED_MAX_BYTES
+        },
+    }
+}
+
+// Large hash (HashVal)
+
+@derive(Copy)
+struct HashEntry {
+    f_off: u32,
+    f_len: u32,
+    v_off: u32,
+    v_len: u32,
+    h32: u32,
+}
+
+struct HashVal {
+    data: Vec<u8> = [],
+    live_bytes: u64 = 0,
+    fields: Vec<HashEntry> = [],
+    ctrl: Vec<u8> = [],
+    slots: Vec<u32> = [],
+    byte_cost: u64 = 0,
+}
+
+priv fn hash_val_reset(mut h: HashVal) {
+    h.data = []
+    h.live_bytes = 0
+    h.fields = []
+    h.ctrl = []
+    h.slots = []
+    h.byte_cost = 0
+}
+
+priv fn hash_val_recompute_cost(mut h: HashVal) {
+    h.byte_cost = COLL_OVERHEAD + h.live_bytes + h.fields.len() * 20
+}
+
+@overflow(wrap)
+priv fn hash_val_rehash(mut h: HashVal, new_cap: u64) {
+    let cap: u64 = if new_cap < 16 { 16 } else { new_cap }
+    let ctrl: Vec<u8> = Vec.filled(cap, CTRL_EMPTY)
+    let slots: Vec<u32> = Vec.filled(cap, 0u32)
+    let mask = cap - 1
+    for i in 0..h.fields.len() {
+        let h32 = h.fields[i].h32.to_u64()
+        let tag = ctrl_tag(h32)
+        let s = h32 & mask
+        while ctrl[s] != CTRL_EMPTY {
+            s = (s + 1) & mask
+        }
+        ctrl[s] = tag
+        slots[s] = i.to_u32()
+    }
+    h.ctrl = move ctrl
+    h.slots = move slots
+}
+
+priv fn hash_val_ensure_cap(mut h: HashVal) {
+    let cap = h.ctrl.len()
+    if cap == 0 {
+        hash_val_rehash(mut h, 16)
+    } else if (h.fields.len() + 1) * 4 > cap * 3 {
+        hash_val_rehash(mut h, cap * 2)
+    }
+}
+
+@overflow(wrap)
+priv fn hash_val_find(h: HashVal, field: [u8], h32: u64) -> Option<(u64, u64)> {
+    let cap = h.ctrl.len()
+    if cap == 0 { return .None }
+    let mask = cap - 1
+    let tag = ctrl_tag(h32)
+    let s = h32 & mask
+    while true {
+        let c = h.ctrl[s]
+        if c == CTRL_EMPTY { return .None }
+        if c == tag {
+            let idx = h.slots[s].to_u64()
+            let fe = h.fields[idx]
+            if fe.h32.to_u64() == h32 && fe.f_len.to_u64() == field.len() {
+                let fo = fe.f_off.to_u64()
+                if std.bytes.eq(h.data[fo..fo + fe.f_len.to_u64()], field) {
+                    return .Some((idx, s))
+                }
+            }
+        }
+        s = (s + 1) & mask
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn hash_val_find_slot_by_idx(h: HashVal, entry_idx: u64, h32: u64) -> u64 {
+    let mask = h.ctrl.len() - 1
+    let tag = ctrl_tag(h32)
+    let target = entry_idx.to_u32()
+    let s = h32 & mask
+    while true {
+        if h.ctrl[s] == tag && h.slots[s] == target {
+            return s
+        }
+        s = (s + 1) & mask
+    }
+    s
+}
+
+@overflow(wrap)
+priv fn hash_val_delete_slot(mut h: HashVal, slot: u64) {
+    let mask = h.ctrl.len() - 1
+    let hole = slot
+    let scan = (hole + 1) & mask
+    while h.ctrl[scan] != CTRL_EMPTY {
+        let eidx = h.slots[scan].to_u64()
+        let home = h.fields[eidx].h32.to_u64() & mask
+        let dist_scan = (scan - home) & mask
+        let dist_hole = (scan - hole) & mask
+        if dist_scan >= dist_hole {
+            h.ctrl[hole] = h.ctrl[scan]
+            h.slots[hole] = h.slots[scan]
+            hole = scan
+        }
+        scan = (scan + 1) & mask
+    }
+    h.ctrl[hole] = CTRL_EMPTY
+}
+
+priv fn hash_val_compact_now(mut h: HashVal) {
+    let ndata: Vec<u8> = Vec.with_capacity_u8(h.live_bytes)
+    for i in 0..h.fields.len() {
+        let fe = h.fields[i]
+        let nfo = ndata.len().to_u32()
+        ndata.push_bytes(h.data[fe.f_off.to_u64()..fe.f_off.to_u64() + fe.f_len.to_u64()])
+        let nvo = ndata.len().to_u32()
+        ndata.push_bytes(h.data[fe.v_off.to_u64()..fe.v_off.to_u64() + fe.v_len.to_u64()])
+        h.fields[i].f_off = nfo
+        h.fields[i].v_off = nvo
+    }
+    h.data = move ndata
+}
+
+priv fn hash_val_maybe_compact(mut h: HashVal) {
+    if h.data.len() <= h.live_bytes * 2 + 4096 { return }
+    hash_val_compact_now(mut h)
+}
+
+priv fn hash_val_ensure_arena(mut h: HashVal, add_len: u64) fails { OutOfMemory } {
+    if add_len > ARENA_MAX_BYTES { fail OutOfMemory {} }
+    if h.data.len() <= ARENA_MAX_BYTES - add_len { return }
+    hash_val_compact_now(mut h)
+    if h.data.len() > ARENA_MAX_BYTES - add_len { fail OutOfMemory {} }
+}
+
+fn hash_val_can_fit_arena(h: HashVal, add_bytes: u64) -> bool {
+    add_bytes <= ARENA_MAX_BYTES && h.live_bytes <= ARENA_MAX_BYTES - add_bytes
+}
+
+fn hash_val_get(h: HashVal, sip_key: std.crypto.SipKey, field: [u8]) -> Option<[u8]> from { h } {
+    let h32 = hash_key(sip_key, field)
+    let .Some((idx, _)) = hash_val_find(h, field, h32) else { return .None }
+    let fe = h.fields[idx]
+    let vo = fe.v_off.to_u64()
+    .Some(h.data[vo..vo + fe.v_len.to_u64()])
+}
+
+fn hash_val_set(mut h: HashVal, sip_key: std.crypto.SipKey, field: [u8], value: [u8]) -> bool fails { OutOfMemory } {
+    let h32 = hash_key(sip_key, field)
+    if hash_val_find(h, field, h32) is .Some((idx, _)) {
+        let fe = h.fields[idx]
+        let old_vlen = fe.v_len.to_u64()
+        let nlen = value.len()
+        if old_vlen >= nlen {
+            if nlen > 0 {
+                std.Vec.copy_from_slice(mut h.data, fe.v_off.to_u64(), value, 0, nlen)
+            }
+            h.fields[idx].v_len = nlen.to_u32()
+            h.live_bytes = h.live_bytes - old_vlen + nlen
+            hash_val_maybe_compact(mut h)
+        } else {
+            hash_val_ensure_arena(mut h, nlen)?
+            let vo = h.data.len().to_u32()
+            h.data.push_bytes(value)
+            h.fields[idx].v_off = vo
+            h.fields[idx].v_len = nlen.to_u32()
+            h.live_bytes = h.live_bytes - old_vlen + nlen
+            hash_val_maybe_compact(mut h)
+        }
+        hash_val_recompute_cost(mut h)
+        false
+    } else {
+        hash_val_ensure_arena(mut h, field.len() + value.len())?
+        hash_val_ensure_cap(mut h)
+        let fo = h.data.len().to_u32()
+        h.data.push_bytes(field)
+        let vo = h.data.len().to_u32()
+        h.data.push_bytes(value)
+        let idx = h.fields.len()
+        h.fields.push(HashEntry {
+            f_off: fo,
+            f_len: field.len().to_u32(),
+            v_off: vo,
+            v_len: value.len().to_u32(),
+            h32: h32.to_u32(),
+        })
+        let mask = h.ctrl.len() - 1
+        let tag = ctrl_tag(h32)
+        let s = h32 & mask
+        while h.ctrl[s] != CTRL_EMPTY {
+            s = (s + 1) & mask
+        }
+        h.ctrl[s] = tag
+        h.slots[s] = idx.to_u32()
+        h.live_bytes += field.len() + value.len()
+        hash_val_recompute_cost(mut h)
+        true
+    }
+}
+
+fn hash_val_del(mut h: HashVal, sip_key: std.crypto.SipKey, field: [u8]) -> bool {
+    let h32 = hash_key(sip_key, field)
+    let .Some((idx, slot)) = hash_val_find(h, field, h32) else { return false }
+    let fe = h.fields[idx]
+    hash_val_delete_slot(mut h, slot)
+    h.live_bytes -= fe.f_len.to_u64() + fe.v_len.to_u64()
+    let last = h.fields.len() - 1
+    if idx != last {
+        let moved = h.fields[last]
+        h.fields[idx] = moved
+        let mslot = hash_val_find_slot_by_idx(h, last, moved.h32.to_u64())
+        h.slots[mslot] = idx.to_u32()
+    }
+    h.fields.truncate(last)
+    hash_val_maybe_compact(mut h)
+    hash_val_recompute_cost(mut h)
+    true
+}
+
+priv fn hash_promote_from_packed(packed: [u8], sip_key: std.crypto.SipKey) -> HashVal fails { OutOfMemory } {
+    let h = HashVal {}
+    let count = hash_packed_count(packed)
+    let pos: u64 = 2
+    for _ in 0..count {
+        let flen = std.bytes.load_u16_le(packed, pos).to_u64()
+        let vlen = std.bytes.load_u16_le(packed, pos + 2).to_u64()
+        let fstart = pos + 4
+        let vstart = fstart + flen
+        let next = vstart + vlen
+        let _ = hash_val_set(mut h, sip_key, packed[fstart..vstart], packed[vstart..next])?
+        pos = next
+    }
+    h
+}
+
+// Compact list (ListVal power-of-2 ring buffer)
+
+struct ListVal {
+    items: Vec<u64> = [],
+    head: u64 = 0,
+    len: u64 = 0,
+    data: Vec<u8> = [],
+    live_bytes: u64 = 0,
+    byte_cost: u64 = 0,
+}
+
+@inline
+fn list_val_len(l: ListVal) -> u64 {
+    l.len
+}
+
+priv fn list_next_pow2(n: u64) -> u64 {
+    if n == 0 { return 0 }
+    let cap: u64 = 8
+    while cap < n {
+        cap *= 2
+    }
+    cap
+}
+
+@overflow(wrap)
+priv fn list_ring_grow(mut l: ListVal) {
+    let old_cap = l.items.len()
+    let new_cap: u64 = if old_cap == 0 { 8 } else { old_cap * 2 }
+    let nitems: Vec<u64> = Vec.filled(new_cap, 0u64)
+    if l.len > 0 && old_cap > 0 {
+        let mask = old_cap - 1
+        for i in 0..l.len {
+            nitems[i] = l.items[(l.head + i) & mask]
+        }
+    }
+    l.items = move nitems
+    l.head = 0
+}
+
+@overflow(wrap)
+priv fn list_ring_push_front(mut l: ListVal, w: u64) {
+    if l.len == l.items.len() {
+        list_ring_grow(mut l)
+    }
+    let mask = l.items.len() - 1
+    l.head = (l.head - 1) & mask
+    l.items[l.head] = w
+    l.len += 1
+}
+
+@overflow(wrap)
+priv fn list_ring_push_back(mut l: ListVal, w: u64) {
+    if l.len == l.items.len() {
+        list_ring_grow(mut l)
+    }
+    let mask = l.items.len() - 1
+    let tail = (l.head + l.len) & mask
+    l.items[tail] = w
+    l.len += 1
+}
+
+@overflow(wrap)
+priv fn list_ring_pop_front(mut l: ListVal) -> Option<u64> {
+    if l.len == 0 { return .None }
+    let w = l.items[l.head]
+    let mask = l.items.len() - 1
+    l.head = (l.head + 1) & mask
+    l.len -= 1
+    if l.len == 0 { l.head = 0 }
+    .Some(w)
+}
+
+@overflow(wrap)
+priv fn list_ring_pop_back(mut l: ListVal) -> Option<u64> {
+    if l.len == 0 { return .None }
+    l.len -= 1
+    let mask = l.items.len() - 1
+    let tail = (l.head + l.len) & mask
+    let w = l.items[tail]
+    if l.len == 0 { l.head = 0 }
+    .Some(w)
+}
+
+@inline
+@overflow(wrap)
+priv fn list_ring_get(l: ListVal, idx: u64) -> Option<u64> {
+    if idx >= l.len { return .None }
+    let mask = l.items.len() - 1
+    .Some(l.items[(l.head + idx) & mask])
+}
+
+@inline
+@overflow(wrap)
+priv fn list_ring_set(mut l: ListVal, idx: u64, w: u64) {
+    let mask = l.items.len() - 1
+    l.items[(l.head + idx) & mask] = w
+}
+
+priv fn list_val_reset(mut l: ListVal) {
+    l.items = []
+    l.head = 0
+    l.len = 0
+    l.data = []
+    l.live_bytes = 0
+    l.byte_cost = 0
+}
+
+priv fn list_val_recompute_cost(mut l: ListVal) {
+    l.byte_cost = COLL_OVERHEAD + l.live_bytes + l.len * 8
+}
+
+priv fn list_val_compact_now(mut l: ListVal) {
+    let ndata: Vec<u8> = Vec.with_capacity_u8(l.live_bytes)
+    let cap = list_next_pow2(l.len)
+    let nitems: Vec<u64> = if cap == 0 { [] } else { Vec.filled(cap, 0u64) }
+    let n = l.len
+    for i in 0..n {
+        if list_ring_get(l, i) is .Some(word) {
+            let off = pair_off(word)
+            let len = pair_len(word)
+            let noff = ndata.len()
+            ndata.push_bytes(l.data[off..off + len])
+            nitems[i] = pack_u32_pair(noff, len)
+        }
+    }
+    l.data = move ndata
+    l.items = move nitems
+    l.head = 0
+}
+
+priv fn list_val_maybe_compact(mut l: ListVal) {
+    if l.data.len() <= l.live_bytes * 2 + 4096 { return }
+    list_val_compact_now(mut l)
+}
+
+priv fn list_val_ensure_arena(mut l: ListVal, add_len: u64) fails { OutOfMemory } {
+    if add_len > ARENA_MAX_BYTES { fail OutOfMemory {} }
+    if l.data.len() <= ARENA_MAX_BYTES - add_len { return }
+    list_val_compact_now(mut l)
+    if l.data.len() > ARENA_MAX_BYTES - add_len { fail OutOfMemory {} }
+}
+
+fn list_val_can_fit_arena(l: ListVal, add_bytes: u64) -> bool {
+    add_bytes <= ARENA_MAX_BYTES && l.live_bytes <= ARENA_MAX_BYTES - add_bytes
+}
+
+fn list_val_push_front(mut l: ListVal, elem: [u8]) fails { OutOfMemory } {
+    list_val_ensure_arena(mut l, elem.len())?
+    let off = l.data.len()
+    l.data.push_bytes(elem)
+    list_ring_push_front(mut l, pack_u32_pair(off, elem.len()))
+    l.live_bytes += elem.len()
+    list_val_recompute_cost(mut l)
+}
+
+fn list_val_push_back(mut l: ListVal, elem: [u8]) fails { OutOfMemory } {
+    list_val_ensure_arena(mut l, elem.len())?
+    let off = l.data.len()
+    l.data.push_bytes(elem)
+    list_ring_push_back(mut l, pack_u32_pair(off, elem.len()))
+    l.live_bytes += elem.len()
+    list_val_recompute_cost(mut l)
+}
+
+fn list_val_pop_front(mut l: ListVal) -> Option<Vec<u8>> {
+    let .Some(word) = list_ring_pop_front(mut l) else { return .None }
+    let off = pair_off(word)
+    let len = pair_len(word)
+    let out = l.data[off..off + len].to_vec()
+    l.live_bytes -= len
+    list_val_maybe_compact(mut l)
+    list_val_recompute_cost(mut l)
+    .Some(move out)
+}
+
+fn list_val_pop_back(mut l: ListVal) -> Option<Vec<u8>> {
+    let .Some(word) = list_ring_pop_back(mut l) else { return .None }
+    let off = pair_off(word)
+    let len = pair_len(word)
+    let out = l.data[off..off + len].to_vec()
+    l.live_bytes -= len
+    list_val_maybe_compact(mut l)
+    list_val_recompute_cost(mut l)
+    .Some(move out)
+}
+
+fn list_val_get(l: ListVal, idx: u64) -> Option<[u8]> from { l } {
+    let .Some(w) = list_ring_get(l, idx) else { return .None }
+    let off = pair_off(w)
+    let len = pair_len(w)
+    .Some(l.data[off..off + len])
+}
+
+fn list_val_set(mut l: ListVal, idx: u64, elem: [u8]) -> bool fails { OutOfMemory } {
+    if idx >= l.len { return false }
+    let .Some(old_w) = list_ring_get(l, idx) else { return false }
+    list_val_ensure_arena(mut l, elem.len())?
+    let new_off = l.data.len()
+    l.data.push_bytes(elem)
+    l.live_bytes = l.live_bytes - pair_len(old_w) + elem.len()
+    list_ring_set(mut l, idx, pack_u32_pair(new_off, elem.len()))
+    list_val_maybe_compact(mut l)
+    list_val_recompute_cost(mut l)
+    true
+}
+
+fn list_val_trim(mut l: ListVal, start: u64, stop_excl: u64) {
+    if start == 0 && stop_excl == l.len { return }
+    let keep = stop_excl - start
+    for _ in 0..start {
+        if list_ring_pop_front(mut l) is .Some(w) {
+            l.live_bytes -= pair_len(w)
+        }
+    }
+    let drop_back = if l.len > keep { l.len - keep } else { 0 }
+    for _ in 0..drop_back {
+        if list_ring_pop_back(mut l) is .Some(w) {
+            l.live_bytes -= pair_len(w)
+        }
+    }
+    list_val_maybe_compact(mut l)
+    list_val_recompute_cost(mut l)
+}
+
+fn list_val_rem(mut l: ListVal, count: i64, target: [u8]) -> u64 {
+    let removed: u64 = 0
+    let tlen = target.len()
+    let n = l.len
+    if count >= 0 {
+        let limit: u64 = if count == 0 { n } else { count.to_u64() }
+        let kept: Vec<u64> = Vec.with_capacity(n)
+        for i in 0..n {
+            if list_ring_get(l, i) is .Some(w) {
+                let off = pair_off(w)
+                let len = pair_len(w)
+                if removed < limit && len == tlen && std.bytes.eq(l.data[off..off + len], target) {
+                    l.live_bytes -= len
+                    removed += 1
+                } else {
+                    kept.push(w)
+                }
+            }
+        }
+        if removed > 0 {
+            let cap = list_next_pow2(kept.len())
+            let nitems: Vec<u64> = if cap == 0 { [] } else { Vec.filled(cap, 0u64) }
+            for i in 0..kept.len() {
+                nitems[i] = kept[i]
+            }
+            l.items = move nitems
+            l.head = 0
+            l.len = kept.len()
+        }
+    } else {
+        let limit: u64 = abs_i64_to_u64(count)
+        let kept_rev: Vec<u64> = Vec.with_capacity(n)
+        let i = n
+        while i > 0 {
+            i -= 1
+            if list_ring_get(l, i) is .Some(w) {
+                let off = pair_off(w)
+                let len = pair_len(w)
+                if removed < limit && len == tlen && std.bytes.eq(l.data[off..off + len], target) {
+                    l.live_bytes -= len
+                    removed += 1
+                } else {
+                    kept_rev.push(w)
+                }
+            }
+        }
+        if removed > 0 {
+            let klen = kept_rev.len()
+            let cap = list_next_pow2(klen)
+            let nitems: Vec<u64> = if cap == 0 { [] } else { Vec.filled(cap, 0u64) }
+            for j in 0..klen {
+                nitems[j] = kept_rev[klen - 1 - j]
+            }
+            l.items = move nitems
+            l.head = 0
+            l.len = klen
+        }
+    }
+    if removed > 0 {
+        list_val_maybe_compact(mut l)
+        list_val_recompute_cost(mut l)
+    }
+    removed
+}
+
+// Compact set (IntSet and general byte set)
+
+@derive(Copy)
+struct SetEntry {
+    off: u32,
+    len: u32,
+    h32: u32,
+}
+
+struct SetVal {
+    is_intset: bool = true,
+    ints: Vec<i64> = [],
+    data: Vec<u8> = [],
+    live_bytes: u64 = 0,
+    members: Vec<SetEntry> = [],
+    ctrl: Vec<u8> = [],
+    slots: Vec<u32> = [],
+    byte_cost: u64 = 0,
+}
+
+priv fn set_val_reset(mut s: SetVal) {
+    s.is_intset = true
+    s.ints = []
+    s.data = []
+    s.live_bytes = 0
+    s.members = []
+    s.ctrl = []
+    s.slots = []
+    s.byte_cost = 0
+}
+
+priv fn set_val_recompute_cost(mut s: SetVal) {
+    if s.is_intset {
+        s.byte_cost = COLL_OVERHEAD + s.ints.len() * 8
+    } else {
+        s.byte_cost = COLL_OVERHEAD + s.live_bytes + s.members.len() * 12
+    }
+}
+
+fn set_val_len(s: SetVal) -> u64 {
+    if s.is_intset { s.ints.len() } else { s.members.len() }
+}
+
+priv fn intset_str_bytes(s: SetVal) -> u64 {
+    let total: u64 = 0
+    for v in s.ints {
+        total += i64_decimal_len(v)
+    }
+    total
+}
+
+fn set_val_can_fit_arena(s: SetVal, add_bytes: u64, promoting: bool) -> bool {
+    if add_bytes > ARENA_MAX_BYTES { return false }
+    if s.is_intset {
+        if !promoting { return true }
+        intset_str_bytes(s) <= ARENA_MAX_BYTES - add_bytes
+    } else {
+        s.live_bytes <= ARENA_MAX_BYTES - add_bytes
+    }
+}
+
+priv fn intset_bsearch(ints: [i64], target: i64) -> (bool, u64) {
+    let lo: u64 = 0
+    let hi = ints.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let v = ints[mid]
+        if v == target { return (true, mid) }
+        if v < target { lo = mid + 1 } else { hi = mid }
+    }
+    (false, lo)
+}
+
+@overflow(wrap)
+priv fn set_val_rehash(mut s: SetVal, new_cap: u64) {
+    let cap: u64 = if new_cap < 16 { 16 } else { new_cap }
+    let ctrl: Vec<u8> = Vec.filled(cap, CTRL_EMPTY)
+    let slots: Vec<u32> = Vec.filled(cap, 0u32)
+    let mask = cap - 1
+    for i in 0..s.members.len() {
+        let h32 = s.members[i].h32.to_u64()
+        let tag = ctrl_tag(h32)
+        let pos = h32 & mask
+        while ctrl[pos] != CTRL_EMPTY {
+            pos = (pos + 1) & mask
+        }
+        ctrl[pos] = tag
+        slots[pos] = i.to_u32()
+    }
+    s.ctrl = move ctrl
+    s.slots = move slots
+}
+
+priv fn set_val_ensure_cap(mut s: SetVal) {
+    let cap = s.ctrl.len()
+    if cap == 0 {
+        set_val_rehash(mut s, 16)
+    } else if (s.members.len() + 1) * 4 > cap * 3 {
+        set_val_rehash(mut s, cap * 2)
+    }
+}
+
+@overflow(wrap)
+priv fn set_val_find_bytes(s: SetVal, member: [u8], h32: u64) -> Option<(u64, u64)> {
+    let cap = s.ctrl.len()
+    if cap == 0 { return .None }
+    let mask = cap - 1
+    let tag = ctrl_tag(h32)
+    let pos = h32 & mask
+    while true {
+        let c = s.ctrl[pos]
+        if c == CTRL_EMPTY { return .None }
+        if c == tag {
+            let idx = s.slots[pos].to_u64()
+            let me = s.members[idx]
+            if me.h32.to_u64() == h32 && me.len.to_u64() == member.len() {
+                let off = me.off.to_u64()
+                if std.bytes.eq(s.data[off..off + me.len.to_u64()], member) {
+                    return .Some((idx, pos))
+                }
+            }
+        }
+        pos = (pos + 1) & mask
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn set_val_find_slot_by_idx(s: SetVal, entry_idx: u64, h32: u64) -> u64 {
+    let mask = s.ctrl.len() - 1
+    let tag = ctrl_tag(h32)
+    let target = entry_idx.to_u32()
+    let pos = h32 & mask
+    while true {
+        if s.ctrl[pos] == tag && s.slots[pos] == target {
+            return pos
+        }
+        pos = (pos + 1) & mask
+    }
+    pos
+}
+
+@overflow(wrap)
+priv fn set_val_delete_slot(mut s: SetVal, slot: u64) {
+    let mask = s.ctrl.len() - 1
+    let hole = slot
+    let scan = (hole + 1) & mask
+    while s.ctrl[scan] != CTRL_EMPTY {
+        let eidx = s.slots[scan].to_u64()
+        let home = s.members[eidx].h32.to_u64() & mask
+        let dist_scan = (scan - home) & mask
+        let dist_hole = (scan - hole) & mask
+        if dist_scan >= dist_hole {
+            s.ctrl[hole] = s.ctrl[scan]
+            s.slots[hole] = s.slots[scan]
+            hole = scan
+        }
+        scan = (scan + 1) & mask
+    }
+    s.ctrl[hole] = CTRL_EMPTY
+}
+
+priv fn set_val_compact_now(mut s: SetVal) {
+    let ndata: Vec<u8> = Vec.with_capacity_u8(s.live_bytes)
+    for i in 0..s.members.len() {
+        let me = s.members[i]
+        let noff = ndata.len().to_u32()
+        ndata.push_bytes(s.data[me.off.to_u64()..me.off.to_u64() + me.len.to_u64()])
+        s.members[i].off = noff
+    }
+    s.data = move ndata
+}
+
+priv fn set_val_maybe_compact(mut s: SetVal) {
+    if s.data.len() <= s.live_bytes * 2 + 4096 { return }
+    set_val_compact_now(mut s)
+}
+
+priv fn set_val_ensure_arena(mut s: SetVal, add_len: u64) fails { OutOfMemory } {
+    if add_len > ARENA_MAX_BYTES { fail OutOfMemory {} }
+    if s.data.len() <= ARENA_MAX_BYTES - add_len { return }
+    set_val_compact_now(mut s)
+    if s.data.len() > ARENA_MAX_BYTES - add_len { fail OutOfMemory {} }
+}
+
+priv fn set_val_insert_bytes_raw(mut s: SetVal, sip_key: std.crypto.SipKey, member: [u8]) -> bool fails { OutOfMemory } {
+    let h32 = hash_key(sip_key, member)
+    if set_val_find_bytes(s, member, h32) is .Some(_) {
+        return false
+    }
+    set_val_ensure_arena(mut s, member.len())?
+    set_val_ensure_cap(mut s)
+    let off = s.data.len().to_u32()
+    s.data.push_bytes(member)
+    let idx = s.members.len()
+    s.members.push(SetEntry { off, len: member.len().to_u32(), h32: h32.to_u32() })
+    let mask = s.ctrl.len() - 1
+    let tag = ctrl_tag(h32)
+    let pos = h32 & mask
+    while s.ctrl[pos] != CTRL_EMPTY {
+        pos = (pos + 1) & mask
+    }
+    s.ctrl[pos] = tag
+    s.slots[pos] = idx.to_u32()
+    s.live_bytes += member.len()
+    true
+}
+
+priv fn set_val_promote(mut s: SetVal, sip_key: std.crypto.SipKey) fails { OutOfMemory } {
+    if !s.is_intset { return }
+    let old_ints = std.mem.replace(mut s.ints, [])
+    s.is_intset = false
+    let fmt = std.bytes.Bytes.with_capacity(24)
+    for v in old_ints {
+        fmt.clear()
+        fmt.push_i64(v)
+        let _ = set_val_insert_bytes_raw(mut s, sip_key, fmt)?
+    }
+}
+
+fn set_val_contains(s: SetVal, sip_key: std.crypto.SipKey, member: [u8]) -> bool {
+    if s.is_intset {
+        let parsed = try { integer(member)? } catch { InvalidInteger {} => return false }
+        let (found, _) = intset_bsearch(s.ints, parsed)
+        found
+    } else {
+        let h32 = hash_key(sip_key, member)
+        set_val_find_bytes(s, member, h32) is .Some(_)
+    }
+}
+
+fn set_val_add(mut s: SetVal, sip_key: std.crypto.SipKey, member: [u8]) -> bool fails { OutOfMemory } {
+    if s.is_intset {
+        let parsed_ok: Option<i64> = try {
+            let v = integer(member)?
+            .Some(v)
+        } catch {
+            InvalidInteger {} => .None,
+        }
+        if parsed_ok is .Some(v) {
+            let (found, pos) = intset_bsearch(s.ints, v)
+            if found { return false }
+            if s.ints.len() < INTSET_MAX_ITEMS {
+                try {
+                    s.ints.insert(pos, v)?
+                } catch {
+                    std.NotFound {} => s.ints.push(v),
+                }
+                set_val_recompute_cost(mut s)
+                return true
+            }
+        }
+        set_val_promote(mut s, sip_key)?
+    }
+    let added = set_val_insert_bytes_raw(mut s, sip_key, member)?
+    set_val_recompute_cost(mut s)
+    added
+}
+
+fn set_val_remove(mut s: SetVal, sip_key: std.crypto.SipKey, member: [u8]) -> bool {
+    if s.is_intset {
+        let parsed = try { integer(member)? } catch { InvalidInteger {} => return false }
+        let (found, pos) = intset_bsearch(s.ints, parsed)
+        if !found { return false }
+        let _ = try { s.ints.remove(pos)? } catch { std.NotFound {} => 0 }
+        set_val_recompute_cost(mut s)
+        return true
+    }
+    let h32 = hash_key(sip_key, member)
+    let .Some((idx, slot)) = set_val_find_bytes(s, member, h32) else { return false }
+    let me = s.members[idx]
+    set_val_delete_slot(mut s, slot)
+    s.live_bytes -= me.len.to_u64()
+    let last = s.members.len() - 1
+    if idx != last {
+        let moved = s.members[last]
+        s.members[idx] = moved
+        let mslot = set_val_find_slot_by_idx(s, last, moved.h32.to_u64())
+        s.slots[mslot] = idx.to_u32()
+    }
+    s.members.truncate(last)
+    set_val_maybe_compact(mut s)
+    set_val_recompute_cost(mut s)
+    true
+}
+
+fn set_val_member_at(s: SetVal, idx: u64, mut buf: std.bytes.Bytes) -> [u8] from { s, buf } {
+    if s.is_intset {
+        buf.clear()
+        buf.push_i64(s.ints[idx])
+        buf
+    } else {
+        let me = s.members[idx]
+        let off = me.off.to_u64()
+        s.data[off..off + me.len.to_u64()]
+    }
+}
+
+// Compact sorted set (hash index and 2-level chunked B-tree)
+
+@derive(Copy)
+struct ZMember {
+    off: u32,
+    len: u32,
+    h32: u32,
+    score: f64,
+}
+
+struct ZSetVal {
+    data: Vec<u8> = [],
+    live_bytes: u64 = 0,
+    members: Vec<ZMember> = [],
+    ctrl: Vec<u8> = [],
+    slots: Vec<u32> = [],
+    blocks: Vec<Vec<u32>> = [],
+    byte_cost: u64 = 0,
+}
+
+priv fn zset_val_reset(mut z: ZSetVal) {
+    z.data = []
+    z.live_bytes = 0
+    z.members = []
+    z.ctrl = []
+    z.slots = []
+    z.blocks = []
+    z.byte_cost = 0
+}
+
+priv fn zset_val_recompute_cost(mut z: ZSetVal) {
+    z.byte_cost = COLL_OVERHEAD + z.live_bytes + z.members.len() * 24 + z.blocks.len() * 24
+}
+
+fn zset_val_len(z: ZSetVal) -> u64 {
+    z.members.len()
+}
+
+@inline
+priv fn zmember_bytes(z: ZSetVal, id: u64) -> [u8] from { z } {
+    let m = z.members[id]
+    let off = m.off.to_u64()
+    z.data[off..off + m.len.to_u64()]
+}
+
+priv fn zcmp_key(z: ZSetVal, id: u64, score: f64, member: [u8]) -> Ordering {
+    let m = z.members[id]
+    if m.score < score { return .Less }
+    if m.score > score { return .Greater }
+    std.bytes.cmp(zmember_bytes(z, id), member)
+}
+
+@overflow(wrap)
+priv fn zset_rehash(mut z: ZSetVal, new_cap: u64) {
+    let cap: u64 = if new_cap < 16 { 16 } else { new_cap }
+    let ctrl: Vec<u8> = Vec.filled(cap, CTRL_EMPTY)
+    let slots: Vec<u32> = Vec.filled(cap, 0u32)
+    let mask = cap - 1
+    for i in 0..z.members.len() {
+        let h32 = z.members[i].h32.to_u64()
+        let tag = ctrl_tag(h32)
+        let pos = h32 & mask
+        while ctrl[pos] != CTRL_EMPTY {
+            pos = (pos + 1) & mask
+        }
+        ctrl[pos] = tag
+        slots[pos] = i.to_u32()
+    }
+    z.ctrl = move ctrl
+    z.slots = move slots
+}
+
+priv fn zset_ensure_cap(mut z: ZSetVal) {
+    let cap = z.ctrl.len()
+    if cap == 0 {
+        zset_rehash(mut z, 16)
+    } else if (z.members.len() + 1) * 4 > cap * 3 {
+        zset_rehash(mut z, cap * 2)
+    }
+}
+
+@overflow(wrap)
+priv fn zset_find_hash(z: ZSetVal, member: [u8], h32: u64) -> Option<(u64, u64)> {
+    let cap = z.ctrl.len()
+    if cap == 0 { return .None }
+    let mask = cap - 1
+    let tag = ctrl_tag(h32)
+    let pos = h32 & mask
+    while true {
+        let c = z.ctrl[pos]
+        if c == CTRL_EMPTY { return .None }
+        if c == tag {
+            let idx = z.slots[pos].to_u64()
+            let m = z.members[idx]
+            if m.h32.to_u64() == h32 && m.len.to_u64() == member.len() {
+                let off = m.off.to_u64()
+                if std.bytes.eq(z.data[off..off + m.len.to_u64()], member) {
+                    return .Some((idx, pos))
+                }
+            }
+        }
+        pos = (pos + 1) & mask
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn zset_find_slot_by_idx(z: ZSetVal, entry_idx: u64, h32: u64) -> u64 {
+    let mask = z.ctrl.len() - 1
+    let tag = ctrl_tag(h32)
+    let target = entry_idx.to_u32()
+    let pos = h32 & mask
+    while true {
+        if z.ctrl[pos] == tag && z.slots[pos] == target {
+            return pos
+        }
+        pos = (pos + 1) & mask
+    }
+    pos
+}
+
+@overflow(wrap)
+priv fn zset_delete_slot(mut z: ZSetVal, slot: u64) {
+    let mask = z.ctrl.len() - 1
+    let hole = slot
+    let scan = (hole + 1) & mask
+    while z.ctrl[scan] != CTRL_EMPTY {
+        let eidx = z.slots[scan].to_u64()
+        let home = z.members[eidx].h32.to_u64() & mask
+        let dist_scan = (scan - home) & mask
+        let dist_hole = (scan - hole) & mask
+        if dist_scan >= dist_hole {
+            z.ctrl[hole] = z.ctrl[scan]
+            z.slots[hole] = z.slots[scan]
+            hole = scan
+        }
+        scan = (scan + 1) & mask
+    }
+    z.ctrl[hole] = CTRL_EMPTY
+}
+
+priv fn zset_compact_now(mut z: ZSetVal) {
+    let ndata: Vec<u8> = Vec.with_capacity_u8(z.live_bytes)
+    for i in 0..z.members.len() {
+        let m = z.members[i]
+        let noff = ndata.len().to_u32()
+        ndata.push_bytes(z.data[m.off.to_u64()..m.off.to_u64() + m.len.to_u64()])
+        z.members[i].off = noff
+    }
+    z.data = move ndata
+}
+
+priv fn zset_maybe_compact(mut z: ZSetVal) {
+    if z.data.len() <= z.live_bytes * 2 + 4096 { return }
+    zset_compact_now(mut z)
+}
+
+priv fn zset_ensure_arena(mut z: ZSetVal, add_len: u64) fails { OutOfMemory } {
+    if add_len > ARENA_MAX_BYTES { fail OutOfMemory {} }
+    if z.data.len() <= ARENA_MAX_BYTES - add_len { return }
+    zset_compact_now(mut z)
+    if z.data.len() > ARENA_MAX_BYTES - add_len { fail OutOfMemory {} }
+}
+
+fn zset_val_can_fit_arena(z: ZSetVal, add_bytes: u64) -> bool {
+    add_bytes <= ARENA_MAX_BYTES && z.live_bytes <= ARENA_MAX_BYTES - add_bytes
+}
+
+priv fn zset_locate_block(z: ZSetVal, score: f64, member: [u8]) -> u64 {
+    if z.blocks.len() <= 1 { return 0 }
+    let lo: u64 = 0
+    let hi = z.blocks.len() - 1
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let blk = z.blocks[mid]
+        let last_id = blk[blk.len() - 1].to_u64()
+        match zcmp_key(z, last_id, score, member) {
+            .Less => lo = mid + 1,
+            .Equal | .Greater => hi = mid,
+        }
+    }
+    lo
+}
+
+priv fn zset_block_insert(mut z: ZSetVal, id: u64, score: f64, member: [u8]) {
+    if z.blocks.is_empty() {
+        let b: Vec<u32> = [id.to_u32()]
+        z.blocks.push(move b)
+        return
+    }
+    let bi = zset_locate_block(z, score, member)
+    let lo: u64 = 0
+    let hi = z.blocks[bi].len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let mid_id = z.blocks[bi][mid].to_u64()
+        match zcmp_key(z, mid_id, score, member) {
+            .Less => lo = mid + 1,
+            .Equal | .Greater => hi = mid,
+        }
+    }
+    try {
+        z.blocks[bi].insert(lo, id.to_u32())?
+    } catch {
+        std.NotFound {} => z.blocks[bi].push(id.to_u32()),
+    }
+    if z.blocks[bi].len() >= ZSET_LEAF_MAX {
+        let right: Vec<u32> = Vec.with_capacity(ZSET_LEAF_TARGET)
+        for j in ZSET_LEAF_TARGET..z.blocks[bi].len() {
+            right.push(z.blocks[bi][j])
+        }
+        z.blocks[bi].truncate(ZSET_LEAF_TARGET)
+        z.blocks.push(move right)
+        let cur = z.blocks.len() - 1
+        while cur > bi + 1 {
+            let tmp = std.mem.replace(mut z.blocks[cur], [])
+            let prev = std.mem.replace(mut z.blocks[cur - 1], move tmp)
+            z.blocks[cur] = move prev
+            cur -= 1
+        }
+    }
+}
+
+priv fn zset_block_remove(mut z: ZSetVal, id: u64, score: f64, member: [u8]) {
+    if z.blocks.is_empty() { return }
+    let bi = zset_locate_block(z, score, member)
+    let target = id.to_u32()
+    let pos: Option<u64> = for j in 0..z.blocks[bi].len() {
+        if z.blocks[bi][j] == target { break .Some(j) }
+    } else { .None }
+    if pos is .Some(j) {
+        let _ = try { z.blocks[bi].remove(j)? } catch { std.NotFound {} => 0u32 }
+        if z.blocks[bi].is_empty() {
+            let _ = try { z.blocks.remove(bi)? } catch { std.NotFound {} => [] }
+        } else if z.blocks.len() > 1 && z.blocks[bi].len() < ZSET_LEAF_TARGET / 4 {
+            if bi > 0 && z.blocks[bi - 1].len() + z.blocks[bi].len() <= ZSET_LEAF_TARGET {
+                let tail = std.mem.replace(mut z.blocks[bi], [])
+                for id_v in tail {
+                    z.blocks[bi - 1].push(id_v)
+                }
+                let _ = try { z.blocks.remove(bi)? } catch { std.NotFound {} => [] }
+            } else if bi + 1 < z.blocks.len() && z.blocks[bi].len() + z.blocks[bi + 1].len() <= ZSET_LEAF_TARGET {
+                let tail = std.mem.replace(mut z.blocks[bi + 1], [])
+                for id_v in tail {
+                    z.blocks[bi].push(id_v)
+                }
+                let _ = try { z.blocks.remove(bi + 1)? } catch { std.NotFound {} => [] }
+            }
+        }
+    }
+}
+
+priv fn zset_block_replace_id(mut z: ZSetVal, old_id: u64, new_id: u64, score: f64, member: [u8]) {
+    if z.blocks.is_empty() { return }
+    let bi = zset_locate_block(z, score, member)
+    let target = old_id.to_u32()
+    for j in 0..z.blocks[bi].len() {
+        if z.blocks[bi][j] == target {
+            z.blocks[bi][j] = new_id.to_u32()
+            return
+        }
+    }
+}
+
+fn zset_val_score(z: ZSetVal, sip_key: std.crypto.SipKey, member: [u8]) -> Option<f64> {
+    let h32 = hash_key(sip_key, member)
+    let .Some((idx, _)) = zset_find_hash(z, member, h32) else { return .None }
+    .Some(z.members[idx].score)
+}
+
+fn zset_val_rank(z: ZSetVal, sip_key: std.crypto.SipKey, member: [u8]) -> Option<u64> {
+    let h32 = hash_key(sip_key, member)
+    let .Some((idx, _)) = zset_find_hash(z, member, h32) else { return .None }
+    let score = z.members[idx].score
+    let bi = zset_locate_block(z, score, member)
+    let rank: u64 = 0
+    for b in 0..bi {
+        rank += z.blocks[b].len()
+    }
+    let target = idx.to_u32()
+    for j in 0..z.blocks[bi].len() {
+        if z.blocks[bi][j] == target {
+            return .Some(rank + j)
+        }
+    }
+    .None
+}
+
+@derive(Copy)
+struct ZAddFlags {
+    nx: bool = false,
+    xx: bool = false,
+    gt: bool = false,
+    lt: bool = false,
+    ch: bool = false,
+}
+
+@derive(Copy)
+struct ZAddResult {
+    added: bool = false,
+    changed: bool = false,
+}
+
+fn zset_val_add(mut z: ZSetVal, sip_key: std.crypto.SipKey, member: [u8], score: f64, flags: ZAddFlags) -> ZAddResult fails { OutOfMemory } {
+    let norm_score = if score == 0.0 { 0.0 } else { score }
+    let h32 = hash_key(sip_key, member)
+    if zset_find_hash(z, member, h32) is .Some((idx, _)) {
+        if flags.nx { return ZAddResult {} }
+        let old_score = z.members[idx].score
+        if norm_score == old_score { return ZAddResult {} }
+        if flags.gt && !(norm_score > old_score) { return ZAddResult {} }
+        if flags.lt && !(norm_score < old_score) { return ZAddResult {} }
+        zset_block_remove(mut z, idx, old_score, member)
+        z.members[idx].score = norm_score
+        zset_block_insert(mut z, idx, norm_score, member)
+        zset_val_recompute_cost(mut z)
+        return ZAddResult { added: false, changed: true }
+    }
+    if flags.xx { return ZAddResult {} }
+    zset_ensure_arena(mut z, member.len())?
+    zset_ensure_cap(mut z)
+    let off = z.data.len().to_u32()
+    z.data.push_bytes(member)
+    let idx = z.members.len()
+    z.members.push(ZMember {
+        off,
+        len: member.len().to_u32(),
+        h32: h32.to_u32(),
+        score: norm_score,
+    })
+    let mask = z.ctrl.len() - 1
+    let tag = ctrl_tag(h32)
+    let pos = h32 & mask
+    while z.ctrl[pos] != CTRL_EMPTY {
+        pos = (pos + 1) & mask
+    }
+    z.ctrl[pos] = tag
+    z.slots[pos] = idx.to_u32()
+    z.live_bytes += member.len()
+    zset_block_insert(mut z, idx, norm_score, member)
+    zset_val_recompute_cost(mut z)
+    ZAddResult { added: true, changed: true }
+}
+
+fn zset_val_remove(mut z: ZSetVal, sip_key: std.crypto.SipKey, member: [u8]) -> bool {
+    let h32 = hash_key(sip_key, member)
+    let .Some((idx, slot)) = zset_find_hash(z, member, h32) else { return false }
+    let m = z.members[idx]
+    zset_block_remove(mut z, idx, m.score, member)
+    zset_delete_slot(mut z, slot)
+    z.live_bytes -= m.len.to_u64()
+    let last = z.members.len() - 1
+    if idx != last {
+        let moved = z.members[last]
+        let moved_bytes = z.data[moved.off.to_u64()..moved.off.to_u64() + moved.len.to_u64()].to_vec()
+        z.members[idx] = moved
+        let mslot = zset_find_slot_by_idx(z, last, moved.h32.to_u64())
+        z.slots[mslot] = idx.to_u32()
+        zset_block_replace_id(mut z, last, idx, moved.score, moved_bytes)
+    }
+    z.members.truncate(last)
+    zset_maybe_compact(mut z)
+    zset_val_recompute_cost(mut z)
+    true
+}
+
+@derive(Copy)
+struct ScoreBound {
+    val: f64,
+    exclusive: bool,
+}
+
+fn parse_score_bound(bytes: [u8]) -> Option<ScoreBound> {
+    if bytes.len() == 0 { return .None }
+    if eq_letters(bytes, "-inf") {
+        return .Some(ScoreBound { val: 0.0 - std.f64.INFINITY, exclusive: false })
+    }
+    if eq_letters(bytes, "+inf") || eq_letters(bytes, "inf") {
+        return .Some(ScoreBound { val: std.f64.INFINITY, exclusive: false })
+    }
+    let excl = bytes[0] == '('
+    let slice = if excl { bytes[1..bytes.len()] } else { bytes }
+    let v = try { parse_redis_f64(slice)? } catch { InvalidFloat {} => return .None }
+    if std.f64.is_nan(v) { return .None }
+    .Some(ScoreBound { val: v, exclusive: excl })
+}
+
+@inline
+fn score_in_bounds(score: f64, lo: ScoreBound, hi: ScoreBound) -> bool {
+    let ok_lo = if lo.exclusive { score > lo.val } else { score >= lo.val }
+    let ok_hi = if hi.exclusive { score < hi.val } else { score <= hi.val }
+    ok_lo && ok_hi
+}
+
+fn zset_val_range_by_rank(z: ZSetVal, start: u64, count_out: u64, rev: bool, max_items: u64, mut out_ids: Vec<u32>) {
+    out_ids.clear()
+    let total = z.members.len()
+    let cap = if count_out < max_items { count_out } else { max_items }
+    if cap == 0 || start >= total || z.blocks.is_empty() { return }
+    let target = if rev { total - 1 - start } else { start }
+    let rem = target
+    let bi: u64 = 0
+    while bi < z.blocks.len() {
+        let blen = z.blocks[bi].len()
+        if rem < blen { break }
+        rem -= blen
+        bi += 1
+    }
+    if bi >= z.blocks.len() { return }
+    let j = rem
+    let taken: u64 = 0
+    if !rev {
+        while taken < cap && bi < z.blocks.len() {
+            let blk = z.blocks[bi]
+            while taken < cap && j < blk.len() {
+                out_ids.push(blk[j])
+                j += 1
+                taken += 1
+            }
+            bi += 1
+            j = 0
+        }
+    } else {
+        while taken < cap {
+            let blk = z.blocks[bi]
+            out_ids.push(blk[j])
+            taken += 1
+            if taken >= cap { break }
+            if j > 0 {
+                j -= 1
+            } else if bi > 0 {
+                bi -= 1
+                j = z.blocks[bi].len() - 1
+            } else {
+                break
+            }
+        }
+    }
+}
+
+priv fn zset_first_block_ge(z: ZSetVal, val: f64) -> u64 {
+    let lo: u64 = 0
+    let hi = z.blocks.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let blk = z.blocks[mid]
+        let last_s = z.members[blk[blk.len() - 1].to_u64()].score
+        if last_s < val { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn zset_last_block_le(z: ZSetVal, val: f64) -> Option<u64> {
+    let n = z.blocks.len()
+    if n == 0 { return .None }
+    let lo: u64 = 0
+    let hi = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let blk = z.blocks[mid]
+        let first_s = z.members[blk[0].to_u64()].score
+        if first_s <= val { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { .None } else { .Some(lo - 1) }
+}
+
+fn zset_val_count(z: ZSetVal, lo: ScoreBound, hi: ScoreBound) -> u64 {
+    if lo.val > hi.val || z.blocks.is_empty() { return 0 }
+    let count: u64 = 0
+    let b = zset_first_block_ge(z, lo.val)
+    while b < z.blocks.len() {
+        let blk = z.blocks[b]
+        let first_s = z.members[blk[0].to_u64()].score
+        if first_s > hi.val { break }
+        let last_s = z.members[blk[blk.len() - 1].to_u64()].score
+        if score_in_bounds(first_s, lo, hi) && score_in_bounds(last_s, lo, hi) {
+            count += blk.len()
+        } else {
+            for j in 0..blk.len() {
+                let s = z.members[blk[j].to_u64()].score
+                if score_in_bounds(s, lo, hi) {
+                    count += 1
+                } else if s > hi.val {
+                    return count
+                }
+            }
+        }
+        b += 1
+    }
+    count
+}
+
+fn zset_val_range_by_score(z: ZSetVal, lo: ScoreBound, hi: ScoreBound, rev: bool, offset: i64, limit_count: i64, max_items: u64, mut out_ids: Vec<u32>) {
+    out_ids.clear()
+    if lo.val > hi.val || offset < 0 || limit_count == 0 || max_items == 0 || z.blocks.is_empty() { return }
+    let skip = offset.to_u64()
+    let max_out: u64 = if limit_count < 0 { max_items } else if limit_count.to_u64() < max_items { limit_count.to_u64() } else { max_items }
+    let skipped: u64 = 0
+    let taken: u64 = 0
+    if !rev {
+        let b = zset_first_block_ge(z, lo.val)
+        while b < z.blocks.len() && taken < max_out {
+            let blk = z.blocks[b]
+            let first_s = z.members[blk[0].to_u64()].score
+            if first_s > hi.val { break }
+            for j in 0..blk.len() {
+                let id = blk[j]
+                let s = z.members[id.to_u64()].score
+                if s > hi.val { return }
+                if score_in_bounds(s, lo, hi) {
+                    if skipped < skip {
+                        skipped += 1
+                    } else {
+                        out_ids.push(id)
+                        taken += 1
+                        if taken >= max_out { return }
+                    }
+                }
+            }
+            b += 1
+        }
+    } else {
+        let .Some(b) = zset_last_block_le(z, hi.val) else { return }
+        while taken < max_out {
+            let blk = z.blocks[b]
+            let last_s = z.members[blk[blk.len() - 1].to_u64()].score
+            if last_s < lo.val { break }
+            let j = blk.len()
+            while j > 0 {
+                j -= 1
+                let id = blk[j]
+                let s = z.members[id.to_u64()].score
+                if s < lo.val { return }
+                if score_in_bounds(s, lo, hi) {
+                    if skipped < skip {
+                        skipped += 1
+                    } else {
+                        out_ids.push(id)
+                        taken += 1
+                        if taken >= max_out { return }
+                    }
+                }
+            }
+            if b == 0 { break }
+            b -= 1
+        }
+    }
+}

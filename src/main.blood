@@ -1,66 +1,233 @@
-namespace marrow
+namespace x2b
+
+priv const MAX_CLIENTS_CAP: u64 = 1048575
+
+struct Config {
+    addr: str = "127.0.0.1:6380",
+    max_clients: u64 = DEFAULT_MAX_CLIENTS,
+    aof_path: str = "",
+    aof_sync: SyncPolicy = .EverySec,
+    aof_auto_compact: u64 = DEFAULT_AUTO_COMPACT_BYTES,
+    max_memory: u64 = 0,
+    eviction: EvictionPolicy = .NoEviction,
+    password: str = "",
+    force_poll: bool = false,
+}
+
+enum ConfigAction {
+    Run(Config),
+    PrintAndExit(str),
+}
+
+struct ConfigError {
+    message: str,
+}
+
+priv fn help_text() -> str {
+    "x2b 0.6.0 - standalone RESP2/RESP3 key-value server\n\nUsage: x2b [OPTIONS]\n\nOptions:\n  --host <ip|localhost>      Bind host (overrides X2B_ADDR)\n  --port <port>              Bind port (overrides X2B_ADDR)\n  --addr <ip:port>           Listen address (default 127.0.0.1:6380)\n  --aof <path>               Enable binary AOF persistence at path\n  --aof-sync <policy>        always, everysec, or no (default everysec)\n  --aof-auto-compact <bytes> Auto-compaction threshold (0 disables)\n  --maxmemory <size>         Memory limit (bytes or K/M/G suffix)\n  --eviction <policy>        noeviction, allkeys-lru, volatile-lru, volatile-ttl\n  --maxmemory-policy <pol>   Alias for --eviction\n  --maxclients <n>           Maximum concurrent clients (default 1024)\n  --requirepass <password>   Require AUTH password (overrides X2B_PASSWORD)\n  --poll                     Force std.sys.Poll instead of io_uring\n  -V, --version              Print version and exit\n  -h, --help                 Print this help and exit\n\nEnvironment variables:\n  X2B_ADDR, X2B_MAX_CLIENTS, X2B_AOF, X2B_AOF_SYNC,\n  X2B_AOF_AUTO_COMPACT, X2B_MAX_MEMORY, X2B_EVICTION, X2B_PASSWORD\n"
+}
+
+priv fn parse_config_from_base(move base: Config, args: [str]) -> ConfigAction fails { ConfigError } {
+    let cfg = base
+    let host_override: Option<str> = .None
+    let port_override: Option<u16> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        let flag = args[i]
+        if flag == "-V" || flag == "--version" {
+            return .PrintAndExit("x2b 0.6.0")
+        } else if flag == "-h" || flag == "--help" {
+            return .PrintAndExit(help_text())
+        } else if flag == "--poll" {
+            cfg.force_poll = true
+            i += 1
+        } else if flag == "--host" {
+            if i + 1 >= args.len() { fail ConfigError { message: "Missing value for --host." } }
+            let raw = args[i + 1]
+            host_override = .Some(if raw == "localhost" { "127.0.0.1" } else { raw.clone() })
+            i += 2
+        } else if flag == "--port" {
+            if i + 1 >= args.len() { fail ConfigError { message: "Missing value for --port." } }
+            let raw = args[i + 1]
+            let p = try { std.num.parse_u16(raw)? } catch {
+                std.Malformed { .. } => fail ConfigError { message: "Invalid --port '$raw'." },
+                std.Overflow {} => fail ConfigError { message: "Invalid --port '$raw'." },
+            }
+            if p == 0u16 { fail ConfigError { message: "Invalid --port '$raw'. Use 1..65535." } }
+            port_override = .Some(p)
+            i += 2
+        } else if flag == "--addr" {
+            if i + 1 >= args.len() { fail ConfigError { message: "Missing value for --addr." } }
+            cfg.addr = args[i + 1].clone()
+            i += 2
+        } else if flag == "--aof" {
+            if i + 1 >= args.len() { fail ConfigError { message: "Missing value for --aof." } }
+            cfg.aof_path = args[i + 1].clone()
+            i += 2
+        } else if flag == "--aof-sync" {
+            if i + 1 >= args.len() { fail ConfigError { message: "Missing value for --aof-sync." } }
+            let raw = args[i + 1]
+            let .Some(p) = parse_sync_policy(raw) else {
+                fail ConfigError { message: "Invalid --aof-sync '$raw'. Use always, everysec, or no." }
+            }
+            cfg.aof_sync = p
+            i += 2
+        } else if flag == "--aof-auto-compact" {
+            if i + 1 >= args.len() { fail ConfigError { message: "Missing value for --aof-auto-compact." } }
+            let raw = args[i + 1]
+            cfg.aof_auto_compact = try { std.num.parse_u64(raw)? } catch {
+                std.Malformed { .. } => fail ConfigError { message: "Invalid --aof-auto-compact '$raw'." },
+                std.Overflow {} => fail ConfigError { message: "Invalid --aof-auto-compact '$raw'." },
+            }
+            i += 2
+        } else if flag == "--maxmemory" {
+            if i + 1 >= args.len() { fail ConfigError { message: "Missing value for --maxmemory." } }
+            let raw = args[i + 1]
+            cfg.max_memory = try { parse_memory_bytes(raw)? } catch {
+                std.Malformed { .. } => fail ConfigError { message: "Invalid --maxmemory '$raw'." },
+                std.Overflow {} => fail ConfigError { message: "Invalid --maxmemory '$raw'." },
+            }
+            i += 2
+        } else if flag == "--eviction" || flag == "--maxmemory-policy" {
+            if i + 1 >= args.len() { fail ConfigError { message: "Missing value for $flag." } }
+            let raw = args[i + 1]
+            let .Some(p) = parse_eviction_policy(raw) else {
+                fail ConfigError { message: "Invalid $flag '$raw'. Use noeviction, allkeys-lru, volatile-lru, or volatile-ttl." }
+            }
+            cfg.eviction = p
+            i += 2
+        } else if flag == "--requirepass" {
+            if i + 1 >= args.len() { fail ConfigError { message: "Missing value for --requirepass." } }
+            cfg.password = args[i + 1].clone()
+            i += 2
+        } else if flag == "--maxclients" {
+            if i + 1 >= args.len() { fail ConfigError { message: "Missing value for --maxclients." } }
+            let raw = args[i + 1]
+            let n = try { std.num.parse_u64(raw)? } catch {
+                std.Malformed { .. } => fail ConfigError { message: "Invalid --maxclients '$raw'." },
+                std.Overflow {} => fail ConfigError { message: "Invalid --maxclients '$raw'." },
+            }
+            if n < 1 || n > MAX_CLIENTS_CAP { fail ConfigError { message: "Invalid --maxclients '$raw'. Use 1..$MAX_CLIENTS_CAP." } }
+            cfg.max_clients = n
+            i += 2
+        } else {
+            fail ConfigError { message: "Unknown option '$flag'. Run with --help for usage." }
+        }
+    }
+    if host_override is .Some(_) || port_override is .Some(_) {
+        let base_addr = cfg.addr
+        let colon: Option<u64> = {
+            let b: [u8] = base_addr
+            let found: Option<u64> = .None
+            let pos = b.len()
+            while pos > 0 {
+                pos -= 1
+                if b[pos] == ':' {
+                    found = .Some(pos)
+                    break
+                }
+            }
+            found
+        }
+        let default_host = match colon {
+            .Some(c) => base_addr[0..c],
+            .None => "127.0.0.1",
+        }
+        let default_port = match colon {
+            .Some(c) => base_addr[c + 1..base_addr.len()],
+            .None => "6380",
+        }
+        let final_host = match host_override {
+            .Some(h) => h,
+            .None => default_host,
+        }
+        let final_port = match port_override {
+            .Some(p) => "$p",
+            .None => default_port,
+        }
+        cfg.addr = "${final_host}:${final_port}"
+    }
+    .Run(move cfg)
+}
+
+priv fn parse_config(args: [str]) -> ConfigAction needs { std.sys.Env } fails { ConfigError } {
+    let base = Config {}
+    if std.sys.Env.var_non_empty("X2B_ADDR") is .Some(raw) {
+        base.addr = raw
+    }
+    if std.sys.Env.var_non_empty("X2B_MAX_CLIENTS") is .Some(raw) {
+        let n = try { std.num.parse_u64(raw)? } catch {
+            std.Malformed { .. } => fail ConfigError { message: "Invalid X2B_MAX_CLIENTS '$raw'." },
+            std.Overflow {} => fail ConfigError { message: "Invalid X2B_MAX_CLIENTS '$raw'." },
+        }
+        if n < 1 || n > MAX_CLIENTS_CAP { fail ConfigError { message: "Invalid X2B_MAX_CLIENTS '$raw'. Use 1..$MAX_CLIENTS_CAP." } }
+        base.max_clients = n
+    }
+    if std.sys.Env.var_non_empty("X2B_AOF_AUTO_COMPACT") is .Some(raw) {
+        base.aof_auto_compact = try { std.num.parse_u64(raw)? } catch {
+            std.Malformed { .. } => fail ConfigError { message: "Invalid X2B_AOF_AUTO_COMPACT '$raw'." },
+            std.Overflow {} => fail ConfigError { message: "Invalid X2B_AOF_AUTO_COMPACT '$raw'." },
+        }
+    }
+    if std.sys.Env.var_non_empty("X2B_MAX_MEMORY") is .Some(raw) {
+        base.max_memory = try { parse_memory_bytes(raw)? } catch {
+            std.Malformed { .. } => fail ConfigError { message: "Invalid X2B_MAX_MEMORY '$raw'." },
+            std.Overflow {} => fail ConfigError { message: "Invalid X2B_MAX_MEMORY '$raw'." },
+        }
+    }
+    if std.sys.Env.var_non_empty("X2B_EVICTION") is .Some(raw) {
+        let .Some(p) = parse_eviction_policy(raw) else {
+            fail ConfigError { message: "Invalid X2B_EVICTION '$raw'. Use noeviction, allkeys-lru, volatile-lru, or volatile-ttl." }
+        }
+        base.eviction = p
+    }
+    if std.sys.Env.var_non_empty("X2B_AOF_SYNC") is .Some(raw) {
+        let .Some(p) = parse_sync_policy(raw) else {
+            fail ConfigError { message: "Invalid X2B_AOF_SYNC '$raw'. Use always, everysec, or no." }
+        }
+        base.aof_sync = p
+    }
+    if std.sys.Env.var_non_empty("X2B_AOF") is .Some(path) {
+        base.aof_path = path
+    }
+    if std.sys.Env.var_non_empty("X2B_PASSWORD") is .Some(pw) {
+        base.password = pw
+    }
+    parse_config_from_base(move base, args)?
+}
 
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio } {
     try {
-        let addr_str = match std.sys.Env.var_non_empty("MARROW_ADDR") {
-            .Some(raw) => raw,
-            .None => "127.0.0.1:6380",
-        }
-        let addr = std.sys.SocketAddr.parse(addr_str)?
-        let max_clients = match std.sys.Env.var_non_empty("MARROW_MAX_CLIENTS") {
-            .Some(raw) => {
-                let n = std.num.parse_u64(raw)?
-                if n < 1 {
-                    std.sys.Stdio.eprintln("Invalid MARROW_MAX_CLIENTS '$raw'. Use a positive integer.")
-                    return 1
-                }
-                n
+        let args = std.os.args()
+        let action = parse_config(args)?
+        let cfg = match move action {
+            .PrintAndExit(text) => {
+                std.sys.Stdio.write_out("$text\n") ?? ()
+                return 0
             },
-            .None => DEFAULT_MAX_CLIENTS,
+            .Run(c) => move c,
         }
-        let auto_compact = match std.sys.Env.var_non_empty("MARROW_AOF_AUTO_COMPACT") {
-            .Some(raw) => std.num.parse_u64(raw)?,
-            .None => DEFAULT_AUTO_COMPACT_BYTES,
-        }
-        let max_memory = match std.sys.Env.var_non_empty("MARROW_MAX_MEMORY") {
-            .Some(raw) => parse_memory_bytes(raw)?,
-            .None => 0,
-        }
-        let eviction = match std.sys.Env.var_non_empty("MARROW_EVICTION") {
-            .Some(raw) => match parse_eviction_policy(raw) {
-                .Some(p) => p,
-                .None => {
-                    std.sys.Stdio.eprintln("Invalid MARROW_EVICTION '$raw'. Use noeviction, allkeys-lru, volatile-lru, or volatile-ttl.")
-                    return 1
-                },
-            },
-            .None => EvictionPolicy.NoEviction,
-        }
-        let sync = match std.sys.Env.var_non_empty("MARROW_AOF_SYNC") {
-            .Some(raw) => match parse_sync_policy(raw) {
-                .Some(p) => p,
-                .None => {
-                    std.sys.Stdio.eprintln("Invalid MARROW_AOF_SYNC '$raw'. Use always, everysec, or no.")
-                    return 1
-                },
-            },
-            .None => SyncPolicy.EverySec,
-        }
-        let store = store_new(0, eviction)?
+        let addr = std.sys.SocketAddr.parse(cfg.addr)?
+        let store = store_new(0, cfg.eviction)?
         let signals = std.sys.Signals.open([.Int, .Term])?
         defer std.sys.Signals.close(move signals) ?? ()
-        let aof = match std.sys.Env.var_non_empty("MARROW_AOF") {
-            .Some(path) => aof_open(path, sync, auto_compact, mut store, now_ms(), wall_ms())?,
-            .None => aof_disabled(),
+        let aof = if !cfg.aof_path.is_empty() {
+            aof_open(cfg.aof_path, cfg.aof_sync, cfg.aof_auto_compact, mut store, now_ms(), wall_ms())?
+        } else {
+            aof_disabled()
         }
         defer aof_close(move aof)
-        store.max_memory = max_memory
+        store.max_memory = cfg.max_memory
         let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
-        serve(listener, move store, mut aof, max_clients, signals)?
+        serve(listener, move store, mut aof, cfg.max_clients, signals, cfg.force_poll, cfg.password)?
         aof_finish(mut aof)?
         0
     } catch {
+        ConfigError { message } => {
+            std.sys.Stdio.eprintln(message)
+            1
+        },
         CorruptLog { reason } => {
             std.sys.Stdio.eprintln("Cannot load AOF. $reason.")
             1
@@ -73,10 +240,6 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net,
             std.sys.Stdio.eprintln("Cannot initialize server. OS error $code.")
             1
         },
-        std.Overflow {} => {
-            std.sys.Stdio.eprintln("Invalid numeric environment variable.")
-            1
-        },
         std.Malformed { .. } => {
             std.sys.Stdio.eprintln("Invalid server configuration value.")
             1
@@ -85,5 +248,52 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net,
             std.sys.Stdio.eprintln("Cannot serve. ${kind.message()}")
             1
         },
+    }
+}
+
+test "parse_config applies CLI flags over defaults and rejects invalid input" {
+    let ver = parse_config_from_base(Config {}, ["--version"])?
+    assert match ver {
+        .PrintAndExit(s) => s == "x2b 0.6.0",
+        .Run(_) => false,
+    }
+    let h = parse_config_from_base(Config {}, ["-h"])?
+    assert match h {
+        .PrintAndExit(s) => s.contains("--poll") && s.contains("--maxmemory-policy"),
+        .Run(_) => false,
+    }
+    let run = parse_config_from_base(Config {}, [
+        "--host", "localhost",
+        "--port", "6399",
+        "--aof", "x.aof",
+        "--aof-sync", "always",
+        "--aof-auto-compact", "1024",
+        "--maxmemory", "4m",
+        "--maxmemory-policy", "allkeys-lru",
+        "--maxclients", "256",
+        "--requirepass", "s3cr3t",
+        "--poll",
+    ])?
+    match run {
+        .Run(cfg) => {
+            assert cfg.addr == "127.0.0.1:6399"
+            assert cfg.aof_path == "x.aof"
+            assert cfg.aof_sync is .Always
+            assert cfg.aof_auto_compact == 1024
+            assert cfg.max_memory == 4194304
+            assert cfg.eviction is .AllKeysLru
+            assert cfg.max_clients == 256
+            assert cfg.password == "s3cr3t"
+            assert cfg.force_poll
+        },
+        .PrintAndExit(_) => assert false,
+    }
+    let bad_flags: Vec<Vec<str>> = [["--nope"], ["--port", "0"], ["--port"], ["--maxclients", "0"], ["--maxclients", "1048576"], ["--aof-sync", "bad"], ["--requirepass"]]
+    for args in bad_flags {
+        let failed = try {
+            let _ = parse_config_from_base(Config {}, args)?
+            false
+        } catch { ConfigError { .. } => true }
+        assert failed
     }
 }

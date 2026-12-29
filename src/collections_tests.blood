@@ -1,0 +1,353 @@
+namespace x2b
+
+test "HashPacked stores 1000 small hashes with zero HashVal allocations and promotes cleanly" {
+    let store = Store {}
+    // 1000 small 3-field hashes stay strictly in BytePool (HashPacked).
+    for i in 0..1000 {
+        let k = "u:$i"
+        assert run_command(mut store, 0, ["HSET", k, "name", "alice", "role", "dev", "n", "$i"]) == ":3\r\n"
+    }
+    assert store.hashes.is_empty()
+    assert run_command(mut store, 0, ["TYPE", "u:42"]) == "+hash\r\n"
+    assert run_command(mut store, 0, ["HGET", "u:42", "n"]) == "$2\r\n42\r\n"
+    assert run_command(mut store, 0, ["HLEN", "u:42"]) == ":3\r\n"
+    assert run_command(mut store, 0, ["HEXISTS", "u:42", "role"]) == ":1\r\n"
+    assert run_command(mut store, 0, ["HEXISTS", "u:42", "missing"]) == ":0\r\n"
+    assert run_command(mut store, 0, ["HSETNX", "u:42", "role", "admin"]) == ":0\r\n"
+    assert run_command(mut store, 0, ["HSETNX", "u:42", "city", "paris"]) == ":1\r\n"
+    assert run_command(mut store, 0, ["HINCRBY", "u:42", "n", "8"]) == ":50\r\n"
+    assert run_command(mut store, 0, ["HINCRBYFLOAT", "u:42", "score", "0.1"]) == "$3\r\n0.1\r\n"
+    assert run_command(mut store, 0, ["HINCRBYFLOAT", "u:42", "score", "0.2"]) == "$3\r\n0.3\r\n"
+    assert run_command(mut store, 0, ["HMGET", "u:42", "name", "nope", "n"]) == "*3\r\n$5\r\nalice\r\n$-1\r\n$2\r\n50\r\n"
+
+    // Promote via > 32 fields.
+    for f in 0..35 {
+        let _ = run_command(mut store, 0, ["HSET", "big_h", "f$f", "v$f"])
+    }
+    assert store.hashes.len() == 1
+    assert run_command(mut store, 0, ["HLEN", "big_h"]) == ":35\r\n"
+    assert run_command(mut store, 0, ["HGET", "big_h", "f34"]) == "$3\r\nv34\r\n"
+    assert run_command(mut store, 0, ["HDEL", "big_h", "f0", "f1", "missing"]) == ":2\r\n"
+    assert run_command(mut store, 0, ["HLEN", "big_h"]) == ":33\r\n"
+
+    // Promote via > 4096 bytes.
+    let big_val: Vec<u8> = Vec.filled(4200, 'x')
+    assert run_command(mut store, 0, ["HSET", "wide_h", "k", big_val]) == ":1\r\n"
+    assert store.hashes.len() == 2
+    assert run_command(mut store, 0, ["HGET", "wide_h", "k"]).starts_with("$4200\r\n")
+
+    // HSCAN + RESP3 HGETALL map header.
+    let hs = run_command(mut store, 0, ["HSCAN", "big_h", "0", "MATCH", "f3*", "COUNT", "100"])
+    assert hs.starts_with("*2\r\n$1\r\n0\r\n*")
+    assert hs.contains("f34\r\n") && !hs.contains("f10\r\n")
+
+    let s3 = Session { id: 9 }
+    assert run_session(mut store, mut s3, 0, ["HELLO", "3"]).starts_with("%7\r\n")
+    let hga = run_session(mut store, mut s3, 0, ["HGETALL", "u:1"])
+    assert hga.starts_with("%3\r\n")
+    assert run_session(mut store, mut s3, 0, ["HGET", "u:1", "absent"]) == "_\r\n"
+
+    // Delete empties key and frees slot.
+    assert run_command(mut store, 0, ["HDEL", "wide_h", "k"]) == ":1\r\n"
+    assert run_command(mut store, 0, ["TYPE", "wide_h"]) == "+none\r\n"
+    assert store.free_hashes.len() == 1
+}
+
+test "Lists handle push/pop/range/index/set/trim/rem and LMOVE src==dst" {
+    let store = Store {}
+    assert run_command(mut store, 0, ["RPUSH", "lst", "a", "b", "c"]) == ":3\r\n"
+    assert run_command(mut store, 0, ["LPUSH", "lst", "z"]) == ":4\r\n"
+    assert run_command(mut store, 0, ["TYPE", "lst"]) == "+list\r\n"
+    assert run_command(mut store, 0, ["LLEN", "lst"]) == ":4\r\n"
+    assert run_command(mut store, 0, ["LRANGE", "lst", "0", "-1"]) == "*4\r\n$1\r\nz\r\n$1\r\na\r\n$1\r\nb\r\n$1\r\nc\r\n"
+    assert run_command(mut store, 0, ["LINDEX", "lst", "-1"]) == "$1\r\nc\r\n"
+    assert run_command(mut store, 0, ["LSET", "lst", "1", "A"]) == "+OK\r\n"
+    assert run_command(mut store, 0, ["LINDEX", "lst", "1"]) == "$1\r\nA\r\n"
+    // LMOVE src == dst rotates right-to-left.
+    assert run_command(mut store, 0, ["LMOVE", "lst", "lst", "RIGHT", "LEFT"]) == "$1\r\nc\r\n"
+    assert run_command(mut store, 0, ["LRANGE", "lst", "0", "-1"]) == "*4\r\n$1\r\nc\r\n$1\r\nz\r\n$1\r\nA\r\n$1\r\nb\r\n"
+    assert run_command(mut store, 0, ["RPUSH", "lst", "b", "b"]) == ":6\r\n"
+    assert run_command(mut store, 0, ["LREM", "lst", "-2", "b"]) == ":2\r\n"
+    assert run_command(mut store, 0, ["LTRIM", "lst", "0", "1"]) == "+OK\r\n"
+    assert run_command(mut store, 0, ["LPOP", "lst", "5"]) == "*2\r\n$1\r\nc\r\n$1\r\nz\r\n"
+    assert run_command(mut store, 0, ["TYPE", "lst"]) == "+none\r\n"
+}
+
+test "Sets use IntSet mode, promote cleanly, and support set algebra and RESP3" {
+    let store = Store {}
+    assert run_command(mut store, 0, ["SADD", "si", "30", "10", "20", "10"]) == ":3\r\n"
+    assert run_command(mut store, 0, ["TYPE", "si"]) == "+set\r\n"
+    assert run_command(mut store, 0, ["SCARD", "si"]) == ":3\r\n"
+    assert run_command(mut store, 0, ["SISMEMBER", "si", "20"]) == ":1\r\n"
+    assert run_command(mut store, 0, ["SMISMEMBER", "si", "10", "99", "30"]) == "*3\r\n:1\r\n:0\r\n:1\r\n"
+    // IntSet stays sorted and promoted on non-canonical string.
+    let .Some(idx) = lookup(mut store, "si", 0) else { assert false; return }
+    assert store.sets[store.entries[idx].val_word].is_intset
+    assert run_command(mut store, 0, ["SADD", "si", "abc"]) == ":1\r\n"
+    assert !store.sets[store.entries[idx].val_word].is_intset
+    assert run_command(mut store, 0, ["SISMEMBER", "si", "20"]) == ":1\r\n"
+    assert run_command(mut store, 0, ["SISMEMBER", "si", "abc"]) == ":1\r\n"
+
+    // Set algebra + RESP3 ~N header.
+    assert run_command(mut store, 0, ["SADD", "s1", "a", "b", "c"]) == ":3\r\n"
+    assert run_command(mut store, 0, ["SADD", "s2", "b", "c", "d"]) == ":3\r\n"
+    assert run_command(mut store, 0, ["SUNION", "s1", "s2"]).starts_with("*4\r\n")
+    assert run_command(mut store, 0, ["SINTER", "s1", "s2"]).starts_with("*2\r\n")
+    assert run_command(mut store, 0, ["SDIFF", "s1", "s2"]) == "*1\r\n$1\r\na\r\n"
+
+    let s3 = Session { id: 10 }
+    assert run_session(mut store, mut s3, 0, ["HELLO", "3"]).starts_with("%7\r\n")
+    assert run_session(mut store, mut s3, 0, ["SMEMBERS", "s1"]).starts_with("~3\r\n")
+    assert run_command(mut store, 0, ["SPOP", "s1", "10"]).starts_with("*3\r\n")
+    assert run_command(mut store, 0, ["TYPE", "s1"]) == "+none\r\n"
+}
+
+test "ZSets split B-tree blocks past 256 items, break ties lex, and obey ZADD flags and RESP3" {
+    let store = Store {}
+    assert run_command(mut store, 0, ["ZADD", "z", "1", "b", "1", "a", "2", "c"]) == ":3\r\n"
+    assert run_command(mut store, 0, ["TYPE", "z"]) == "+zset\r\n"
+    assert run_command(mut store, 0, ["ZRANGE", "z", "0", "-1"]) == "*3\r\n$1\r\na\r\n$1\r\nb\r\n$1\r\nc\r\n"
+    assert run_command(mut store, 0, ["ZRANK", "z", "b"]) == ":1\r\n"
+    assert run_command(mut store, 0, ["ZREVRANK", "z", "a"]) == ":2\r\n"
+    assert run_command(mut store, 0, ["ZADD", "z", "NX", "5", "a"]) == ":0\r\n"
+    assert run_command(mut store, 0, ["ZADD", "z", "GT", "CH", "0.5", "c"]) == ":0\r\n"
+    assert run_command(mut store, 0, ["ZADD", "z", "LT", "CH", "0.5", "c"]) == ":1\r\n"
+    assert run_command(mut store, 0, ["ZCOUNT", "z", "(0.5", "1"]) == ":2\r\n"
+    assert run_command(mut store, 0, ["ZRANGE", "z", "0.5", "1", "BYSCORE", "REV", "LIMIT", "0", "2", "WITHSCORES"]) == "*0\r\n"
+    assert run_command(mut store, 0, ["ZRANGE", "z", "1", "0.5", "BYSCORE", "REV", "LIMIT", "0", "2", "WITHSCORES"]) == "*4\r\n$1\r\nb\r\n$1\r\n1\r\n$1\r\na\r\n$1\r\n1\r\n"
+    assert run_command(mut store, 0, ["ZINCRBY", "z", "2.5", "c"]) == "$1\r\n3\r\n"
+
+    let s3 = Session { id: 11 }
+    assert run_session(mut store, mut s3, 0, ["HELLO", "3"]).starts_with("%7\r\n")
+    assert run_session(mut store, mut s3, 0, ["ZSCORE", "z", "c"]) == ",3\r\n"
+    assert run_session(mut store, mut s3, 0, ["ZSCORE", "z", "missing"]) == "_\r\n"
+
+    // Force block splits past 256 items.
+    for i in 0..300 {
+        assert run_command(mut store, 0, ["ZADD", "zb", "$i", "m$i"]) == ":1\r\n"
+    }
+    let .Some(zidx) = lookup(mut store, "zb", 0) else { assert false; return }
+    assert store.zsets[store.entries[zidx].val_word].blocks.len() >= 2
+    assert run_command(mut store, 0, ["ZCARD", "zb"]) == ":300\r\n"
+    assert run_command(mut store, 0, ["ZPOPMIN", "zb"]) == "*2\r\n$2\r\nm0\r\n$1\r\n0\r\n"
+    assert run_command(mut store, 0, ["ZPOPMAX", "zb"]) == "*2\r\n$4\r\nm299\r\n$3\r\n299\r\n"
+    assert run_command(mut store, 0, ["ZCARD", "zb"]) == ":298\r\n"
+}
+
+test "WRONGTYPE, RENAME, AOF replay, TAG_TX, and compaction work across all collection types" {
+    provide { std.sys.MemFs() } {
+        let store = Store {}
+        {
+            let aof = aof_open("colls.aof", .Always, 0, mut store, 0, 1000)?
+            defer aof_close(move aof)
+            assert exec_with_aof(mut store, mut aof, 0, 1000, ["HSET", "h", "k", "v"]) == ":1\r\n"
+            assert exec_with_aof(mut store, mut aof, 0, 1000, ["GET", "h"]).starts_with("-WRONGTYPE")
+            assert exec_with_aof(mut store, mut aof, 0, 1000, ["INCR", "h"]).starts_with("-WRONGTYPE")
+            assert exec_with_aof(mut store, mut aof, 0, 1000, ["RPUSH", "h", "x"]).starts_with("-WRONGTYPE")
+            assert exec_with_aof(mut store, mut aof, 0, 1000, ["RENAME", "h", "hr"]) == "+OK\r\n"
+            assert exec_with_aof(mut store, mut aof, 0, 1000, ["RPUSH", "l", "1", "2"]) == ":2\r\n"
+            assert exec_with_aof(mut store, mut aof, 0, 1000, ["SADD", "s", "m1", "m2"]) == ":2\r\n"
+            assert exec_with_aof(mut store, mut aof, 0, 1000, ["ZADD", "z", "1.5", "a", "2.5", "b"]) == ":2\r\n"
+            assert exec_with_aof(mut store, mut aof, 0, 1000, ["EXPIRE", "hr", "60"]) == ":1\r\n"
+            aof_flush(mut aof, 1)?
+            aof_compact(mut aof, mut store, 2, 1002)?
+        }
+
+        let reopened = Store {}
+        let aof2 = aof_open("colls.aof", .Always, 0, mut reopened, 3, 1003)?
+        defer aof_close(move aof2)
+        assert run_command(mut reopened, 3, ["HGET", "hr", "k"]) == "$1\r\nv\r\n"
+        assert ttl(mut reopened, "hr", 3) > 0
+        assert run_command(mut reopened, 3, ["LRANGE", "l", "0", "-1"]) == "*2\r\n$1\r\n1\r\n$1\r\n2\r\n"
+        assert run_command(mut reopened, 3, ["SCARD", "s"]) == ":2\r\n"
+        assert run_command(mut reopened, 3, ["ZSCORE", "z", "b"]) == "$3\r\n2.5\r\n"
+    }
+}
+
+test "collections track ghost bytes, enforce maxmemory, match Redis compatibility, and keep stable set IDs" {
+    // Ghost bytes == 0 after last-element removal for all 4 collection types.
+    let store = Store {}
+    assert run_command(mut store, 0, ["RPUSH", "l", "a"]) == ":1\r\n"
+    assert run_command(mut store, 0, ["LPOP", "l"]) == "$1\r\na\r\n"
+    assert store.used_bytes == 0
+    assert run_command(mut store, 0, ["SADD", "s", "m"]) == ":1\r\n"
+    assert run_command(mut store, 0, ["SREM", "s", "m"]) == ":1\r\n"
+    assert store.used_bytes == 0
+    assert run_command(mut store, 0, ["ZADD", "z", "1", "m"]) == ":1\r\n"
+    assert run_command(mut store, 0, ["ZREM", "z", "m"]) == ":1\r\n"
+    assert store.used_bytes == 0
+    assert run_command(mut store, 0, ["HSET", "h", "f", "v"]) == ":1\r\n"
+    assert run_command(mut store, 0, ["HDEL", "h", "f"]) == ":1\r\n"
+    assert store.used_bytes == 0
+
+    // maxmemory enforced on LSET, HINCRBY, and RENAME.
+    let mstore = Store { max_memory: 260, eviction: .NoEviction }
+    assert run_command(mut mstore, 0, ["RPUSH", "ml", "x"]) == ":1\r\n"
+    let big: Vec<u8> = Vec.filled(300, 'a')
+    assert run_command(mut mstore, 0, ["LSET", "ml", "0", big]).starts_with("-OOM")
+    assert run_command(mut mstore, 0, ["LINDEX", "ml", "0"]) == "$1\r\nx\r\n"
+    assert run_command(mut mstore, 0, ["HSET", "mh", "k", "1"]) == ":1\r\n"
+    assert run_command(mut mstore, 0, ["HINCRBY", "mh", "k", "999999"]).starts_with("+") == false
+    let mstore2 = Store { max_memory: 150, eviction: .NoEviction }
+    assert run_command(mut mstore2, 0, ["SET", "a", "1"]) == "+OK\r\n"
+    let longk: Vec<u8> = Vec.filled(200, 'k')
+    assert run_command(mut mstore2, 0, ["RENAME", "a", longk]).starts_with("-OOM")
+    assert run_command(mut mstore2, 0, ["GET", "a"]) == "$1\r\n1\r\n"
+
+    // ZADD XX on missing key does not create the key, and ZADD GT LT is rejected.
+    assert run_command(mut store, 0, ["ZADD", "zx", "XX", "1", "a"]) == ":0\r\n"
+    assert run_command(mut store, 0, ["EXISTS", "zx"]) == ":0\r\n"
+    assert run_command(mut store, 0, ["ZADD", "zx", "GT", "LT", "1", "a"]) == "-ERR GT, LT, and/or NX options at the same time are not compatible\r\n"
+
+    // LMOVE singleton preserves TTL.
+    assert run_command(mut store, 0, ["RPUSH", "lm", "only"]) == ":1\r\n"
+    assert run_command(mut store, 0, ["PEXPIRE", "lm", "5000"]) == ":1\r\n"
+    assert run_command(mut store, 100, ["LMOVE", "lm", "lm", "LEFT", "RIGHT"]) == "$4\r\nonly\r\n"
+    assert pttl(mut store, "lm", 100) == 4900
+
+    // LREM & SRANDMEMBER i64.MIN do not trap/overflow.
+    assert run_command(mut store, 0, ["RPUSH", "lmin", "x", "x"]) == ":2\r\n"
+    assert run_command(mut store, 0, ["LREM", "lmin", "-9223372036854775808", "x"]) == ":2\r\n"
+    assert run_command(mut store, 0, ["SADD", "smin", "a"]) == ":1\r\n"
+    let smin_out = run_command(mut store, 0, ["SRANDMEMBER", "smin", "-9223372036854775808"])
+    assert smin_out == "-ERR reply exceeds limit\r\n"
+
+    // ZRANGE LIMIT without BYSCORE is rejected, and RESP3 ZRANGE WITHSCORES uses nested *2 pairs.
+    assert run_command(mut store, 0, ["ZADD", "zr", "1.5", "a", "2", "b"]) == ":2\r\n"
+    assert run_command(mut store, 0, ["ZRANGE", "zr", "0", "1", "LIMIT", "0", "1"]) == "-ERR syntax error\r\n"
+    let s3 = Session { proto: .Resp3 }
+    assert run_session(mut store, mut s3, 0, ["ZRANGE", "zr", "0", "-1", "WITHSCORES"]) == "*2\r\n*2\r\n$1\r\na\r\n,1.5\r\n*2\r\n$1\r\nb\r\n,2\r\n"
+
+    // SUNION/SINTER/SDIFF with expired key does not corrupt indices.
+    assert run_command(mut store, 0, ["SADD", "sa", "1", "2"]) == ":2\r\n"
+    assert run_command(mut store, 0, ["SADD", "sb", "2", "3"]) == ":2\r\n"
+    assert run_command(mut store, 0, ["PEXPIRE", "sb", "10"]) == ":1\r\n"
+    assert run_command(mut store, 100, ["SINTER", "sa", "sb"]) == "*0\r\n"
+    let diff_out = run_command(mut store, 100, ["SDIFF", "sa", "sb"])
+    assert diff_out.starts_with("*2\r\n")
+
+    // ZSet cursor traversal, ZCOUNT block sums, sparse leaf merging, zero-copy RENAME accounting, and LREM.
+    let zs = Store {}
+    for i in 0..400 {
+        let _ = zset_add_member(mut zs, "bigz", "m:$i", i.to_f64(), ZAddFlags {}, 0)?
+    }
+    let z_idx = lookup(mut zs, "bigz", 0)
+    assert z_idx is .Some(_)
+    if z_idx is .Some(zi) {
+        let z = zs.zsets[zs.entries[zi].val_word]
+        assert z.blocks.len() >= 2
+        let rids: Vec<u32> = []
+        zset_val_range_by_rank(z, 120, 15, false, ZSET_MAX_RANGE_ITEMS, mut rids)
+        assert rids.len() == 15
+        zset_val_range_by_rank(z, 0, 10, true, ZSET_MAX_RANGE_ITEMS, mut rids)
+        assert rids.len() == 10
+        assert z.members[rids[0].to_u64()].score == 399.0
+        assert zset_val_count(z, ScoreBound { val: 10.0, exclusive: false }, ScoreBound { val: 389.0, exclusive: false }) == 380
+        zset_val_range_by_score(z, ScoreBound { val: 100.0, exclusive: false }, ScoreBound { val: 300.0, exclusive: false }, true, 5, 10, ZSET_MAX_RANGE_ITEMS, mut rids)
+        assert rids.len() == 10
+        assert z.members[rids[0].to_u64()].score == 295.0
+    }
+    // Remove most items so sparse leaves merge cleanly.
+    for i in 0..380 {
+        let _ = zset_rem_member(mut zs, "bigz", "m:$i", 0)?
+    }
+    if lookup(mut zs, "bigz", 0) is .Some(zi2) {
+        assert zs.zsets[zs.entries[zi2].val_word].blocks.len() == 1
+        assert zset_val_len(zs.zsets[zs.entries[zi2].val_word]) == 20
+    }
+
+    // RENAME zero-copy PoolRef transfer keeps used_bytes exact for StrBytes and HashPacked.
+    let rs = Store {}
+    assert run_command(mut rs, 0, ["SET", "ab", "payload"]) == "+OK\r\n"
+    let used_before = rs.used_bytes
+    assert run_command(mut rs, 0, ["RENAME", "ab", "abcdef"]) == "+OK\r\n"
+    assert rs.used_bytes == used_before + 4
+    assert run_command(mut rs, 0, ["GET", "abcdef"]) == "$7\r\npayload\r\n"
+    assert run_command(mut rs, 0, ["HSET", "h1", "f", "val"]) == ":1\r\n"
+    let hused = rs.used_bytes
+    assert run_command(mut rs, 0, ["RENAME", "h1", "hash1"]) == "+OK\r\n"
+    assert rs.used_bytes == hused + 3
+    assert run_command(mut rs, 0, ["HGET", "hash1", "f"]) == "$3\r\nval\r\n"
+
+    // LREM forward/backward single-structure removal.
+    assert run_command(mut rs, 0, ["RPUSH", "lr", "a", "b", "a", "c", "a"]) == ":5\r\n"
+    assert run_command(mut rs, 0, ["LREM", "lr", "1", "a"]) == ":1\r\n"
+    assert run_command(mut rs, 0, ["LRANGE", "lr", "0", "-1"]) == "*4\r\n$1\r\nb\r\n$1\r\na\r\n$1\r\nc\r\n$1\r\na\r\n"
+    assert run_command(mut rs, 0, ["LREM", "lr", "-1", "a"]) == ":1\r\n"
+    assert run_command(mut rs, 0, ["LRANGE", "lr", "0", "-1"]) == "*3\r\n$1\r\nb\r\n$1\r\na\r\n$1\r\nc\r\n"
+}
+
+test "ring-buffer ListVal, tight maxmemory, reply-limit pre-checks, RESP3 ZPOP, ZSCORE round-trip, and oversized HSCAN" {
+    // Ring-buffer wrap-around + LSET/LTRIM/LREM/LMOVE.
+    let s = Store {}
+    for i in 0..20 {
+        assert run_command(mut s, 0, ["LPUSH", "rb", "f$i"]) == ":${i + 1}\r\n"
+    }
+    for _ in 0..15 {
+        let _ = run_command(mut s, 0, ["RPOP", "rb"])
+    }
+    for i in 0..20 {
+        let _ = run_command(mut s, 0, ["RPUSH", "rb", "b$i"])
+    }
+    assert run_command(mut s, 0, ["LLEN", "rb"]) == ":25\r\n"
+    assert run_command(mut s, 0, ["LSET", "rb", "0", "top"]) == "+OK\r\n"
+    assert run_command(mut s, 0, ["LINDEX", "rb", "0"]) == "$3\r\ntop\r\n"
+    assert run_command(mut s, 0, ["LMOVE", "rb", "rb", "LEFT", "RIGHT"]) == "$3\r\ntop\r\n"
+    assert run_command(mut s, 0, ["LINDEX", "rb", "-1"]) == "$3\r\ntop\r\n"
+    assert run_command(mut s, 0, ["LTRIM", "rb", "0", "4"]) == "+OK\r\n"
+    assert run_command(mut s, 0, ["LLEN", "rb"]) == ":5\r\n"
+    assert run_command(mut s, 0, ["LREM", "rb", "0", "nope"]) == ":0\r\n"
+
+    // Duplicate SADD must NOT evict existing keys under tight maxmemory.
+    let ms = Store { max_memory: 220, eviction: .AllKeysLru }
+    assert run_command(mut ms, 0, ["SADD", "dup", "10", "20"]) == ":2\r\n"
+    assert run_command(mut ms, 1, ["SET", "keep", "123456"]) == "+OK\r\n"
+    let ev_before = ms.evicted_keys
+    assert run_command(mut ms, 2, ["SADD", "dup", "10", "20"]) == ":0\r\n"
+    assert ms.evicted_keys == ev_before
+    assert run_command(mut ms, 3, ["GET", "keep"]) == "$6\r\n123456\r\n"
+
+    // Tight maxmemory rejects ZADD/SADD/LMOVE/MSET cleanly without violating cap.
+    let mz = Store { max_memory: 150, eviction: .NoEviction }
+    let bigm: Vec<u8> = Vec.filled(80, 'm')
+    assert run_command(mut mz, 0, ["ZADD", "zz", "1", bigm]).starts_with("-OOM")
+    assert run_command(mut mz, 0, ["SADD", "ss", bigm]).starts_with("-OOM")
+    assert mz.used_bytes <= mz.max_memory
+    let mm = Store { max_memory: 260, eviction: .NoEviction }
+    assert run_command(mut mm, 0, ["HSET", "mh", "f1", "v1", "f2", "v2"]) == ":2\r\n"
+    assert run_command(mut mm, 0, ["MSET", "mh", "tiny"]) == "+OK\r\n"
+    assert mm.used_bytes <= mm.max_memory
+
+    // LPOP/SPOP/ZPOP reply-limit pre-check leaves collections intact.
+    let ps = Store {}
+    let v36k: Vec<u8> = Vec.filled(36864, 'a')
+    assert run_command(mut ps, 0, ["RPUSH", "bigpop", v36k, v36k]) == ":2\r\n"
+    assert run_command(mut ps, 0, ["LPOP", "bigpop", "2"]) == "-ERR reply exceeds limit\r\n"
+    assert run_command(mut ps, 0, ["LLEN", "bigpop"]) == ":2\r\n"
+    let v36kb: Vec<u8> = Vec.filled(36864, 'b')
+    assert run_command(mut ps, 0, ["SADD", "bigspop", v36k, v36kb]) == ":2\r\n"
+    assert run_command(mut ps, 0, ["SPOP", "bigspop", "2"]) == "-ERR reply exceeds limit\r\n"
+    assert run_command(mut ps, 0, ["SCARD", "bigspop"]) == ":2\r\n"
+    assert run_command(mut ps, 0, ["ZADD", "bigzpop", "1", v36k, "2", v36kb]) == ":2\r\n"
+    assert run_command(mut ps, 0, ["ZPOPMIN", "bigzpop", "2"]) == "-ERR reply exceeds limit\r\n"
+    assert run_command(mut ps, 0, ["ZCARD", "bigzpop"]) == ":2\r\n"
+
+    // RESP3 ZPOPMIN/ZPOPMAX emit nested *2 pairs.
+    let s3 = Session { proto: .Resp3 }
+    assert run_command(mut ps, 0, ["ZADD", "zp", "1", "a", "2", "b", "3", "c"]) == ":3\r\n"
+    assert run_session(mut ps, mut s3, 0, ["ZPOPMIN", "zp", "2"]) == "*2\r\n*2\r\n$1\r\na\r\n,1\r\n*2\r\n$1\r\nb\r\n,2\r\n"
+    assert run_session(mut ps, mut s3, 0, ["ZPOPMAX", "zp", "1"]) == "*1\r\n*2\r\n$1\r\nc\r\n,3\r\n"
+
+    // ZSCORE round-trips 0.0000010000000001 without losing precision.
+    assert run_command(mut ps, 0, ["ZADD", "zprec", "0.0000010000000001", "p"]) == ":1\r\n"
+    let zsc = run_command(mut ps, 0, ["ZSCORE", "zprec", "p"])
+    assert zsc.starts_with("$")
+    let zline_start = for i in 0..zsc.len() { if zsc.byte(i) == '\n' { break i + 1 } } else { 0 }
+    let zval = zsc[zline_start..zsc.len() - 2]
+    assert parse_redis_f64(zval)? == 0.0000010000000001
+
+    // HSCAN COUNT 1 succeeds on a single 36 KiB field + 36 KiB value entry.
+    assert run_command(mut ps, 0, ["HSET", "hbig", v36k, v36kb]) == ":1\r\n"
+    let hs = run_command(mut ps, 0, ["HSCAN", "hbig", "0", "COUNT", "1"])
+    assert hs.starts_with("*2\r\n$1\r\n0\r\n*2\r\n$36864\r\n")
+}

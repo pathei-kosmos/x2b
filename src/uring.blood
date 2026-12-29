@@ -1,10 +1,11 @@
-namespace marrow
+namespace x2b
 
 priv const UD_ACCEPT: u64 = 0u64
 priv const UD_TIMEOUT: u64 = 1u64
 priv const UD_CANCEL: u64 = 2u64
 priv const UD_KIND_RECV: u64 = 3u64
 priv const UD_KIND_SEND: u64 = 4u64
+priv const UD_SIGNAL: u64 = 5u64
 priv const TIMEOUT_NS: u64 = 10000000u64
 priv const HARD_INPUT_LIMIT: u64 = INPUT_LIMIT * 2
 
@@ -28,22 +29,87 @@ priv fn ud_gen(ud: u64) -> u64 {
     (ud >> 24) & 0x1fffffffu64
 }
 
+@derive(Copy)
+priv enum ConnState {
+    Free,
+    Open,
+    HalfClosed,
+    Closing,
+}
+
+@derive(Copy)
+priv enum RecvState {
+    Idle,
+    Queued,
+    Armed,
+    Canceling,
+    Paused,
+}
+
+@derive(Copy)
+priv enum SendState {
+    Idle,
+    Queued,
+    InFlight,
+}
+
 priv struct UringClient {
     raw: i32 = -1,
-    active: bool = false,
-    closing: bool = false,
-    recv_armed: bool = false,
-    recv_paused: bool = false,
-    peer_closed: bool = false,
-    send_inflight: bool = false,
-    send_queued: bool = false,
-    rearm_queued: bool = false,
+    conn: ConnState = .Free,
+    recv: RecvState = .Idle,
+    send: SendState = .Idle,
     gen: u64 = 1,
     session: Session = Session {},
     input: std.bytes.Bytes = std.bytes.Bytes.new(),
     output: std.bytes.Bytes = std.bytes.Bytes.new(),
     sent: u64 = 0,
+    inflight_bytes: u64 = 0,
     next: Next = .Read,
+}
+
+@inline
+priv fn UringClient.is_active(c: UringClient) -> bool {
+    !(c.conn is .Free)
+}
+
+@inline
+priv fn UringClient.is_closing(c: UringClient) -> bool {
+    c.conn is .Closing
+}
+
+@inline
+priv fn UringClient.is_peer_closed(c: UringClient) -> bool {
+    c.conn is .HalfClosed
+}
+
+@inline
+priv fn UringClient.is_recv_armed(c: UringClient) -> bool {
+    c.recv is .Armed || c.recv is .Canceling
+}
+
+@inline
+priv fn UringClient.is_recv_paused(c: UringClient) -> bool {
+    c.recv is .Paused || c.recv is .Canceling
+}
+
+@inline
+priv fn UringClient.is_recv_queued(c: UringClient) -> bool {
+    c.recv is .Queued
+}
+
+@inline
+priv fn UringClient.is_send_inflight(c: UringClient) -> bool {
+    c.send is .InFlight
+}
+
+@inline
+priv fn UringClient.is_send_queued(c: UringClient) -> bool {
+    c.send is .Queued
+}
+
+@inline
+priv fn UringClient.can_finish_close(c: UringClient) -> bool {
+    c.is_active() && !c.is_recv_armed() && !c.is_send_inflight()
 }
 
 priv enum SendTry {
@@ -113,6 +179,21 @@ priv fn uring_push_recv_mshot(mut ring: std.sys.Uring, raw: i32, ud: u64) -> boo
     ok
 }
 
+@inline
+priv fn uring_push_signal_poll(mut ring: std.sys.Uring, sig_raw: i32) -> bool needs { std.sys.Net } {
+    if sig_raw < 0 { return false }
+    let fd = std.os.from_raw(sig_raw)
+    let ok = {
+        if std.sys.Net.native_fd(fd) is .Some(nfd) {
+            std.sys.Uring.push_poll_mshot(mut ring, nfd, UD_SIGNAL)
+        } else {
+            false
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    ok
+}
+
 priv fn close_uring_clients(slots: Vec<UringClient>) needs { std.sys.Net } {
     for slot in slots {
         if slot.raw >= 0 {
@@ -123,25 +204,29 @@ priv fn close_uring_clients(slots: Vec<UringClient>) needs { std.sys.Net } {
 
 @cold
 priv fn finish_slot_close(
+    mut store: Store,
+    mut pubsub: PubSub,
     mut slots: Vec<UringClient>,
     mut free_slots: Vec<u64>,
+    mut id_to_slot: Map<u64, u64>,
     idx: u64,
     mut active_clients: u64,
-) needs { std.sys.Net } {
-    if !slots[idx].active { return }
-    if slots[idx].recv_armed || slots[idx].send_inflight { return }
+) needs { std.sys.Net } requires idx < slots.len() {
+    if !slots[idx].can_finish_close() { return }
     let raw = slots[idx].raw
     if raw >= 0 {
         std.sys.Net.close_quiet(std.os.from_raw(raw))
     }
+    let cid = slots[idx].session.id
+    let _ = id_to_slot.remove(cid)
+    session_cleanup(mut store, mut slots[idx].session)
+    pubsub_unsubscribe_all(mut pubsub, cid)
     slots[idx].raw = -1
-    slots[idx].active = false
-    slots[idx].closing = false
-    slots[idx].recv_paused = false
-    slots[idx].peer_closed = false
-    slots[idx].send_queued = false
-    slots[idx].rearm_queued = false
+    slots[idx].conn = .Free
+    slots[idx].recv = .Idle
+    slots[idx].send = .Idle
     slots[idx].sent = 0
+    slots[idx].inflight_bytes = 0
     slots[idx].next = .Read
     slots[idx].gen = (slots[idx].gen + 1) & 0x1fffffffu64
     if slots[idx].gen == 0 { slots[idx].gen = 1 }
@@ -162,39 +247,46 @@ priv fn finish_slot_close(
 @cold
 priv fn begin_slot_close(
     mut ring: std.sys.Uring,
+    mut store: Store,
+    mut pubsub: PubSub,
     mut slots: Vec<UringClient>,
     mut free_slots: Vec<u64>,
+    mut id_to_slot: Map<u64, u64>,
     idx: u64,
     mut active_clients: u64,
-) needs { std.sys.Net } {
-    if !slots[idx].active { return }
-    if !slots[idx].closing {
-        slots[idx].closing = true
+) needs { std.sys.Net } requires idx < slots.len() {
+    if !slots[idx].is_active() { return }
+    if !slots[idx].is_closing() {
+        slots[idx].conn = .Closing
+        let _ = id_to_slot.remove(slots[idx].session.id)
         let raw = slots[idx].raw
         if raw >= 0 {
             uring_shutdown_rdwr(ring, raw)
         }
         let gen = slots[idx].gen
-        if slots[idx].recv_armed {
-            let _ = std.sys.Uring.push_cancel_recv(mut ring, ud_pack(UD_KIND_RECV, idx, gen), UD_CANCEL)
+        if slots[idx].is_recv_armed() {
+            if std.sys.Uring.push_cancel_recv(mut ring, ud_pack(UD_KIND_RECV, idx, gen), UD_CANCEL) {
+                slots[idx].recv = .Canceling
+            }
         }
-        if slots[idx].send_inflight {
+        if slots[idx].is_send_inflight() {
             let _ = std.sys.Uring.push_cancel_send(mut ring, ud_pack(UD_KIND_SEND, idx, gen), UD_CANCEL)
         }
     }
-    finish_slot_close(mut slots, mut free_slots, idx, mut active_clients)
+    finish_slot_close(mut store, mut pubsub, mut slots, mut free_slots, mut id_to_slot, idx, mut active_clients)
 }
 
-priv fn enqueue_send(mut slots: Vec<UringClient>, mut send_queue: Vec<u64>, idx: u64) {
-    if !slots[idx].active || slots[idx].closing || slots[idx].send_inflight || slots[idx].send_queued { return }
+priv fn enqueue_send(mut slots: Vec<UringClient>, mut send_queue: Vec<u64>, idx: u64) requires idx < slots.len() {
+    if !slots[idx].is_active() || slots[idx].is_closing() || !(slots[idx].send is .Idle) { return }
     if slots[idx].output.len() == 0 { return }
-    slots[idx].send_queued = true
+    slots[idx].send = .Queued
     send_queue.push(idx)
 }
 
-priv fn enqueue_rearm(mut slots: Vec<UringClient>, mut rearm_queue: Vec<u64>, idx: u64) {
-    if !slots[idx].active || slots[idx].closing || slots[idx].peer_closed || slots[idx].recv_armed || slots[idx].rearm_queued { return }
-    slots[idx].rearm_queued = true
+priv fn enqueue_rearm(mut slots: Vec<UringClient>, mut rearm_queue: Vec<u64>, idx: u64) requires idx < slots.len() {
+    if !slots[idx].is_active() || slots[idx].is_closing() || slots[idx].is_peer_closed() { return }
+    if slots[idx].is_recv_armed() || slots[idx].is_recv_queued() { return }
+    slots[idx].recv = .Queued
     rearm_queue.push(idx)
 }
 
@@ -205,53 +297,65 @@ priv fn recv_pause_limit(send_inflight: bool) -> u64 {
 
 priv fn flush_send_queue(
     mut ring: std.sys.Uring,
+    mut store: Store,
+    mut pubsub: PubSub,
     mut slots: Vec<UringClient>,
     mut free_slots: Vec<u64>,
+    mut id_to_slot: Map<u64, u64>,
     mut send_queue: Vec<u64>,
     mut active_clients: u64,
 ) needs { std.sys.Net } {
     let keep = 0
     for i in 0..send_queue.len() {
         let idx = send_queue[i]
-        slots[idx].send_queued = false
-        if !slots[idx].active || slots[idx].closing || slots[idx].send_inflight || slots[idx].output.len() == 0 {
+        if idx >= slots.len() { continue }
+        if slots[idx].is_send_queued() {
+            slots[idx].send = .Idle
+        }
+        if !slots[idx].is_active() || slots[idx].is_closing() || slots[idx].is_send_inflight() || slots[idx].output.len() == 0 {
             continue
         }
+        let remaining = if slots[idx].output.len() > slots[idx].sent { slots[idx].output.len() - slots[idx].sent } else { 0 }
         let buf = std.mem.replace(mut slots[idx].output, std.bytes.Bytes.new())
         let ud = ud_pack(UD_KIND_SEND, idx, slots[idx].gen)
         match uring_push_send(mut ring, slots[idx].raw, move buf, slots[idx].sent, ud) {
             .Queued => {
-                slots[idx].send_inflight = true
+                slots[idx].send = .InFlight
+                slots[idx].inflight_bytes = remaining
             },
             .Empty { buf } => {
                 slots[idx].output = move buf
                 slots[idx].output.clear()
                 slots[idx].sent = 0
+                slots[idx].inflight_bytes = 0
             },
             .NotNative { buf } => {
                 slots[idx].output = move buf
-                begin_slot_close(mut ring, mut slots, mut free_slots, idx, mut active_clients)
+                begin_slot_close(mut ring, mut store, mut pubsub, mut slots, mut free_slots, mut id_to_slot, idx, mut active_clients)
             },
             .Full { buf } => {
                 slots[idx].output = move buf
                 let _ = std.sys.Uring.submit_and_wait(mut ring, 0u32)
+                let retry_rem = if slots[idx].output.len() > slots[idx].sent { slots[idx].output.len() - slots[idx].sent } else { 0 }
                 let retry_buf = std.mem.replace(mut slots[idx].output, std.bytes.Bytes.new())
                 match uring_push_send(mut ring, slots[idx].raw, move retry_buf, slots[idx].sent, ud) {
                     .Queued => {
-                        slots[idx].send_inflight = true
+                        slots[idx].send = .InFlight
+                        slots[idx].inflight_bytes = retry_rem
                     },
                     .Empty { buf } => {
                         slots[idx].output = move buf
                         slots[idx].output.clear()
                         slots[idx].sent = 0
+                        slots[idx].inflight_bytes = 0
                     },
                     .NotNative { buf } => {
                         slots[idx].output = move buf
-                        begin_slot_close(mut ring, mut slots, mut free_slots, idx, mut active_clients)
+                        begin_slot_close(mut ring, mut store, mut pubsub, mut slots, mut free_slots, mut id_to_slot, idx, mut active_clients)
                     },
                     .Full { buf } => {
                         slots[idx].output = move buf
-                        slots[idx].send_queued = true
+                        slots[idx].send = .Queued
                         send_queue[keep] = idx
                         keep += 1
                     },
@@ -262,31 +366,59 @@ priv fn flush_send_queue(
     send_queue.truncate(keep)
 }
 
+priv fn drain_pubsub_uring(
+    mut ring: std.sys.Uring,
+    mut pubsub: PubSub,
+    mut store: Store,
+    mut slots: Vec<UringClient>,
+    mut free_slots: Vec<u64>,
+    mut id_to_slot: Map<u64, u64>,
+    mut send_queue: Vec<u64>,
+    mut active_clients: u64,
+) needs { std.sys.Net } {
+    if pubsub.pending.is_empty() { return }
+    for d in pubsub.pending {
+        let msg_len = pubsub_format_delivery_len(d)
+        for cid in d.targets {
+            let idx_opt: Option<u64> = try { .Some(id_to_slot.get(cid)?) } catch { std.NotFound {} => .None }
+            let .Some(idx) = idx_opt else { continue }
+            if idx >= slots.len() || !slots[idx].is_active() || slots[idx].is_closing() { continue }
+            if slots[idx].inflight_bytes + slots[idx].output.len() + msg_len > PUBSUB_MAX_OUTPUT {
+                begin_slot_close(mut ring, mut store, mut pubsub, mut slots, mut free_slots, mut id_to_slot, idx, mut active_clients)
+            } else {
+                let proto = slots[idx].session.proto
+                pubsub_format_delivery(d, proto, mut slots[idx].output)
+                enqueue_send(mut slots, mut send_queue, idx)
+            }
+        }
+    }
+    pubsub.pending.clear()
+}
+
 priv fn flush_rearm_queue(
     mut ring: std.sys.Uring,
     mut slots: Vec<UringClient>,
-    mut free_slots: Vec<u64>,
     mut rearm_queue: Vec<u64>,
-    mut active_clients: u64,
 ) needs { std.sys.Net } {
     let keep = 0
     for i in 0..rearm_queue.len() {
         let idx = rearm_queue[i]
-        slots[idx].rearm_queued = false
-        if !slots[idx].active || slots[idx].closing || slots[idx].recv_armed {
+        if idx >= slots.len() { continue }
+        if slots[idx].is_recv_queued() {
+            slots[idx].recv = .Idle
+        }
+        if !slots[idx].is_active() || slots[idx].is_closing() || slots[idx].is_peer_closed() || slots[idx].is_recv_armed() {
             continue
         }
         let ud = ud_pack(UD_KIND_RECV, idx, slots[idx].gen)
         if uring_push_recv_mshot(mut ring, slots[idx].raw, ud) {
-            slots[idx].recv_armed = true
-            slots[idx].recv_paused = false
+            slots[idx].recv = .Armed
         } else {
             let _ = std.sys.Uring.submit_and_wait(mut ring, 0u32)
             if uring_push_recv_mshot(mut ring, slots[idx].raw, ud) {
-                slots[idx].recv_armed = true
-                slots[idx].recv_paused = false
+                slots[idx].recv = .Armed
             } else {
-                slots[idx].rearm_queued = true
+                slots[idx].recv = .Queued
                 rearm_queue[keep] = idx
                 keep += 1
             }
@@ -299,33 +431,40 @@ priv fn pump_client(
     mut ring: std.sys.Uring,
     mut store: Store,
     mut aof: Aof,
+    mut pubsub: PubSub,
     mut spans: Vec<Span>,
+    mut batch: BatchFrames,
     mut slots: Vec<UringClient>,
     mut free_slots: Vec<u64>,
+    mut id_to_slot: Map<u64, u64>,
     mut send_queue: Vec<u64>,
     mut rearm_queue: Vec<u64>,
     idx: u64,
     now: i64,
     wall_offset_ms: i64,
     stats: ServerStats,
+    mut ctrl: ServerControl,
     mut active_clients: u64,
-) needs { std.sys.Net } {
-    if !slots[idx].active || slots[idx].closing { return }
-    if !slots[idx].send_inflight && (slots[idx].output.len() == 0 || slots[idx].output.len() + MAX_REPLY <= OUTPUT_LIMIT) {
+) needs { std.sys.Net } requires idx < slots.len() {
+    if !slots[idx].is_active() || slots[idx].is_closing() { return }
+    if !slots[idx].is_send_inflight() && (slots[idx].output.len() == 0 || slots[idx].output.len() + MAX_REPLY <= OUTPUT_LIMIT) {
         if slots[idx].next is .Resume || slots[idx].input.len() > 0 {
             slots[idx].next = reply(
                 mut store,
                 mut slots[idx].session,
                 mut aof,
+                mut pubsub,
                 mut spans,
+                mut batch,
                 mut slots[idx].input,
                 now,
                 wall_offset_ms,
                 stats,
+                mut ctrl,
                 mut slots[idx].output,
             )
         }
-        if slots[idx].peer_closed && slots[idx].next is .Read {
+        if slots[idx].is_peer_closed() && slots[idx].next is .Read {
             slots[idx].next = .Close
         }
         if slots[idx].input.is_empty() && slots[idx].input.cap() > INPUT_LIMIT {
@@ -334,16 +473,16 @@ priv fn pump_client(
         if slots[idx].output.len() > 0 {
             enqueue_send(mut slots, mut send_queue, idx)
         } else if slots[idx].next is .Close {
-            begin_slot_close(mut ring, mut slots, mut free_slots, idx, mut active_clients)
+            begin_slot_close(mut ring, mut store, mut pubsub, mut slots, mut free_slots, mut id_to_slot, idx, mut active_clients)
             return
         }
     }
-    if slots[idx].input.len() >= INPUT_LIMIT && slots[idx].output.len() == 0 && !slots[idx].send_inflight {
-        begin_slot_close(mut ring, mut slots, mut free_slots, idx, mut active_clients)
+    if slots[idx].input.len() >= INPUT_LIMIT && slots[idx].output.len() == 0 && !slots[idx].is_send_inflight() {
+        begin_slot_close(mut ring, mut store, mut pubsub, mut slots, mut free_slots, mut id_to_slot, idx, mut active_clients)
         return
     }
-    let pause_limit = recv_pause_limit(slots[idx].send_inflight)
-    if slots[idx].recv_paused && !slots[idx].peer_closed && slots[idx].input.len() < pause_limit {
+    let pause_limit = recv_pause_limit(slots[idx].is_send_inflight())
+    if slots[idx].recv is .Paused && !slots[idx].is_peer_closed() && slots[idx].input.len() < pause_limit {
         enqueue_rearm(mut slots, mut rearm_queue, idx)
     }
 }
@@ -353,10 +492,12 @@ priv fn uring_accept(
     ring: std.sys.Uring,
     mut slots: Vec<UringClient>,
     mut free_slots: Vec<u64>,
+    mut id_to_slot: Map<u64, u64>,
     mut rearm_queue: Vec<u64>,
     res: i32,
     max_clients: u64,
     now: i64,
+    requirepass: str,
     mut next_id: u64,
     mut active_clients: u64,
     mut retry_at_ms: i64,
@@ -370,29 +511,29 @@ priv fn uring_accept(
             uring_tune_tcp(ring, client_raw)
             let id = next_id
             next_id += 1
+            let authed = requirepass.is_empty()
             let idx = if !free_slots.is_empty() {
                 let reused = free_slots[free_slots.len() - 1]
                 free_slots.truncate(free_slots.len() - 1)
                 slots[reused].raw = client_raw
-                slots[reused].active = true
-                slots[reused].closing = false
-                slots[reused].recv_armed = false
-                slots[reused].recv_paused = false
-                slots[reused].peer_closed = false
-                slots[reused].send_inflight = false
-                slots[reused].send_queued = false
-                slots[reused].rearm_queued = false
-                slots[reused].session = Session { id }
+                slots[reused].conn = .Open
+                slots[reused].recv = .Idle
+                slots[reused].send = .Idle
+                slots[reused].session = Session { id, authenticated: authed }
                 slots[reused].sent = 0
+                slots[reused].inflight_bytes = 0
                 slots[reused].next = .Read
                 reused
             } else {
                 let fresh_idx = slots.len()
-                slots.push(UringClient { raw: client_raw, active: true, session: Session { id } })
+                slots.push(UringClient { raw: client_raw, conn: .Open, session: Session { id, authenticated: authed } })
                 fresh_idx
             }
+            id_to_slot.insert(id, idx)
             active_clients += 1
-            enqueue_rearm(mut slots, mut rearm_queue, idx)
+            if idx < slots.len() {
+                enqueue_rearm(mut slots, mut rearm_queue, idx)
+            }
         }
     } else {
         let err = 0 - res
@@ -438,6 +579,7 @@ fn serve_uring(
     mut aof: Aof,
     max_clients: u64,
     signals: std.sys.SignalWatcher,
+    requirepass: str,
 ) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Signals } fails { AofError } {
     let slots: Vec<UringClient> = Vec.with_capacity(64)
     // Register client cleanup before ring close so LIFO drains kernel ops before closing raw FDs.
@@ -446,9 +588,13 @@ fn serve_uring(
 
     let .Some(listen_nfd) = std.sys.Net.native_fd(listener) else { return }
     let free_slots: Vec<u64> = Vec.with_capacity(64)
+    let id_to_slot: Map<u64, u64> = Map.new()
     let send_queue: Vec<u64> = Vec.with_capacity(64)
     let rearm_queue: Vec<u64> = Vec.with_capacity(64)
     let spans: Vec<Span> = Vec.with_capacity(ARG_LIMIT)
+    let batch = batch_frames_new()
+    let pubsub = PubSub {}
+    let ctrl = ServerControl { requirepass: requirepass.clone() }
     let started_at_ms = now_ms()
     let wall_offset_ms = (std.sys.Clock.wall().ns - std.sys.Clock.now().to_i64()) / 1000000
     let next_tick_ms = started_at_ms + RECLAIM_MS
@@ -456,36 +602,41 @@ fn serve_uring(
     let next_id: u64 = 1
     let active_clients: u64 = 0
     let accept_armed = std.sys.Uring.push_accept(mut ring, listen_nfd, UD_ACCEPT)
-    let timeout_armed = std.sys.Uring.push_timeout(mut ring, TIMEOUT_NS, UD_TIMEOUT)
-    let had_io = false
+    let sig_raw: i32 = match std.sys.Signals.poll_fd(signals) {
+        .Some(b) => b.raw_fd(),
+        .None => -1,
+    }
+    let has_signal_fd = uring_push_signal_poll(mut ring, sig_raw)
+    let signal_armed = has_signal_fd
+    let timeout_armed = false
 
     while true {
         if !accept_armed && active_clients < max_clients && retry_at_ms == 0 {
             accept_armed = std.sys.Uring.push_accept(mut ring, listen_nfd, UD_ACCEPT)
         }
-        let first_cqe = std.sys.Uring.pop_cqe(mut ring)
-        if !first_cqe.ok && had_io && active_clients > 0 {
-            // Harvest active DEFER_TASKRUN completions briefly before blocking.
-            for _ in 0..32 {
-                let _ = std.sys.Uring.submit_and_wait(mut ring, 0u32)
-                first_cqe = std.sys.Uring.pop_cqe(mut ring)
-                if first_cqe.ok { break }
-            }
+        if has_signal_fd && !signal_armed {
+            signal_armed = uring_push_signal_poll(mut ring, sig_raw)
         }
+        let first_cqe = std.sys.Uring.pop_cqe(mut ring)
         if !first_cqe.ok {
-            if !timeout_armed {
+            let need_timeout = store.expiring_count > 0 || aof.dirty || retry_at_ms != 0 || !has_signal_fd
+            if need_timeout && !timeout_armed {
                 timeout_armed = std.sys.Uring.push_timeout(mut ring, TIMEOUT_NS, UD_TIMEOUT)
             }
-            let _ = std.sys.Uring.submit_and_wait(mut ring, 1u32)
+            let wait_min: u32 = if !send_queue.is_empty() || !rearm_queue.is_empty() { 0u32 } else { 1u32 }
+            let _ = std.sys.Uring.submit_and_wait(mut ring, wait_min)
             first_cqe = std.sys.Uring.pop_cqe(mut ring)
         }
 
         let now = now_ms()
         let elapsed_s = (now - started_at_ms) / 1000
-        let stats = ServerStats { clients: active_clients, uptime_s: if elapsed_s < 0 { 0 } else { elapsed_s } }
+        let stats = ServerStats {
+            clients: active_clients,
+            uptime_s: if elapsed_s < 0 { 0 } else { elapsed_s },
+            wall_us: std.sys.Clock.wall().ns / 1000,
+        }
 
         let cqe = first_cqe
-        had_io = false
         while cqe.ok {
             let returned_buf: Option<std.bytes.Bytes> = if cqe.has_send_buf {
                 .Some(std.sys.Uring.take_send_buf(mut ring))
@@ -497,35 +648,43 @@ fn serve_uring(
             if ud == UD_TIMEOUT {
                 timeout_armed = false
             } else if ud == UD_CANCEL {
+            } else if ud == UD_SIGNAL {
+                let more = (cqe.flags & std.sys.URING_CQE_F_MORE) != 0u32
+                if !more { signal_armed = false }
+                let sig = try { std.sys.Signals.try_recv(signals)? } catch { std.sys.IoError { .. } => .None }
+                if sig is .Some(_) {
+                    return
+                }
             } else if ud == UD_ACCEPT {
                 accept_armed = false
                 uring_accept(
                     ring,
                     mut slots,
                     mut free_slots,
+                    mut id_to_slot,
                     mut rearm_queue,
                     cqe.res,
                     max_clients,
                     now,
+                    ctrl.requirepass,
                     mut next_id,
                     mut active_clients,
                     mut retry_at_ms,
                 )
             } else if kind == UD_KIND_RECV {
-                had_io = true
                 let idx = ud_idx(ud)
                 let gen = ud_gen(ud)
                 let has_buf = (cqe.flags & std.sys.URING_CQE_F_BUFFER) != 0u32
                 let more = (cqe.flags & std.sys.URING_CQE_F_MORE) != 0u32
                 let bid = (cqe.flags >> 16).to_u16()
-                let is_live = idx < slots.len() && slots[idx].active && slots[idx].gen == gen
+                let is_live = idx < slots.len() && slots[idx].is_active() && slots[idx].gen == gen
                 if is_live && !more {
-                    slots[idx].recv_armed = false
+                    slots[idx].recv = if slots[idx].recv is .Canceling { .Paused } else { .Idle }
                 }
-                if is_live && !slots[idx].closing && cqe.res > 0 && has_buf {
+                if is_live && !slots[idx].is_closing() && cqe.res > 0 && has_buf {
                     if slots[idx].input.len() + cqe.res.to_u64() > HARD_INPUT_LIMIT {
                         std.sys.Uring.recycle_buf(mut ring, bid)
-                        begin_slot_close(mut ring, mut slots, mut free_slots, idx, mut active_clients)
+                        begin_slot_close(mut ring, mut store, mut pubsub, mut slots, mut free_slots, mut id_to_slot, idx, mut active_clients)
                     } else {
                         std.sys.Uring.copy_buf_into(ring, bid, cqe.res.to_u32(), mut slots[idx].input)
                         std.sys.Uring.recycle_buf(mut ring, bid)
@@ -533,27 +692,32 @@ fn serve_uring(
                             mut ring,
                             mut store,
                             mut aof,
+                            mut pubsub,
                             mut spans,
+                            mut batch,
                             mut slots,
                             mut free_slots,
+                            mut id_to_slot,
                             mut send_queue,
                             mut rearm_queue,
                             idx,
                             now,
                             wall_offset_ms,
                             stats,
+                            mut ctrl,
                             mut active_clients,
                         )
-                        let pause_limit = recv_pause_limit(slots[idx].send_inflight)
-                        if slots[idx].active && !slots[idx].closing && !slots[idx].peer_closed && slots[idx].input.len() >= pause_limit && slots[idx].recv_armed && !slots[idx].recv_paused {
-                            slots[idx].recv_paused = true
-                            let _ = std.sys.Uring.push_cancel_recv(mut ring, ud, UD_CANCEL)
+                        let pause_limit = recv_pause_limit(slots[idx].is_send_inflight())
+                        if slots[idx].is_active() && !slots[idx].is_closing() && !slots[idx].is_peer_closed() && slots[idx].input.len() >= pause_limit && slots[idx].recv is .Armed {
+                            if std.sys.Uring.push_cancel_recv(mut ring, ud, UD_CANCEL) {
+                                slots[idx].recv = .Canceling
+                            }
                         }
-                        if !more && slots[idx].active && !slots[idx].closing && !slots[idx].peer_closed {
+                        if !more && slots[idx].is_active() && !slots[idx].is_closing() && !slots[idx].is_peer_closed() {
                             if slots[idx].input.len() < pause_limit {
                                 enqueue_rearm(mut slots, mut rearm_queue, idx)
                             } else {
-                                slots[idx].recv_paused = true
+                                slots[idx].recv = .Paused
                             }
                         }
                     }
@@ -562,25 +726,28 @@ fn serve_uring(
                         std.sys.Uring.recycle_buf(mut ring, bid)
                     }
                     if is_live {
-                        if slots[idx].closing {
-                            finish_slot_close(mut slots, mut free_slots, idx, mut active_clients)
+                        if slots[idx].is_closing() {
+                            finish_slot_close(mut store, mut pubsub, mut slots, mut free_slots, mut id_to_slot, idx, mut active_clients)
                         } else if cqe.res == 0 {
-                            slots[idx].recv_armed = false
-                            slots[idx].recv_paused = false
-                            slots[idx].peer_closed = true
+                            slots[idx].recv = .Idle
+                            slots[idx].conn = .HalfClosed
                             pump_client(
                                 mut ring,
                                 mut store,
                                 mut aof,
+                                mut pubsub,
                                 mut spans,
+                                mut batch,
                                 mut slots,
                                 mut free_slots,
+                                mut id_to_slot,
                                 mut send_queue,
                                 mut rearm_queue,
                                 idx,
                                 now,
                                 wall_offset_ms,
                                 stats,
+                                mut ctrl,
                                 mut active_clients,
                             )
                         } else {
@@ -589,60 +756,77 @@ fn serve_uring(
                                 if !more {
                                     enqueue_rearm(mut slots, mut rearm_queue, idx)
                                 }
-                            } else if slots[idx].recv_paused {
-                                if !more && !slots[idx].peer_closed && slots[idx].input.len() < recv_pause_limit(slots[idx].send_inflight) {
+                            } else if slots[idx].is_recv_paused() {
+                                if !more && !slots[idx].is_peer_closed() && slots[idx].input.len() < recv_pause_limit(slots[idx].is_send_inflight()) {
                                     enqueue_rearm(mut slots, mut rearm_queue, idx)
                                 }
                             } else {
-                                begin_slot_close(mut ring, mut slots, mut free_slots, idx, mut active_clients)
+                                begin_slot_close(mut ring, mut store, mut pubsub, mut slots, mut free_slots, mut id_to_slot, idx, mut active_clients)
                             }
                         }
                     }
                 }
             } else if kind == UD_KIND_SEND {
-                had_io = true
                 let idx = ud_idx(ud)
                 let gen = ud_gen(ud)
-                let is_live = idx < slots.len() && slots[idx].active && slots[idx].gen == gen
+                let is_live = idx < slots.len() && slots[idx].is_active() && slots[idx].gen == gen
                 if is_live {
-                    slots[idx].send_inflight = false
+                    slots[idx].send = .Idle
+                    slots[idx].inflight_bytes = 0
+                    let pending_pub = std.mem.replace(mut slots[idx].output, std.bytes.Bytes.new())
                     if returned_buf is .Some(buf) {
                         slots[idx].output = move buf
                     }
-                    if slots[idx].closing {
-                        finish_slot_close(mut slots, mut free_slots, idx, mut active_clients)
+                    if slots[idx].is_closing() {
+                        finish_slot_close(mut store, mut pubsub, mut slots, mut free_slots, mut id_to_slot, idx, mut active_clients)
                     } else if cqe.res == 0 {
-                        begin_slot_close(mut ring, mut slots, mut free_slots, idx, mut active_clients)
+                        begin_slot_close(mut ring, mut store, mut pubsub, mut slots, mut free_slots, mut id_to_slot, idx, mut active_clients)
                     } else if cqe.res < 0 {
                         let err = 0 - cqe.res
                         if err == std.os.EAGAIN || err == std.os.EINTR {
+                            if !pending_pub.is_empty() {
+                                slots[idx].output.push_bytes(pending_pub)
+                            }
                             enqueue_send(mut slots, mut send_queue, idx)
                         } else {
-                            begin_slot_close(mut ring, mut slots, mut free_slots, idx, mut active_clients)
+                            begin_slot_close(mut ring, mut store, mut pubsub, mut slots, mut free_slots, mut id_to_slot, idx, mut active_clients)
                         }
                     } else {
                         slots[idx].sent += cqe.res.to_u64()
                         if slots[idx].sent < slots[idx].output.len() {
+                            if !pending_pub.is_empty() {
+                                slots[idx].output.push_bytes(pending_pub)
+                            }
                             enqueue_send(mut slots, mut send_queue, idx)
                         } else {
                             slots[idx].sent = 0
-                            slots[idx].output.clear()
-                            if slots[idx].next is .Close {
-                                begin_slot_close(mut ring, mut slots, mut free_slots, idx, mut active_clients)
+                            if pending_pub.is_empty() {
+                                slots[idx].output.clear()
+                            } else {
+                                slots[idx].output = move pending_pub
+                            }
+                            if !slots[idx].output.is_empty() {
+                                enqueue_send(mut slots, mut send_queue, idx)
+                            } else if slots[idx].next is .Close {
+                                begin_slot_close(mut ring, mut store, mut pubsub, mut slots, mut free_slots, mut id_to_slot, idx, mut active_clients)
                             } else {
                                 pump_client(
                                     mut ring,
                                     mut store,
                                     mut aof,
+                                    mut pubsub,
                                     mut spans,
+                                    mut batch,
                                     mut slots,
                                     mut free_slots,
+                                    mut id_to_slot,
                                     mut send_queue,
                                     mut rearm_queue,
                                     idx,
                                     now,
                                     wall_offset_ms,
                                     stats,
+                                    mut ctrl,
                                     mut active_clients,
                                 )
                             }
@@ -659,29 +843,92 @@ fn serve_uring(
             aof_compact(mut aof, mut store, now, now + wall_offset_ms)?
         }
 
-        flush_send_queue(mut ring, mut slots, mut free_slots, mut send_queue, mut active_clients)
-        flush_rearm_queue(mut ring, mut slots, mut free_slots, mut rearm_queue, mut active_clients)
-        if std.sys.Uring.sq_pending_count(ring) > 0u32 {
-            let _ = std.sys.Uring.submit_and_wait(mut ring, 0u32)
+        // Deliver any Pub/Sub fanout messages before queueing sends.
+        if !pubsub.pending.is_empty() {
+            drain_pubsub_uring(mut ring, mut pubsub, mut store, mut slots, mut free_slots, mut id_to_slot, mut send_queue, mut active_clients)
         }
 
-        if now >= next_tick_ms {
-            if uring_housekeeping(
-                mut ring,
-                listen_nfd,
-                mut store,
-                mut aof,
-                signals,
-                now,
-                wall_offset_ms,
-                max_clients,
-                active_clients,
-                mut accept_armed,
-                mut retry_at_ms,
-                mut next_tick_ms,
-            )? {
-                break
+        // Queue replies and re-arms into the SQ. The top-of-loop submit_and_wait submits them in one syscall.
+        flush_send_queue(mut ring, mut store, mut pubsub, mut slots, mut free_slots, mut id_to_slot, mut send_queue, mut active_clients)
+        flush_rearm_queue(mut ring, mut slots, mut rearm_queue)
+
+        if ctrl.shutdown_requested {
+            return
+        }
+
+        if now >= next_tick_ms || store.expiring_count > 0 || aof.dirty || retry_at_ms != 0 {
+            if now >= next_tick_ms {
+                if uring_housekeeping(
+                    mut ring,
+                    listen_nfd,
+                    mut store,
+                    mut aof,
+                    signals,
+                    now,
+                    wall_offset_ms,
+                    max_clients,
+                    active_clients,
+                    mut accept_armed,
+                    mut retry_at_ms,
+                    mut next_tick_ms,
+                )? {
+                    return
+                }
             }
         }
     }
+}
+
+test "UringClient state predicates track ConnState, RecvState, and SendState transitions" {
+    let c = UringClient {}
+    assert !c.is_active()
+    assert !c.can_finish_close()
+    assert ud_kind(UD_SIGNAL) == UD_SIGNAL
+    assert UD_SIGNAL != UD_ACCEPT && UD_SIGNAL != UD_TIMEOUT && UD_SIGNAL != UD_CANCEL
+
+    c.conn = .Open
+    assert c.is_active()
+    assert !c.is_closing()
+    assert !c.is_peer_closed()
+    assert c.can_finish_close()
+
+    c.recv = .Armed
+    assert c.is_recv_armed()
+    assert !c.is_recv_paused()
+    assert !c.can_finish_close()
+
+    c.recv = .Canceling
+    assert c.is_recv_armed()
+    assert c.is_recv_paused()
+    assert !c.can_finish_close()
+
+    c.recv = .Paused
+    assert !c.is_recv_armed()
+    assert c.is_recv_paused()
+    assert c.can_finish_close()
+
+    c.send = .InFlight
+    assert c.is_send_inflight()
+    assert !c.can_finish_close()
+
+    c.send = .Idle
+    c.conn = .Closing
+    assert c.is_closing()
+    assert c.can_finish_close()
+
+    let slots: Vec<UringClient> = [UringClient { conn: .Open }]
+    let send_q: Vec<u64> = []
+    let rearm_q: Vec<u64> = []
+    enqueue_rearm(mut slots, mut rearm_q, 0)
+    assert slots[0].is_recv_queued()
+    assert rearm_q.len() == 1
+    enqueue_rearm(mut slots, mut rearm_q, 0)
+    assert rearm_q.len() == 1
+
+    slots[0].output.push_str("+OK\r\n")
+    enqueue_send(mut slots, mut send_q, 0)
+    assert slots[0].is_send_queued()
+    assert send_q.len() == 1
+    enqueue_send(mut slots, mut send_q, 0)
+    assert send_q.len() == 1
 }

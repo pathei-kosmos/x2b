@@ -16,11 +16,11 @@ INSERT_VALUE = b"x" * 32
 
 
 @contextmanager
-def marrow_binary():
+def x2b_binary():
     with tempfile.TemporaryDirectory() as directory:
-        path = os.path.join(directory, "marrow")
+        path = os.path.join(directory, "x2b")
         subprocess.check_call([
-            "blood", "build", "marrow.main", "--release",
+            "blood", "build", "x2b.main", "--release",
             "--opt", "3", "--lto", "thin", "-o", path,
         ], stdout=subprocess.DEVNULL)
         yield path
@@ -145,7 +145,7 @@ def benchmark(redis, command, depth, clients, payload, count, label, env=None, a
 
         print(
             label,
-            "Redis" if redis else "Marrow",
+            "Redis" if redis else "x2b",
             command,
             f"c={clients}",
             f"P={depth}",
@@ -198,7 +198,7 @@ def insert(redis, binary=None):
         p999 = sorted_lat[998999] / 1e6
         print(
             "insert",
-            "Redis" if redis else "Marrow",
+            "Redis" if redis else "x2b",
             f"{1000000 / elapsed:.2f}",
             f"{p50:.3f}",
             f"{p99:.3f}",
@@ -237,7 +237,7 @@ def run_aof(binary):
     for sync, count in [("everysec", 16000000), ("always", 50000)]:
         label = f"aof-{sync}"
         with tempfile.TemporaryDirectory() as directory:
-            aof_path = os.path.join(directory, "marrow.aof")
+            aof_path = os.path.join(directory, "x2b.aof")
             benchmark(
                 False,
                 "SET",
@@ -246,7 +246,7 @@ def run_aof(binary):
                 32,
                 count,
                 label,
-                env={"MARROW_AOF": aof_path, "MARROW_AOF_SYNC": sync},
+                env={"X2B_AOF": aof_path, "X2B_AOF_SYNC": sync},
                 binary=binary,
             )
         with tempfile.TemporaryDirectory():
@@ -267,7 +267,7 @@ if __name__ == "__main__":
     mode = sys.argv[1] if len(sys.argv) > 1 else "all"
     if mode not in ("core", "matrix", "insert", "aof", "all"):
         raise SystemExit(f"Unknown mode: {mode}")
-    with marrow_binary() as binary:
+    with x2b_binary() as binary:
         if mode == "core":
             run_core(binary)
         elif mode == "matrix":

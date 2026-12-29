@@ -1,5 +1,5 @@
 .blood/
-/marrow
+/x2b
 *.exe
 *.dll
 *.so
@@ -18,7 +18,9 @@ __pycache__/
 *.log
 *.tmp
 *.aof
+*.aof.tmp.*
 scripts/make_*.py
 .DS_Store
+Thumbs.db
 *.swp
 *~

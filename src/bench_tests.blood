@@ -1,0 +1,203 @@
+namespace x2b
+
+priv const BENCH_KEYS: u64 = 10000
+
+priv fn make_bench_store_10k(val_bytes: [u8]) -> Store {
+    let store = Store {}
+    let key = std.bytes.Bytes.with_capacity(16)
+    for i in 0..BENCH_KEYS {
+        key.clear()
+        key.push_str("k:")
+        key.push_u64(i)
+        set(mut store, key, val_bytes, NO_EXPIRY, 0)
+    }
+    store
+}
+
+pub fn bench_get_hit(mut b: std.perf.Bencher) -> u64 {
+    let store = make_bench_store_10k("0123456789abcdef0123456789abcdef")
+    let key = std.bytes.Bytes.with_capacity(16)
+    let out = std.bytes.Bytes.with_capacity(128)
+    let i: u64 = 0
+    let acc: u64 = 0
+    while b.step() {
+        key.clear()
+        key.push_str("k:")
+        key.push_u64(i % BENCH_KEYS)
+        out.clear()
+        if lookup(mut store, key, 1) is .Some(idx) {
+            write_bulk_value(store, idx, mut out)
+            acc = acc ^ out.len()
+        }
+        i += 1
+    }
+    std.u64.black_box(acc)
+}
+
+pub fn bench_set_overwrite(mut b: std.perf.Bencher) -> u64 {
+    let store = make_bench_store_10k("0123456789abcdef0123456789abcdef")
+    let key = std.bytes.Bytes.with_capacity(16)
+    let val = "fedcba9876543210fedcba9876543210"
+    let i: u64 = 0
+    while b.step() {
+        key.clear()
+        key.push_str("k:")
+        key.push_u64(i % BENCH_KEYS)
+        set(mut store, key, val, NO_EXPIRY, i.to_i64())
+        i += 1
+    }
+    std.u64.black_box(store_len(store))
+}
+
+pub fn bench_incr_hot(mut b: std.perf.Bencher) -> u64 {
+    let store = Store {}
+    let acc: u64 = 0
+    while b.step() {
+        let res = try { add(mut store, "hot", 1, false, 1)? } catch {
+            InvalidInteger {} => CounterResult { value: 0, expires_at_ms: NO_EXPIRY },
+            WrongType {} => CounterResult { value: 0, expires_at_ms: NO_EXPIRY },
+            std.Overflow {} => CounterResult { value: 0, expires_at_ms: NO_EXPIRY },
+        }
+        acc = acc ^ res.value.to_u64()
+    }
+    std.u64.black_box(acc)
+}
+
+pub fn bench_parse_pipeline16(mut b: std.perf.Bencher) -> u64 {
+    let wire = std.bytes.Bytes.with_capacity(1024)
+    for i in 0..16 {
+        wire.push_str("*2\r\n$3\r\nGET\r\n$5\r\nk:00")
+        wire.push_byte((48u64 + (i % 10)).to_u8())
+        wire.push_str("\r\n")
+    }
+    let spans: Vec<Span> = Vec.with_capacity(ARG_LIMIT)
+    let acc: u64 = 0
+    while b.step() {
+        let at: u64 = 0
+        for _ in 0..16 {
+            let ok = try {
+                read_frame(wire, mut at, mut spans)?
+                true
+            } catch {
+                Incomplete {} => false,
+                Invalid {} => false,
+            }
+            if ok {
+                acc = acc ^ spans.len()
+            }
+        }
+    }
+    std.u64.black_box(acc)
+}
+
+pub fn bench_table_lookup_10k(mut b: std.perf.Bencher) -> u64 {
+    let store = make_bench_store_10k("v")
+    let key = std.bytes.Bytes.with_capacity(16)
+    let i: u64 = 0
+    let acc: u64 = 0
+    while b.step() {
+        key.clear()
+        key.push_str("k:")
+        key.push_u64(i % BENCH_KEYS)
+        if lookup(mut store, key, 1) is .Some(idx) {
+            acc = acc ^ idx
+        }
+        i += 1
+    }
+    std.u64.black_box(acc)
+}
+
+pub fn bench_hset_small(mut b: std.perf.Bencher) -> u64 {
+    let store = Store {}
+    let key = std.bytes.Bytes.with_capacity(16)
+    let i: u64 = 0
+    let acc: u64 = 0
+    while b.step() {
+        key.clear()
+        key.push_str("h:")
+        key.push_u64(i % 1000)
+        let added = try { hash_set_field(mut store, key, "f1", "val1", i.to_i64())? } catch { WrongType {} => false, OutOfMemory {} => false }
+        if added { acc += 1 }
+        i += 1
+    }
+    std.u64.black_box(acc)
+}
+
+pub fn bench_lpush_lpop(mut b: std.perf.Bencher) -> u64 {
+    let store = Store {}
+    let acc: u64 = 0
+    while b.step() {
+        let len = try { list_push_one(mut store, "bl", "item", true, 1)? } catch { WrongType {} => 0, OutOfMemory {} => 0 }
+        let popped = try { list_pop_one(mut store, "bl", false, 1)? } catch { WrongType {} => .None }
+        if popped is .Some(_) { acc = acc ^ len }
+    }
+    std.u64.black_box(acc)
+}
+
+pub fn bench_sadd_sismember(mut b: std.perf.Bencher) -> u64 {
+    let store = Store {}
+    let mem = std.bytes.Bytes.with_capacity(16)
+    let i: u64 = 0
+    let acc: u64 = 0
+    while b.step() {
+        mem.clear()
+        mem.push_u64(i % 256)
+        let _ = try { set_add_member(mut store, "bs", mem, 1)? } catch { WrongType {} => false, OutOfMemory {} => false }
+        if lookup(mut store, "bs", 1) is .Some(idx) {
+            if set_val_contains(store.sets[store.entries[idx].val_word], store.sip_key, mem) {
+                acc += 1
+            }
+        }
+        i += 1
+    }
+    std.u64.black_box(acc)
+}
+
+pub fn bench_zadd_zrange(mut b: std.perf.Bencher) -> u64 {
+    let store = Store {}
+    let mem = std.bytes.Bytes.with_capacity(16)
+    for k in 0..4096 {
+        mem.clear()
+        mem.push_str("m:")
+        mem.push_u64(k)
+        let _ = try { zset_add_member(mut store, "bz", mem, k.to_f64(), ZAddFlags {}, 1)? } catch { WrongType {} => ZAddResult {}, OutOfMemory {} => ZAddResult {} }
+    }
+    let out_ids: Vec<u32> = Vec.with_capacity(16)
+    let lo = ScoreBound { val: 500.0, exclusive: false }
+    let hi = ScoreBound { val: 3500.0, exclusive: false }
+    let i: u64 = 0
+    let acc: u64 = 0
+    while b.step() {
+        mem.clear()
+        mem.push_str("m:")
+        mem.push_u64(i % 4096)
+        let _ = try { zset_add_member(mut store, "bz", mem, ((i * 7 + (i >> 12)) % 4096).to_f64(), ZAddFlags {}, 1)? } catch { WrongType {} => ZAddResult {}, OutOfMemory {} => ZAddResult {} }
+        if lookup(mut store, "bz", 1) is .Some(idx) {
+            let z = store.zsets[store.entries[idx].val_word]
+            zset_val_range_by_rank(z, 100, 10, false, 16, mut out_ids)
+            acc = acc ^ out_ids.len()
+            zset_val_range_by_score(z, lo, hi, false, 0, 10, 16, mut out_ids)
+            acc = acc ^ out_ids.len()
+        }
+        i += 1
+    }
+    std.u64.black_box(acc)
+}
+
+pub fn bench_bitcount_16k(mut b: std.perf.Bencher) -> u64 {
+    let data: Vec<u8> = Vec.filled(16384, 0xa5u8)
+    let acc: u64 = 0
+    while b.step() {
+        acc = acc ^ simd_popcount_slice(data)
+    }
+    std.u64.black_box(acc)
+}
+
+pub fn bench_bitop_xor_16k(mut b: std.perf.Bencher) -> u64 {
+    let dst: Vec<u8> = Vec.filled(16384, 0xf0u8)
+    let src: Vec<u8> = Vec.filled(16384, 0x3cu8)
+    while b.step() {
+        bitop_apply_simd(mut dst, src, 2u8)
+    }
+    std.u64.black_box(dst[0].to_u64() ^ dst[16383].to_u64())
+}

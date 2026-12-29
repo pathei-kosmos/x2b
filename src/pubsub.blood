@@ -1,0 +1,351 @@
+namespace x2b
+
+priv const PUBSUB_MAX_OUTPUT: u64 = OUTPUT_LIMIT * 4
+
+struct PubEvent {
+    is_pattern: bool,
+    pattern: Vec<u8>,
+    channel: Vec<u8>,
+    message: Vec<u8>,
+    targets: Vec<u64>,
+}
+
+priv struct PubSubEntry {
+    name: Vec<u8>,
+    clients: Vec<u64>,
+}
+
+struct PubSub {
+    channels: Vec<PubSubEntry> = [],
+    patterns: Vec<PubSubEntry> = [],
+    pending: Vec<PubEvent> = [],
+}
+
+priv fn pubsub_find_entry(entries: [PubSubEntry], name: [u8]) -> Option<u64> {
+    for i in 0..entries.len() {
+        if std.bytes.eq(entries[i].name, name) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn pubsub_has_client(clients: [u64], client_id: u64) -> bool {
+    for id in clients {
+        if id == client_id { return true }
+    }
+    false
+}
+
+priv fn pubsub_add_to_list(mut entries: Vec<PubSubEntry>, name: [u8], client_id: u64) -> bool {
+    match pubsub_find_entry(entries, name) {
+        .Some(idx) => {
+            if pubsub_has_client(entries[idx].clients, client_id) {
+                return false
+            }
+            entries[idx].clients.push(client_id)
+            true
+        },
+        .None => {
+            let clients: Vec<u64> = [client_id]
+            entries.push(PubSubEntry { name: name.to_vec(), clients: move clients })
+            true
+        },
+    }
+}
+
+priv fn pubsub_remove_from_list(mut entries: Vec<PubSubEntry>, name: [u8], client_id: u64) -> bool {
+    let .Some(idx) = pubsub_find_entry(entries, name) else { return false }
+    let removed = false
+    let ci: u64 = 0
+    while ci < entries[idx].clients.len() {
+        if entries[idx].clients[ci] == client_id {
+            let last = entries[idx].clients.len() - 1
+            entries[idx].clients[ci] = entries[idx].clients[last]
+            entries[idx].clients.truncate(last)
+            removed = true
+            break
+        }
+        ci += 1
+    }
+    if entries[idx].clients.is_empty() {
+        let last = entries.len() - 1
+        if idx != last {
+            entries.swap(idx, last)
+        }
+        entries.truncate(last)
+    }
+    removed
+}
+
+priv fn pubsub_remove_all_from_list(mut entries: Vec<PubSubEntry>, client_id: u64, collect: bool, mut removed_names: Vec<Vec<u8>>) {
+    let i: u64 = 0
+    while i < entries.len() {
+        let found = false
+        let ci: u64 = 0
+        while ci < entries[i].clients.len() {
+            if entries[i].clients[ci] == client_id {
+                let last = entries[i].clients.len() - 1
+                entries[i].clients[ci] = entries[i].clients[last]
+                entries[i].clients.truncate(last)
+                found = true
+                break
+            }
+            ci += 1
+        }
+        if found && collect {
+            removed_names.push(entries[i].name.clone())
+        }
+        if entries[i].clients.is_empty() {
+            let last = entries.len() - 1
+            if i != last {
+                entries.swap(i, last)
+            }
+            entries.truncate(last)
+        } else {
+            i += 1
+        }
+    }
+}
+
+fn pubsub_drop_pending_for(mut pubsub: PubSub, client_id: u64) {
+    let keep: u64 = 0
+    for i in 0..pubsub.pending.len() {
+        let ci: u64 = 0
+        while ci < pubsub.pending[i].targets.len() {
+            if pubsub.pending[i].targets[ci] == client_id {
+                let last = pubsub.pending[i].targets.len() - 1
+                pubsub.pending[i].targets[ci] = pubsub.pending[i].targets[last]
+                pubsub.pending[i].targets.truncate(last)
+            } else {
+                ci += 1
+            }
+        }
+        if !pubsub.pending[i].targets.is_empty() {
+            if keep != i {
+                pubsub.pending.swap(keep, i)
+            }
+            keep += 1
+        }
+    }
+    pubsub.pending.truncate(keep)
+}
+
+priv fn pubsub_subscribe(mut pubsub: PubSub, mut session: Session, channel: [u8]) {
+    if pubsub_add_to_list(mut pubsub.channels, channel, session.id) {
+        session.sub_count += 1
+    }
+}
+
+priv fn pubsub_unsubscribe(mut pubsub: PubSub, mut session: Session, channel: [u8]) {
+    if pubsub_remove_from_list(mut pubsub.channels, channel, session.id) {
+        if session.sub_count > 0 { session.sub_count -= 1 }
+    }
+}
+
+priv fn pubsub_psubscribe(mut pubsub: PubSub, mut session: Session, pattern: [u8]) {
+    if pubsub_add_to_list(mut pubsub.patterns, pattern, session.id) {
+        session.sub_count += 1
+    }
+}
+
+priv fn pubsub_punsubscribe(mut pubsub: PubSub, mut session: Session, pattern: [u8]) {
+    if pubsub_remove_from_list(mut pubsub.patterns, pattern, session.id) {
+        if session.sub_count > 0 { session.sub_count -= 1 }
+    }
+}
+
+fn pubsub_unsubscribe_all(mut pubsub: PubSub, client_id: u64) {
+    if pubsub.channels.is_empty() && pubsub.patterns.is_empty() { return }
+    let dummy: Vec<Vec<u8>> = []
+    pubsub_remove_all_from_list(mut pubsub.channels, client_id, false, mut dummy)
+    pubsub_remove_all_from_list(mut pubsub.patterns, client_id, false, mut dummy)
+}
+
+priv fn pubsub_publish(mut pubsub: PubSub, channel: [u8], message: [u8]) -> u64 {
+    let delivered: u64 = 0
+    if pubsub_find_entry(pubsub.channels, channel) is .Some(idx) {
+        let count = pubsub.channels[idx].clients.len()
+        if count > 0 {
+            pubsub.pending.push(PubEvent {
+                is_pattern: false,
+                pattern: [],
+                channel: channel.to_vec(),
+                message: message.to_vec(),
+                targets: pubsub.channels[idx].clients.clone(),
+            })
+            delivered += count
+        }
+    }
+    for entry in pubsub.patterns {
+        if glob_match(entry.name, channel) && !entry.clients.is_empty() {
+            pubsub.pending.push(PubEvent {
+                is_pattern: true,
+                pattern: entry.name.clone(),
+                channel: channel.to_vec(),
+                message: message.to_vec(),
+                targets: entry.clients.clone(),
+            })
+            delivered += entry.clients.len()
+        }
+    }
+    delivered
+}
+
+priv fn pubsub_write_ack(mut out: std.bytes.Bytes, proto: Proto, kind: str, name: [u8], total_subs: u64) {
+    let prefix = if proto is .Resp3 { ">" } else { "*" }
+    out.push_str("${prefix}3\r\n")
+    bulk(mut out, kind)
+    bulk(mut out, name)
+    number(mut out, total_subs.to_i64())
+}
+
+fn pubsub_format_delivery_len(d: PubEvent) -> u64 {
+    let clen = d.channel.len()
+    let mlen = d.message.len()
+    if d.is_pattern {
+        let plen = d.pattern.len()
+        4 + 14 + (1 + u64_digits(plen) + 2 + plen + 2) + (1 + u64_digits(clen) + 2 + clen + 2) + (1 + u64_digits(mlen) + 2 + mlen + 2)
+    } else {
+        4 + 13 + (1 + u64_digits(clen) + 2 + clen + 2) + (1 + u64_digits(mlen) + 2 + mlen + 2)
+    }
+}
+
+fn pubsub_format_delivery(d: PubEvent, proto: Proto, mut out: std.bytes.Bytes) {
+    let prefix = if proto is .Resp3 { ">" } else { "*" }
+    if d.is_pattern {
+        out.push_str("${prefix}4\r\n$8\r\npmessage\r\n")
+        bulk(mut out, d.pattern)
+        bulk(mut out, d.channel)
+        bulk(mut out, d.message)
+    } else {
+        out.push_str("${prefix}3\r\n$7\r\nmessage\r\n")
+        bulk(mut out, d.channel)
+        bulk(mut out, d.message)
+    }
+}
+
+priv fn exec_pubsub_cmd(
+    mut pubsub: PubSub,
+    mut session: Session,
+    cmd: Cmd,
+    bytes: [u8],
+    spans: [Span],
+    mut out: std.bytes.Bytes,
+) {
+    let count = spans.len()
+    match cmd {
+        .Subscribe => {
+            if count < 2 { return wrong_arity(mut out, "subscribe") }
+            for i in 1..count {
+                let ch = arg(bytes, spans, i)
+                pubsub_subscribe(mut pubsub, mut session, ch)
+                pubsub_write_ack(mut out, session.proto, "subscribe", ch, session.sub_count)
+            }
+        },
+        .Unsubscribe => {
+            if count == 1 {
+                let removed: Vec<Vec<u8>> = []
+                pubsub_remove_all_from_list(mut pubsub.channels, session.id, true, mut removed)
+                if removed.is_empty() {
+                    let prefix = if session.proto is .Resp3 { ">" } else { "*" }
+                    out.push_str("${prefix}3\r\n$11\r\nunsubscribe\r\n")
+                    write_null(mut out, session.proto)
+                    number(mut out, session.sub_count.to_i64())
+                } else {
+                    for ch in removed {
+                        if session.sub_count > 0 { session.sub_count -= 1 }
+                        pubsub_write_ack(mut out, session.proto, "unsubscribe", ch, session.sub_count)
+                    }
+                }
+            } else {
+                for i in 1..count {
+                    let ch = arg(bytes, spans, i)
+                    pubsub_unsubscribe(mut pubsub, mut session, ch)
+                    pubsub_write_ack(mut out, session.proto, "unsubscribe", ch, session.sub_count)
+                }
+            }
+        },
+        .Psubscribe => {
+            if count < 2 { return wrong_arity(mut out, "psubscribe") }
+            for i in 1..count {
+                let pat = arg(bytes, spans, i)
+                pubsub_psubscribe(mut pubsub, mut session, pat)
+                pubsub_write_ack(mut out, session.proto, "psubscribe", pat, session.sub_count)
+            }
+        },
+        .Punsubscribe => {
+            if count == 1 {
+                let removed: Vec<Vec<u8>> = []
+                pubsub_remove_all_from_list(mut pubsub.patterns, session.id, true, mut removed)
+                if removed.is_empty() {
+                    let prefix = if session.proto is .Resp3 { ">" } else { "*" }
+                    out.push_str("${prefix}3\r\n$12\r\npunsubscribe\r\n")
+                    write_null(mut out, session.proto)
+                    number(mut out, session.sub_count.to_i64())
+                } else {
+                    for pat in removed {
+                        if session.sub_count > 0 { session.sub_count -= 1 }
+                        pubsub_write_ack(mut out, session.proto, "punsubscribe", pat, session.sub_count)
+                    }
+                }
+            } else {
+                for i in 1..count {
+                    let pat = arg(bytes, spans, i)
+                    pubsub_punsubscribe(mut pubsub, mut session, pat)
+                    pubsub_write_ack(mut out, session.proto, "punsubscribe", pat, session.sub_count)
+                }
+            }
+        },
+        .Publish => {
+            if count != 3 { return wrong_arity(mut out, "publish") }
+            let n = pubsub_publish(mut pubsub, arg(bytes, spans, 1), arg(bytes, spans, 2))
+            number(mut out, n.to_i64())
+        },
+        .Pubsub => {
+            if count < 2 { return wrong_arity(mut out, "pubsub") }
+            let sub = arg(bytes, spans, 1)
+            if eq_letters(sub, "channels") {
+                if count > 3 { return wrong_arity(mut out, "pubsub|channels") }
+                let has_pat = count == 3
+                let pat: [u8] = if has_pat { arg(bytes, spans, 2) } else { "" }
+                let items = std.bytes.Bytes.new()
+                let n: u64 = 0
+                for entry in pubsub.channels {
+                    if !has_pat || glob_match(pat, entry.name) {
+                        bulk(mut items, entry.name)
+                        n += 1
+                        if items.len() + 32 > MAX_REPLY {
+                            out.push_str("-ERR reply exceeds limit\r\n")
+                            return
+                        }
+                    }
+                }
+                out.push_str("*$n\r\n")
+                out.push_bytes(items)
+            } else if eq_letters(sub, "numsub") {
+                let out_start = out.len()
+                let pairs = count - 2
+                out.push_str("*${pairs * 2}\r\n")
+                for i in 2..count {
+                    let ch = arg(bytes, spans, i)
+                    bulk(mut out, ch)
+                    let cnt: i64 = match pubsub_find_entry(pubsub.channels, ch) {
+                        .Some(idx) => pubsub.channels[idx].clients.len().to_i64(),
+                        .None => 0,
+                    }
+                    number(mut out, cnt)
+                    if check_reply_limit(mut out, out_start) { return }
+                }
+            } else if eq_letters(sub, "numpat") {
+                if count != 2 { return wrong_arity(mut out, "pubsub|numpat") }
+                number(mut out, pubsub.patterns.len().to_i64())
+            } else if short_label(sub) is .Some(raw_sub) {
+                out.push_str("-ERR unknown subcommand '$raw_sub'. Try PUBSUB HELP.\r\n")
+            } else {
+                out.push_str("-ERR unknown subcommand. Try PUBSUB HELP.\r\n")
+            }
+        },
+        _ => {},
+    }
+}

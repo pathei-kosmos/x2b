@@ -1,0 +1,260 @@
+namespace x2b
+
+priv fn w3_run(
+    mut store: Store,
+    mut session: Session,
+    mut pubsub: PubSub,
+    mut aof: Aof,
+    mut ctrl: ServerControl,
+    now_ms: i64,
+    args: Vec<[u8]>,
+) -> str {
+    let buf = std.bytes.Bytes.new()
+    let spans: Vec<Span> = Vec.with_capacity(args.len())
+    for item in args {
+        let start = buf.len()
+        buf.push_bytes(item)
+        spans.push(Span { start, end: buf.len() })
+    }
+    let out = std.bytes.Bytes.new()
+    execute(mut store, mut session, mut aof, mut pubsub, buf, spans, now_ms, 0, ServerStats {}, mut ctrl, mut out)
+    out.to_str() ?? ""
+}
+
+test "SIMD BITCOUNT handles 4096 bytes of 0xFF without u8 lane overflow and supports BYTE/BIT ranges" {
+    provide { std.sys.MemFs() } {
+        let store = Store {}
+        let session = Session {}
+        let pubsub = PubSub {}
+        let aof = aof_disabled()
+        defer aof_close(move aof)
+        let ctrl = ServerControl {}
+
+        let ones4k: Vec<u8> = Vec.filled(4096, 0xffu8)
+        assert w3_run(mut store, mut session, mut pubsub, mut aof, mut ctrl, 0, ["SET", "bm", ones4k]) == "+OK\r\n"
+        // 4096 * 8 = 32768 bits, verifying u8 lane accumulation past 31 SIMD chunks.
+        assert w3_run(mut store, mut session, mut pubsub, mut aof, mut ctrl, 0, ["BITCOUNT", "bm"]) == ":32768\r\n"
+        assert w3_run(mut store, mut session, mut pubsub, mut aof, mut ctrl, 0, ["BITCOUNT", "bm", "0", "31"]) == ":256\r\n"
+        assert w3_run(mut store, mut session, mut pubsub, mut aof, mut ctrl, 0, ["BITCOUNT", "bm", "-2", "-1", "BYTE"]) == ":16\r\n"
+        assert w3_run(mut store, mut session, mut pubsub, mut aof, mut ctrl, 0, ["BITCOUNT", "bm", "3", "10", "BIT"]) == ":8\r\n"
+        assert w3_run(mut store, mut session, mut pubsub, mut aof, mut ctrl, 0, ["BITCOUNT", "bm", "-8", "-1", "BIT"]) == ":8\r\n"
+        assert w3_run(mut store, mut session, mut pubsub, mut aof, mut ctrl, 0, ["BITCOUNT", "bm", "10", "5", "BIT"]) == ":0\r\n"
+        assert w3_run(mut store, mut session, mut pubsub, mut aof, mut ctrl, 0, ["BITCOUNT", "bm", "0"]) == "-ERR syntax error\r\n"
+        assert w3_run(mut store, mut session, mut pubsub, mut aof, mut ctrl, 0, ["BITCOUNT", "bm", "0", "1", "NOPE"]) == "-ERR syntax error\r\n"
+        assert w3_run(mut store, mut session, mut pubsub, mut aof, mut ctrl, 0, ["BITCOUNT", "missing"]) == ":0\r\n"
+
+        // Scalar tail + partial-byte mask check on "foobar".
+        assert w3_run(mut store, mut session, mut pubsub, mut aof, mut ctrl, 0, ["SET", "fb", "foobar"]) == "+OK\r\n"
+        assert w3_run(mut store, mut session, mut pubsub, mut aof, mut ctrl, 0, ["BITCOUNT", "fb"]) == ":26\r\n"
+        assert w3_run(mut store, mut session, mut pubsub, mut aof, mut ctrl, 0, ["BITCOUNT", "fb", "0", "0"]) == ":4\r\n"
+        assert w3_run(mut store, mut session, mut pubsub, mut aof, mut ctrl, 0, ["BITCOUNT", "fb", "1", "1"]) == ":6\r\n"
+        assert w3_run(mut store, mut session, mut pubsub, mut aof, mut ctrl, 0, ["BITCOUNT", "fb", "5", "30", "BIT"]) == ":17\r\n"
+    }
+}
+
+test "GETBIT, SETBIT, BITPOS SIMD skip, BITOP, WRONGTYPE, and AOF bitmap replay" {
+    provide { std.sys.MemFs() } {
+        let store = Store {}
+        let session = Session {}
+        let pubsub = PubSub {}
+        let ctrl = ServerControl {}
+        {
+            let aof = aof_open("bitmap.aof", .Always, 0, mut store, 0, 1000)?
+            defer aof_close(move aof)
+
+            assert w3_run(mut store, mut session, mut pubsub, mut aof, mut ctrl, 0, ["GETBIT", "missing", "7"]) == ":0\r\n"
+            assert w3_run(mut store, mut session, mut pubsub, mut aof, mut ctrl, 0, ["GETBIT", "missing", "-1"]) == "-ERR bit offset is not an integer or out of range\r\n"
+            assert w3_run(mut store, mut session, mut pubsub, mut aof, mut ctrl, 0, ["SETBIT", "b1", "7", "2"]) == "-ERR bit is not an integer or out of range\r\n"
+            assert w3_run(mut store, mut session, mut pubsub, mut aof, mut ctrl, 0, ["SETBIT", "b1", "524288", "1"]) == "-ERR bit offset is not an integer or out of range\r\n"
+            assert w3_run(mut store, mut session, mut pubsub, mut aof, mut ctrl, 0, ["SETBIT", "b1", "7", "1"]) == ":0\r\n"
+            assert w3_run(mut store, mut session, mut pubsub, mut aof, mut ctrl, 0, ["SETBIT", "b1", "7", "0"]) == ":1\r\n"
+            assert w3_run(mut store, mut session, mut pubsub, mut aof, mut ctrl, 0, ["SETBIT", "b1", "7", "1"]) == ":0\r\n"
+            assert w3_run(mut store, mut session, mut pubsub, mut aof, mut ctrl, 0, ["GETBIT", "b1", "7"]) == ":1\r\n"
+            assert w3_run(mut store, mut session, mut pubsub, mut aof, mut ctrl, 0, ["GETBIT", "b1", "100"]) == ":0\r\n"
+
+            // BITPOS edge cases + >32-byte SIMD skip.
+            assert w3_run(mut store, mut session, mut pubsub, mut aof, mut ctrl, 0, ["BITPOS", "nope", "1"]) == ":-1\r\n"
+            assert w3_run(mut store, mut session, mut pubsub, mut aof, mut ctrl, 0, ["BITPOS", "nope", "0"]) == ":0\r\n"
+            assert w3_run(mut store, mut session, mut pubsub, mut aof, mut ctrl, 0, ["BITPOS", "nope", "2"]) == "-ERR The bit argument must be 1 or 0.\r\n"
+            let z70: Vec<u8> = Vec.filled(70, 0x00u8)
+            z70[65] = 0x10u8
+            assert w3_run(mut store, mut session, mut pubsub, mut aof, mut ctrl, 0, ["SET", "z70", z70]) == "+OK\r\n"
+            assert w3_run(mut store, mut session, mut pubsub, mut aof, mut ctrl, 0, ["BITPOS", "z70", "1"]) == ":523\r\n"
+            let o64: Vec<u8> = Vec.filled(64, 0xffu8)
+            assert w3_run(mut store, mut session, mut pubsub, mut aof, mut ctrl, 0, ["SET", "o64", o64]) == "+OK\r\n"
+            assert w3_run(mut store, mut session, mut pubsub, mut aof, mut ctrl, 0, ["BITPOS", "o64", "0"]) == ":512\r\n"
+            assert w3_run(mut store, mut session, mut pubsub, mut aof, mut ctrl, 0, ["BITPOS", "o64", "0", "0", "-1"]) == ":-1\r\n"
+            assert w3_run(mut store, mut session, mut pubsub, mut aof, mut ctrl, 0, ["BITPOS", "o64", "0", "10", "50", "BIT"]) == ":-1\r\n"
+
+            // BITOP AND/OR/XOR/NOT across >32B SIMD + uneven lengths + empty delete.
+            let a40: Vec<u8> = Vec.filled(40, 0xf0u8)
+            let b35: Vec<u8> = Vec.filled(35, 0x3cu8)
+            assert w3_run(mut store, mut session, mut pubsub, mut aof, mut ctrl, 0, ["SET", "a40", a40]) == "+OK\r\n"
+            assert w3_run(mut store, mut session, mut pubsub, mut aof, mut ctrl, 0, ["SET", "b35", b35]) == "+OK\r\n"
+            assert w3_run(mut store, mut session, mut pubsub, mut aof, mut ctrl, 0, ["BITOP", "AND", "d_and", "a40", "b35"]) == ":40\r\n"
+            assert w3_run(mut store, mut session, mut pubsub, mut aof, mut ctrl, 0, ["BITCOUNT", "d_and"]) == ":70\r\n"
+            assert w3_run(mut store, mut session, mut pubsub, mut aof, mut ctrl, 0, ["BITOP", "OR", "d_or", "a40", "b35"]) == ":40\r\n"
+            assert w3_run(mut store, mut session, mut pubsub, mut aof, mut ctrl, 0, ["BITCOUNT", "d_or"]) == ":230\r\n"
+            assert w3_run(mut store, mut session, mut pubsub, mut aof, mut ctrl, 0, ["BITOP", "XOR", "d_xor", "a40", "b35"]) == ":40\r\n"
+            assert w3_run(mut store, mut session, mut pubsub, mut aof, mut ctrl, 0, ["BITCOUNT", "d_xor"]) == ":160\r\n"
+            assert w3_run(mut store, mut session, mut pubsub, mut aof, mut ctrl, 0, ["BITOP", "NOT", "d_not", "b35"]) == ":35\r\n"
+            assert w3_run(mut store, mut session, mut pubsub, mut aof, mut ctrl, 0, ["BITCOUNT", "d_not"]) == ":140\r\n"
+            assert w3_run(mut store, mut session, mut pubsub, mut aof, mut ctrl, 0, ["BITOP", "NOT", "d_bad", "a40", "b35"]) == "-ERR BITOP NOT must be called with a single source key.\r\n"
+            assert w3_run(mut store, mut session, mut pubsub, mut aof, mut ctrl, 0, ["BITOP", "OR", "d_not", "miss1", "miss2"]) == ":0\r\n"
+            assert w3_run(mut store, mut session, mut pubsub, mut aof, mut ctrl, 0, ["EXISTS", "d_not"]) == ":0\r\n"
+
+            // WRONGTYPE on non-string keys.
+            assert w3_run(mut store, mut session, mut pubsub, mut aof, mut ctrl, 0, ["LPUSH", "lk", "x"]) == ":1\r\n"
+            assert w3_run(mut store, mut session, mut pubsub, mut aof, mut ctrl, 0, ["GETBIT", "lk", "0"]).starts_with("-WRONGTYPE")
+            assert w3_run(mut store, mut session, mut pubsub, mut aof, mut ctrl, 0, ["SETBIT", "lk", "0", "1"]).starts_with("-WRONGTYPE")
+            assert w3_run(mut store, mut session, mut pubsub, mut aof, mut ctrl, 0, ["BITCOUNT", "lk"]).starts_with("-WRONGTYPE")
+            assert w3_run(mut store, mut session, mut pubsub, mut aof, mut ctrl, 0, ["BITPOS", "lk", "1"]).starts_with("-WRONGTYPE")
+            assert w3_run(mut store, mut session, mut pubsub, mut aof, mut ctrl, 0, ["BITOP", "AND", "dst", "lk"]).starts_with("-WRONGTYPE")
+
+            aof_flush(mut aof, 0)?
+        }
+        let replayed = Store {}
+        let aof2 = aof_open("bitmap.aof", .Always, 0, mut replayed, 0, 1000)?
+        defer aof_close(move aof2)
+        assert w3_run(mut replayed, mut session, mut pubsub, mut aof2, mut ctrl, 0, ["GETBIT", "b1", "7"]) == ":1\r\n"
+        assert w3_run(mut replayed, mut session, mut pubsub, mut aof2, mut ctrl, 0, ["BITCOUNT", "d_xor"]) == ":160\r\n"
+        assert w3_run(mut replayed, mut session, mut pubsub, mut aof2, mut ctrl, 0, ["EXISTS", "d_not"]) == ":0\r\n"
+    }
+}
+
+test "Pub/Sub supports RESP2/RESP3 push, pattern subs, subscribed-mode gating, and RESET" {
+    provide { std.sys.MemFs() } {
+        let store = Store {}
+        let pubsub = PubSub {}
+        let aof = aof_disabled()
+        defer aof_close(move aof)
+        let ctrl = ServerControl {}
+
+        let s2 = Session { id: 10, proto: .Resp2 }
+        let s3 = Session { id: 20, proto: .Resp3 }
+        let pub_s = Session { id: 30, proto: .Resp2 }
+
+        assert w3_run(mut store, mut s2, mut pubsub, mut aof, mut ctrl, 0, ["SUBSCRIBE", "news"]) == "*3\r\n$9\r\nsubscribe\r\n$4\r\nnews\r\n:1\r\n"
+        assert s2.sub_count == 1
+        // RESP2 subscribed mode allows only sub/unsub/ping/quit/reset.
+        assert w3_run(mut store, mut s2, mut pubsub, mut aof, mut ctrl, 0, ["GET", "k"]).starts_with("-ERR Can't execute 'get'")
+        assert w3_run(mut store, mut s2, mut pubsub, mut aof, mut ctrl, 0, ["PING"]) == "*2\r\n$4\r\npong\r\n$0\r\n\r\n"
+        assert w3_run(mut store, mut s2, mut pubsub, mut aof, mut ctrl, 0, ["PING", "hi"]) == "*2\r\n$4\r\npong\r\n$2\r\nhi\r\n"
+
+        // RESP3 client subscribes to pattern and can still execute normal commands.
+        assert w3_run(mut store, mut s3, mut pubsub, mut aof, mut ctrl, 0, ["PSUBSCRIBE", "ne*"]) == ">3\r\n$10\r\npsubscribe\r\n$3\r\nne*\r\n:1\r\n"
+        assert w3_run(mut store, mut s3, mut pubsub, mut aof, mut ctrl, 0, ["SET", "ok", "yes"]) == "+OK\r\n"
+
+        assert w3_run(mut store, mut pub_s, mut pubsub, mut aof, mut ctrl, 0, ["PUBSUB", "CHANNELS"]) == "*1\r\n$4\r\nnews\r\n"
+        assert w3_run(mut store, mut pub_s, mut pubsub, mut aof, mut ctrl, 0, ["PUBSUB", "NUMSUB", "news", "empty"]) == "*4\r\n$4\r\nnews\r\n:1\r\n$5\r\nempty\r\n:0\r\n"
+        assert w3_run(mut store, mut pub_s, mut pubsub, mut aof, mut ctrl, 0, ["PUBSUB", "NUMPAT"]) == ":1\r\n"
+
+        assert w3_run(mut store, mut pub_s, mut pubsub, mut aof, mut ctrl, 0, ["PUBLISH", "news", "hello"]) == ":2\r\n"
+        assert pubsub.pending.len() == 2
+        let out2 = std.bytes.Bytes.new()
+        let out3 = std.bytes.Bytes.new()
+        pubsub_format_delivery(pubsub.pending[0], .Resp2, mut out2)
+        pubsub_format_delivery(pubsub.pending[1], .Resp3, mut out3)
+        assert out2.to_str()? == "*3\r\n$7\r\nmessage\r\n$4\r\nnews\r\n$5\r\nhello\r\n"
+        assert out3.to_str()? == ">4\r\n$8\r\npmessage\r\n$3\r\nne*\r\n$4\r\nnews\r\n$5\r\nhello\r\n"
+        pubsub.pending.clear()
+
+        // RESET clears subscriptions and proto back to RESP2.
+        assert w3_run(mut store, mut s3, mut pubsub, mut aof, mut ctrl, 0, ["RESET"]) == "+RESET\r\n"
+        assert s3.sub_count == 0
+        assert s3.proto is .Resp2
+        assert w3_run(mut store, mut pub_s, mut pubsub, mut aof, mut ctrl, 0, ["PUBSUB", "NUMPAT"]) == ":0\r\n"
+
+        assert w3_run(mut store, mut s2, mut pubsub, mut aof, mut ctrl, 0, ["UNSUBSCRIBE"]) == "*3\r\n$11\r\nunsubscribe\r\n$4\r\nnews\r\n:0\r\n"
+        assert s2.sub_count == 0
+        assert w3_run(mut store, mut s2, mut pubsub, mut aof, mut ctrl, 0, ["GET", "ok"]) == "$3\r\nyes\r\n"
+    }
+}
+
+test "Pub/Sub delivers across live simulated sockets and disconnects slow subscribers" {
+    provide { std.sys.MemFs(), std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimNetStore(), std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll, std.sys.Signals.Test() } {
+        let addr = std.sys.SocketAddr.localhost(6389)
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer std.sys.Signals.close(move signals) ?? ()
+        let server = Server {}
+        let aof = aof_disabled()
+        defer aof_close(move aof)
+        defer close_clients(server.clients)
+        watch(mut poll, listener)?
+        let ready = Vec.with_capacity(std.sys.POLL_BATCH)
+        let ctrl = ServerControl {}
+
+        let sub = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move sub)
+        assert poll_once(mut server, mut aof, listener, mut poll, mut ready, signals, mut ctrl)?
+        std.sys.Net.send(sub, "*2\r\n$9\r\nSUBSCRIBE\r\n$2\r\nch\r\n")?
+        assert poll_once(mut server, mut aof, listener, mut poll, mut ready, signals, mut ctrl)?
+        let buf = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv_upto(sub, mut buf, 128)?
+        assert buf.to_str()? == "*3\r\n$9\r\nsubscribe\r\n$2\r\nch\r\n:1\r\n"
+
+        let pub_c = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move pub_c)
+        assert poll_once(mut server, mut aof, listener, mut poll, mut ready, signals, mut ctrl)?
+        std.sys.Net.send(pub_c, "*3\r\n$7\r\nPUBLISH\r\n$2\r\nch\r\n$2\r\nhi\r\n")?
+        assert poll_once(mut server, mut aof, listener, mut poll, mut ready, signals, mut ctrl)?
+        assert poll_once(mut server, mut aof, listener, mut poll, mut ready, signals, mut ctrl)?
+        buf.clear()
+        let _ = std.sys.Net.recv_upto(sub, mut buf, 128)?
+        assert buf.to_str()? == "*3\r\n$7\r\nmessage\r\n$2\r\nch\r\n$2\r\nhi\r\n"
+
+        // Fill subscriber's output buffer past PUBSUB_MAX_OUTPUT and ensure disconnect + cleanup.
+        let entries = server.clients.values_view_mut()
+        for ci in 0..entries.len() {
+            if entries[ci].session.id == 1 {
+                let pad: Vec<u8> = Vec.filled(PUBSUB_MAX_OUTPUT, 'x')
+                entries[ci].output.push_bytes(pad)
+            }
+        }
+        std.sys.Net.send(pub_c, "*3\r\n$7\r\nPUBLISH\r\n$2\r\nch\r\n$4\r\nbang\r\n")?
+        assert poll_once(mut server, mut aof, listener, mut poll, mut ready, signals, mut ctrl)?
+        assert server.clients.len() == 1
+        assert server.pubsub.channels.is_empty()
+    }
+}
+
+test "AUTH, HELLO AUTH, NOAUTH gating, RESET re-lock, and ct_eq" {
+    assert ct_eq("secret", "secret")
+    assert !ct_eq("secret", "secreX")
+    assert !ct_eq("secret", "sec")
+    assert !ct_eq("", "a")
+    assert ct_eq("", "")
+
+    provide { std.sys.MemFs() } {
+        let store = Store {}
+        let pubsub = PubSub {}
+        let aof = aof_disabled()
+        defer aof_close(move aof)
+
+        let open_ctrl = ServerControl {}
+        let open_s = Session { authenticated: true }
+        assert w3_run(mut store, mut open_s, mut pubsub, mut aof, mut open_ctrl, 0, ["AUTH", "x"]) == "-ERR Client sent AUTH, but no password is set\r\n"
+
+        let ctrl = ServerControl { requirepass: "topsecret" }
+        let s = Session { id: 5, authenticated: false }
+        assert w3_run(mut store, mut s, mut pubsub, mut aof, mut ctrl, 0, ["PING"]) == "-NOAUTH Authentication required.\r\n"
+        assert w3_run(mut store, mut s, mut pubsub, mut aof, mut ctrl, 0, ["GET", "k"]) == "-NOAUTH Authentication required.\r\n"
+        assert w3_run(mut store, mut s, mut pubsub, mut aof, mut ctrl, 0, ["HELLO", "3"]) == "-NOAUTH Authentication required.\r\n"
+        assert w3_run(mut store, mut s, mut pubsub, mut aof, mut ctrl, 0, ["AUTH", "wrong"]) == "-WRONGPASS invalid username-password pair or user is disabled.\r\n"
+        assert w3_run(mut store, mut s, mut pubsub, mut aof, mut ctrl, 0, ["AUTH", "other", "topsecret"]) == "-WRONGPASS invalid username-password pair or user is disabled.\r\n"
+        assert w3_run(mut store, mut s, mut pubsub, mut aof, mut ctrl, 0, ["AUTH", "topsecret"]) == "+OK\r\n"
+        assert w3_run(mut store, mut s, mut pubsub, mut aof, mut ctrl, 0, ["PING"]) == "+PONG\r\n"
+        assert w3_run(mut store, mut s, mut pubsub, mut aof, mut ctrl, 0, ["RESET"]) == "+RESET\r\n"
+        assert !s.authenticated
+        assert w3_run(mut store, mut s, mut pubsub, mut aof, mut ctrl, 0, ["PING"]) == "-NOAUTH Authentication required.\r\n"
+        assert w3_run(mut store, mut s, mut pubsub, mut aof, mut ctrl, 0, ["HELLO", "3", "AUTH", "default", "topsecret"]).starts_with("%7\r\n")
+        assert s.authenticated
+        assert s.proto is .Resp3
+        assert w3_run(mut store, mut s, mut pubsub, mut aof, mut ctrl, 0, ["PING"]) == "+PONG\r\n"
+    }
+}
