@@ -12,6 +12,9 @@ x2b is a compact standalone Redis-compatible server written in [Blood](https://b
 blood run --release
 ```
 
+> [!CAUTION]
+> x2b is not production-ready. Blood is still in pre-alpha, with unaudited cryptography and known ownership-checker gaps.
+
 ## 📦 Getting started
 
 You need Blood `0.0.26` (pinned in [package.blood](package.blood), requiring Clang 16+) and a RESP2/RESP3 client such as `redis-cli`. The `verify` dependency in [package.lock](package.lock) is test-only.
@@ -69,7 +72,7 @@ OK
 | **Pub/Sub** | `SUBSCRIBE`, `UNSUBSCRIBE`, `PSUBSCRIBE`, `PUNSUBSCRIBE`, `PUBLISH`, `PUBSUB` (`CHANNELS`/`NUMSUB`/`NUMPAT`) |
 | **Auth / Conn / Server** | `AUTH`, `HELLO` (`2`/`3`/`AUTH`/`SETNAME`), `RESET`, `PING`, `ECHO`, `SELECT 0`, `CLIENT` (`SETINFO`/`SETNAME`/`GETNAME`/`ID`), `QUIT`, `SHUTDOWN` (`SAVE`/`NOSAVE`), `TIME`, `INFO`, `DBSIZE`, `FLUSHDB`, `BGREWRITEAOF` |
 
-Out of scope: Streams, Geo, Lua scripting, replication, and clustering.
+Not yet implemented: Streams, Geo, Lua scripting, replication, and clustering.
 
 Per-connection bounds apply before allocation (`64` args, `64 KiB` bulk string, `128 KiB` input/output buffers, `64 KiB` read chunk, `64` commands per turn, `16` accepts per tick, `512 KiB` Pub/Sub slow-subscriber cap, `1024` cmds / `1 MiB` transaction queue).
 
