@@ -4,7 +4,7 @@
 
 <p align="center"><strong>Standalone in-memory key-value server in Blood.</strong></p>
 
-<p align="center"><code>RESP2 / RESP3</code> · <code>io_uring(7)</code> · <code>TLS 1.3</code> · <code>AVX2 SIMD</code> · <code>Binary AOF</code> · <code>RDB</code> · <code>Lua 5.1</code> · <code>Blood 0.0.28</code></p>
+<p align="center"><code>RESP2 / RESP3</code> · <code>io_uring(7)</code> · <code>TLS 1.3</code> · <code>AVX2 SIMD</code> · <code>Blood 0.0.28</code></p>
 
 x2b is a compact standalone Redis-compatible server written in [Blood](https://blood-lang.org/), with zero C FFI and no external runtime dependencies. It listens on `127.0.0.1:6380` by default, with optional native TLS 1.3 support.
 
