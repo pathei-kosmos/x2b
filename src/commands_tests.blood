@@ -36,17 +36,19 @@ test "handshake and connection commands match RESP2 rules" {
     assert run_session(mut store, mut session, 0, ["PING", "a", "b"]) == "-ERR wrong number of arguments for 'ping' command\r\n"
     assert run_session(mut store, mut session, 0, ["ECHO", "hi"]) == "$2\r\nhi\r\n"
     assert run_session(mut store, mut session, 0, ["SELECT", "0"]) == "+OK\r\n"
-    assert run_session(mut store, mut session, 0, ["SELECT", "1"]) == "-ERR DB index is out of range\r\n"
+    assert run_session(mut store, mut session, 0, ["SELECT", "1"]) == "+OK\r\n"
+    assert run_session(mut store, mut session, 0, ["SELECT", "0"]) == "+OK\r\n"
+    assert run_session(mut store, mut session, 0, ["SELECT", "16"]) == "-ERR DB index is out of range\r\n"
     assert run_session(mut store, mut session, 0, ["SELECT", "-1"]) == "-ERR DB index is out of range\r\n"
     assert run_session(mut store, mut session, 0, ["SELECT", "abc"]) == "-ERR value is not an integer or out of range\r\n"
-    let expected_hello = "*14\r\n$6\r\nserver\r\n$3\r\nx2b\r\n$7\r\nversion\r\n$5\r\n0.7.0\r\n$5\r\nproto\r\n:2\r\n$2\r\nid\r\n:7\r\n$4\r\nmode\r\n$10\r\nstandalone\r\n$4\r\nrole\r\n$6\r\nmaster\r\n$7\r\nmodules\r\n*0\r\n"
+    let expected_hello = "*14\r\n$6\r\nserver\r\n$3\r\nx2b\r\n$7\r\nversion\r\n$5\r\n0.8.0\r\n$5\r\nproto\r\n:2\r\n$2\r\nid\r\n:7\r\n$4\r\nmode\r\n$10\r\nstandalone\r\n$4\r\nrole\r\n$6\r\nmaster\r\n$7\r\nmodules\r\n*0\r\n"
     assert run_session(mut store, mut session, 0, ["HELLO"]) == expected_hello
     assert run_session(mut store, mut session, 0, ["HELLO", "2"]) == expected_hello
     assert run_session(mut store, mut session, 0, ["HELLO", "2", "SETNAME", "app"]) == expected_hello
     assert run_session(mut store, mut session, 0, ["CLIENT", "GETNAME"]) == "$3\r\napp\r\n"
     assert run_session(mut store, mut session, 0, ["HELLO", "2", "SETNAME", "next", "BAD"]) == "-ERR Syntax error in HELLO option 'BAD'\r\n"
     assert run_session(mut store, mut session, 0, ["CLIENT", "GETNAME"]) == "$3\r\napp\r\n"
-    assert run_session(mut store, mut session, 0, ["HELLO", "3"]) == "%7\r\n$6\r\nserver\r\n$3\r\nx2b\r\n$7\r\nversion\r\n$5\r\n0.7.0\r\n$5\r\nproto\r\n:3\r\n$2\r\nid\r\n:7\r\n$4\r\nmode\r\n$10\r\nstandalone\r\n$4\r\nrole\r\n$6\r\nmaster\r\n$7\r\nmodules\r\n*0\r\n"
+    assert run_session(mut store, mut session, 0, ["HELLO", "3"]) == "%7\r\n$6\r\nserver\r\n$3\r\nx2b\r\n$7\r\nversion\r\n$5\r\n0.8.0\r\n$5\r\nproto\r\n:3\r\n$2\r\nid\r\n:7\r\n$4\r\nmode\r\n$10\r\nstandalone\r\n$4\r\nrole\r\n$6\r\nmaster\r\n$7\r\nmodules\r\n*0\r\n"
     assert run_session(mut store, mut session, 0, ["GET", "missing"]) == "_\r\n"
     assert run_session(mut store, mut session, 0, ["HELLO", "2"]) == expected_hello
     assert run_session(mut store, mut session, 0, ["HELLO", "4"]) == "-NOPROTO unsupported protocol version\r\n"
@@ -129,7 +131,7 @@ test "SET options, millisecond expiry, batch, and admin commands match RESP2 rul
     // PX overflow with positive wall_offset_ms fails cleanly without trapping when AOF is enabled.
     provide { std.sys.MemFs() } {
         let aof_store = Store {}
-        let aof = aof_open("overflow.aof", .Always, 0, mut aof_store, 100, 1000)?
+        let aof = { let _ex_db: Vec<Store> = []; aof_open_dbs("overflow.aof", .Always, 0, mut aof_store, mut _ex_db, 100, 1000)? }
         defer aof_close(move aof)
         let session = Session {}
         let buf = std.bytes.Bytes.new()
@@ -155,7 +157,7 @@ test "SET options, millisecond expiry, batch, and admin commands match RESP2 rul
     assert run_command(mut store, 0, ["DBSIZE"]) == ":1\r\n"
     assert run_command(mut store, 0, ["BGREWRITEAOF"]) == "-ERR AOF is not enabled\r\n"
     let info = run_command(mut store, 0, ["INFO"])
-    assert info.contains("x2b_version:0.7.0\r\n")
+    assert info.contains("x2b_version:0.8.0\r\n")
     assert info.contains("used_memory:")
     assert info.contains("maxmemory_policy:noeviction\r\n")
     assert info.contains("db0:keys=1\r\n")
@@ -311,7 +313,7 @@ priv fn aof_agrees(history: Vec<u64>) -> bool {
         try {
             let valid = true
             {
-                let aof = aof_open("model.aof", .Always, 0, mut live, now, now + wall_offset)?
+                let aof = { let _ex_db: Vec<Store> = []; aof_open_dbs("model.aof", .Always, 0, mut live, mut _ex_db, now, now + wall_offset)? }
                 defer aof_close(move aof)
                 for action in history {
                     if action == 0 {
@@ -340,7 +342,7 @@ priv fn aof_agrees(history: Vec<u64>) -> bool {
                 false
             } else {
                 let restarted = Store {}
-                let aof2 = aof_open("model.aof", .Always, 0, mut restarted, now, now + wall_offset)?
+                let aof2 = { let _ex_db: Vec<Store> = []; aof_open_dbs("model.aof", .Always, 0, mut restarted, mut _ex_db, now, now + wall_offset)? }
                 defer aof_close(move aof2)
                 let live_get = run_command(mut live, now, ["GET", "a"])
                 let rest_get = run_command(mut restarted, now, ["GET", "a"])
@@ -410,7 +412,7 @@ test "inline integer counters round-trip across GET, SET, and AOF" {
     provide { std.sys.MemFs() } {
         let store = Store {}
         {
-            let aof = aof_open("int.aof", .Always, 0, mut store, 0, 1000)?
+            let aof = { let _ex_db: Vec<Store> = []; aof_open_dbs("int.aof", .Always, 0, mut store, mut _ex_db, 0, 1000)? }
             defer aof_close(move aof)
             assert exec_with_aof(mut store, mut aof, 0, 1000, ["SET", "c", "41"]) == "+OK\r\n"
             assert exec_with_aof(mut store, mut aof, 1, 1000, ["INCR", "c"]) == ":42\r\n"
@@ -425,11 +427,11 @@ test "inline integer counters round-trip across GET, SET, and AOF" {
             assert exec_with_aof(mut store, mut aof, 4, 1000, ["SET", "c", "100"]) == "+OK\r\n"
             assert exec_with_aof(mut store, mut aof, 5, 1000, ["DECRBY", "c", "7"]) == ":93\r\n"
             aof_flush(mut aof, 5)?
-            aof_compact(mut aof, mut store, 6, 1006)?
+            aof_compact_dbs(mut aof, mut store, [], 6, 1006)?
         }
 
         let reopened = Store {}
-        let aof2 = aof_open("int.aof", .Always, 0, mut reopened, 7, 1007)?
+        let aof2 = { let _ex_db: Vec<Store> = []; aof_open_dbs("int.aof", .Always, 0, mut reopened, mut _ex_db, 7, 1007)? }
         defer aof_close(move aof2)
         if lookup(mut reopened, "c", 7) is .Some(idx) {
             assert entry_is_int(reopened, idx)
@@ -456,7 +458,7 @@ test "maxmemory policies enforce limits and evict matching keys" {
     provide { std.sys.MemFs() } {
         let s_lru = Store { max_memory: 160, eviction: .AllKeysLru }
         {
-            let aof = aof_open("evict.aof", .Always, 0, mut s_lru, 0, 1000)?
+            let aof = { let _ex_db: Vec<Store> = []; aof_open_dbs("evict.aof", .Always, 0, mut s_lru, mut _ex_db, 0, 1000)? }
             defer aof_close(move aof)
             assert exec_with_aof(mut s_lru, mut aof, 1, 1000, ["SET", "old", "1234567890"]) == "+OK\r\n"
             assert exec_with_aof(mut s_lru, mut aof, 20, 1000, ["SET", "new", "1234567890"]) == "+OK\r\n"
@@ -465,7 +467,7 @@ test "maxmemory policies enforce limits and evict matching keys" {
             aof_flush(mut aof, 30)?
         }
         let reopened = Store {}
-        let aof2 = aof_open("evict.aof", .Always, 0, mut reopened, 31, 1031)?
+        let aof2 = { let _ex_db: Vec<Store> = []; aof_open_dbs("evict.aof", .Always, 0, mut reopened, mut _ex_db, 31, 1031)? }
         aof_close(move aof2)
         assert store_len(reopened) == store_len(s_lru)
     }
@@ -503,7 +505,7 @@ test "maxmemory policies enforce limits and evict matching keys" {
     provide { std.sys.MemFs() } {
         let s_nd = Store { max_memory: 3400, eviction: .AllKeysLru }
         {
-            let aof = aof_open("nondestructive.aof", .Always, 0, mut s_nd, 0, 1000)?
+            let aof = { let _ex_db: Vec<Store> = []; aof_open_dbs("nondestructive.aof", .Always, 0, mut s_nd, mut _ex_db, 0, 1000)? }
             defer aof_close(move aof)
             for i in 0..65 {
                 let key = "k$i"
@@ -516,7 +518,7 @@ test "maxmemory policies enforce limits and evict matching keys" {
             aof_flush(mut aof, 100)?
         }
         let reopened = Store {}
-        let aof2 = aof_open("nondestructive.aof", .Always, 0, mut reopened, 101, 1101)?
+        let aof2 = { let _ex_db: Vec<Store> = []; aof_open_dbs("nondestructive.aof", .Always, 0, mut reopened, mut _ex_db, 101, 1101)? }
         aof_close(move aof2)
         assert store_len(reopened) == 65
     }
@@ -839,7 +841,8 @@ test "MULTI, EXEC, DISCARD, WATCH, and UNWATCH match Redis semantics" {
     // Cleanup on disconnect releases watch_clients.
     assert run_session(mut store, mut s1, 0, ["WATCH", "tx:a"]) == "+OK\r\n"
     assert store.watch_clients == 1
-    session_cleanup(mut store, mut s1)
+    let c_tmp = ServerControl {}
+    session_cleanup(mut store, mut c_tmp, mut s1)
     assert store.watch_clients == 0
 }
 
@@ -1047,7 +1050,8 @@ test "WATCH handles expired keys and the key cap, RESET drops pending pubsub, PU
         assert run_session(mut store, mut s_cap, 0, ["WATCH", "wc:$i"]) == "+OK\r\n"
     }
     assert run_session(mut store, mut s_cap, 0, ["WATCH", "wc:256"]) == "-ERR too many watched keys\r\n"
-    session_cleanup(mut store, mut s_cap)
+    let c_cap = ServerControl {}
+    session_cleanup(mut store, mut c_cap, mut s_cap)
 
     // PUBLISH + RESET drops pending delivery, and PUBSUB NUMPAT counts distinct patterns.
     provide { std.sys.MemFs() } {

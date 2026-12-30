@@ -14,6 +14,12 @@ struct Config {
     force_poll: bool = false,
     limits: Limits = Limits {},
     idle_timeout_ms: i64 = 0,
+    tls_port: u16 = 0u16,
+    tls_cert_file: str = "",
+    tls_key_file: str = "",
+    rdb_dir: str = ".",
+    rdb_filename: str = "",
+    rdb_save_rules: Vec<SaveRule> = [],
 }
 
 enum ConfigAction {
@@ -26,7 +32,7 @@ struct ConfigError {
 }
 
 priv fn help_text() -> str {
-    "x2b 0.7.0 - standalone RESP2/RESP3 key-value server\n\nUsage: x2b [OPTIONS]\n\nOptions:\n  --host <ip|localhost>      Bind host (overrides X2B_ADDR)\n  --port <port>              Bind port (overrides X2B_ADDR)\n  --addr <ip:port>           Listen address (default 127.0.0.1:6380)\n  --aof <path>               Enable binary AOF persistence at path\n  --aof-sync <policy>        always, everysec, or no (default everysec)\n  --aof-auto-compact <bytes> Auto-compaction threshold (0 disables)\n  --maxmemory <size>         Memory limit (bytes or K/M/G suffix)\n  --eviction <policy>        noeviction, allkeys-lru, volatile-lru, allkeys-lfu, volatile-lfu, allkeys-random, volatile-random, volatile-ttl\n  --maxmemory-policy <pol>   Alias for --eviction\n  --maxclients <n>           Maximum concurrent clients (default 1024)\n  --max-args <n>             Maximum arguments per command (default 1024)\n  --max-bulk-size <size>     Maximum bulk string size (default 1M)\n  --max-req-size <size>      Maximum request/reply/tx buffer size (default 4M)\n  --pubsub-buffer <size>     Maximum Pub/Sub subscriber buffer (default 512K)\n  --timeout <seconds>        Close idle non-subscribed clients (0 disables)\n  --requirepass <password>   Require AUTH password (overrides X2B_PASSWORD)\n  --poll                     Force std.sys.Poll instead of io_uring\n  -V, --version              Print version and exit\n  -h, --help                 Print this help and exit\n\nEnvironment variables:\n  X2B_ADDR, X2B_MAX_CLIENTS, X2B_AOF, X2B_AOF_SYNC,\n  X2B_AOF_AUTO_COMPACT, X2B_MAX_MEMORY, X2B_EVICTION, X2B_PASSWORD,\n  X2B_MAX_ARGS, X2B_MAX_BULK_SIZE, X2B_MAX_REQ_SIZE, X2B_PUBSUB_BUFFER, X2B_TIMEOUT\n"
+    "x2b 0.8.0 - standalone RESP2/RESP3 key-value server\n\nUsage: x2b [OPTIONS]\n\nOptions:\n  --host <ip|localhost>      Bind host (overrides X2B_ADDR)\n  --port <port>              Bind port (overrides X2B_ADDR)\n  --addr <ip:port>           Listen address (default 127.0.0.1:6380)\n  --tls-port <port>          Enable pure-Blood TLS 1.3 listener on port\n  --tls-cert-file <path>     PEM certificate chain for TLS listener\n  --tls-key-file <path>      PEM private key for TLS listener\n  --dir <path>               Directory for RDB snapshots (default .)\n  --dbfilename <name>        RDB snapshot filename (empty disables auto-save)\n  --save '<secs> <changes>'  RDB save rule (repeatable, empty clears)\n  --aof <path>               Enable binary AOF persistence at path\n  --aof-sync <policy>        always, everysec, or no (default everysec)\n  --aof-auto-compact <bytes> Auto-compaction threshold (0 disables)\n  --maxmemory <size>         Memory limit (bytes or K/M/G suffix)\n  --eviction <policy>        noeviction, allkeys-lru, volatile-lru, allkeys-lfu, volatile-lfu, allkeys-random, volatile-random, or volatile-ttl\n  --maxmemory-policy <pol>   Alias for --eviction\n  --maxclients <n>           Maximum concurrent clients (default 1024)\n  --max-args <n>             Maximum arguments per command (default 1024)\n  --max-bulk-size <size>     Maximum bulk string size (default 1M)\n  --max-req-size <size>      Maximum request/reply/tx buffer size (default 4M)\n  --pubsub-buffer <size>     Maximum Pub/Sub subscriber buffer (default 512K)\n  --timeout <seconds>        Close idle non-subscribed clients (0 disables)\n  --requirepass <password>   Require AUTH password (overrides X2B_PASSWORD)\n  --poll                     Force std.sys.Poll instead of io_uring\n  -V, --version              Print version and exit\n  -h, --help                 Print this help and exit\n\nEnvironment variables:\n  X2B_ADDR, X2B_TLS_PORT, X2B_TLS_CERT_FILE, X2B_TLS_KEY_FILE,\n  X2B_DIR, X2B_DBFILENAME, X2B_SAVE,\n  X2B_MAX_CLIENTS, X2B_AOF, X2B_AOF_SYNC, X2B_AOF_AUTO_COMPACT,\n  X2B_MAX_MEMORY, X2B_EVICTION, X2B_PASSWORD, X2B_MAX_ARGS,\n  X2B_MAX_BULK_SIZE, X2B_MAX_REQ_SIZE, X2B_PUBSUB_BUFFER, X2B_TIMEOUT\n"
 }
 
 priv fn parse_config_from_base(move base: Config, args: [str]) -> ConfigAction fails { ConfigError } {
@@ -37,7 +43,7 @@ priv fn parse_config_from_base(move base: Config, args: [str]) -> ConfigAction f
     while i < args.len() {
         let flag = args[i]
         if flag == "-V" || flag == "--version" {
-            return .PrintAndExit("x2b 0.7.0")
+            return .PrintAndExit("x2b 0.8.0")
         } else if flag == "-h" || flag == "--help" {
             return .PrintAndExit(help_text())
         } else if flag == "--poll" {
@@ -101,6 +107,48 @@ priv fn parse_config_from_base(move base: Config, args: [str]) -> ConfigAction f
         } else if flag == "--requirepass" {
             if i + 1 >= args.len() { fail ConfigError { message: "Missing value for --requirepass." } }
             cfg.password = args[i + 1].clone()
+            i += 2
+        } else if flag == "--tls-port" {
+            if i + 1 >= args.len() { fail ConfigError { message: "Missing value for --tls-port." } }
+            let raw = args[i + 1]
+            let p = try { std.num.parse_u16(raw)? } catch {
+                std.Malformed { .. } => fail ConfigError { message: "Invalid --tls-port '$raw'." },
+                std.Overflow {} => fail ConfigError { message: "Invalid --tls-port '$raw'." },
+            }
+            if p == 0u16 { fail ConfigError { message: "Invalid --tls-port '$raw'. Use 1..65535." } }
+            cfg.tls_port = p
+            i += 2
+        } else if flag == "--tls-cert-file" {
+            if i + 1 >= args.len() { fail ConfigError { message: "Missing value for --tls-cert-file." } }
+            cfg.tls_cert_file = args[i + 1].clone()
+            i += 2
+        } else if flag == "--tls-key-file" {
+            if i + 1 >= args.len() { fail ConfigError { message: "Missing value for --tls-key-file." } }
+            cfg.tls_key_file = args[i + 1].clone()
+            i += 2
+        } else if flag == "--dir" {
+            if i + 1 >= args.len() { fail ConfigError { message: "Missing value for --dir." } }
+            cfg.rdb_dir = args[i + 1].clone()
+            i += 2
+        } else if flag == "--dbfilename" {
+            if i + 1 >= args.len() { fail ConfigError { message: "Missing value for --dbfilename." } }
+            let nm = args[i + 1]
+            if !rdb_valid_filename(nm) {
+                fail ConfigError { message: "Invalid --dbfilename '$nm'." }
+            }
+            cfg.rdb_filename = nm.clone()
+            i += 2
+        } else if flag == "--save" {
+            if i + 1 >= args.len() { fail ConfigError { message: "Missing value for --save." } }
+            let raw = args[i + 1]
+            if raw.is_empty() {
+                cfg.rdb_save_rules.clear()
+            } else {
+                let .Some(parsed) = rdb_parse_save_rules(raw) else {
+                    fail ConfigError { message: "Invalid --save '$raw'. Use '<seconds> <changes>'." }
+                }
+                for r in parsed { cfg.rdb_save_rules.push(r) }
+            }
             i += 2
         } else if flag == "--maxclients" {
             if i + 1 >= args.len() { fail ConfigError { message: "Missing value for --maxclients." } }
@@ -204,6 +252,9 @@ priv fn parse_config_from_base(move base: Config, args: [str]) -> ConfigAction f
     if cfg.limits.req_limit < cfg.limits.bulk_limit + 64 {
         fail ConfigError { message: "Invalid --max-req-size. Must be at least max-bulk-size + 64." }
     }
+    if cfg.tls_port > 0u16 && (cfg.tls_cert_file.is_empty() || cfg.tls_key_file.is_empty()) {
+        fail ConfigError { message: "TLS requires both --tls-cert-file and --tls-key-file." }
+    }
     .Run(move cfg)
 }
 
@@ -249,6 +300,35 @@ priv fn parse_config(args: [str]) -> ConfigAction needs { std.sys.Env } fails { 
     }
     if std.sys.Env.var_non_empty("X2B_PASSWORD") is .Some(pw) {
         base.password = pw
+    }
+    if std.sys.Env.var_non_empty("X2B_TLS_PORT") is .Some(raw) {
+        let p = try { std.num.parse_u16(raw)? } catch {
+            std.Malformed { .. } => fail ConfigError { message: "Invalid X2B_TLS_PORT '$raw'." },
+            std.Overflow {} => fail ConfigError { message: "Invalid X2B_TLS_PORT '$raw'." },
+        }
+        if p == 0u16 { fail ConfigError { message: "Invalid X2B_TLS_PORT '$raw'. Use 1..65535." } }
+        base.tls_port = p
+    }
+    if std.sys.Env.var_non_empty("X2B_TLS_CERT_FILE") is .Some(path) {
+        base.tls_cert_file = path
+    }
+    if std.sys.Env.var_non_empty("X2B_TLS_KEY_FILE") is .Some(path) {
+        base.tls_key_file = path
+    }
+    if std.sys.Env.var_non_empty("X2B_DIR") is .Some(path) {
+        base.rdb_dir = path
+    }
+    if std.sys.Env.var_non_empty("X2B_DBFILENAME") is .Some(name) {
+        if !rdb_valid_filename(name) {
+            fail ConfigError { message: "Invalid X2B_DBFILENAME '$name'." }
+        }
+        base.rdb_filename = name
+    }
+    if std.sys.Env.var_non_empty("X2B_SAVE") is .Some(raw) {
+        let .Some(rules) = rdb_parse_save_rules(raw) else {
+            fail ConfigError { message: "Invalid X2B_SAVE '$raw'." }
+        }
+        base.rdb_save_rules = move rules
     }
     if std.sys.Env.var_non_empty("X2B_MAX_ARGS") is .Some(raw) {
         let n = try { std.num.parse_u64(raw)? } catch {
@@ -310,25 +390,70 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net,
         let store = store_new(0, cfg.eviction)?
         let signals = std.sys.Signals.open([.Int, .Term])?
         defer std.sys.Signals.close(move signals) ?? ()
+        let extra_dbs: Vec<Store> = []
         let aof = if !cfg.aof_path.is_empty() {
-            aof_open(cfg.aof_path, cfg.aof_sync, cfg.aof_auto_compact, mut store, now_ms(), wall_ms())?
+            aof_open_dbs(cfg.aof_path, cfg.aof_sync, cfg.aof_auto_compact, mut store, mut extra_dbs, now_ms(), wall_ms())?
         } else {
             aof_disabled()
         }
         defer aof_close(move aof)
-        let bg: Option<AsyncAof> = if aof_enabled(aof) && cfg.aof_sync is .EverySec {
+        if !cfg.rdb_filename.is_empty() && (!aof_enabled(aof) || aof.file_bytes == 0) {
+            let rdb_p = rdb_join_path(cfg.rdb_dir, cfg.rdb_filename)
+            if std.sys.Fs.exists(rdb_p)? {
+                let loaded_funcs: Vec<FuncAofEntry> = []
+                rdb_load_file(rdb_p, mut store, mut extra_dbs, mut loaded_funcs, now_ms(), wall_ms())?
+                for fi in 0..loaded_funcs.len() {
+                    aof.funcs.push(FuncAofEntry { name: loaded_funcs[fi].name.clone(), code: loaded_funcs[fi].code.clone() })
+                }
+            }
+        }
+        let bg: Option<AsyncAof> = if (aof_enabled(aof) && cfg.aof_sync is .EverySec) || !cfg.rdb_filename.is_empty() {
             provide { std.sys.Threads.Live } {
                 async_aof_start()
             }
         } else {
             .None
         }
-        if bg is .Some(_) { aof.async_mode = true }
+        if bg is .Some(_) && aof_enabled(aof) && cfg.aof_sync is .EverySec { aof.async_mode = true }
         defer async_aof_opt_stop(move bg, mut aof)
         store.max_memory = cfg.max_memory
+        for i in 0..extra_dbs.len() {
+            extra_dbs[i].max_memory = cfg.max_memory
+            extra_dbs[i].eviction = cfg.eviction
+        }
         let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
-        serve(listener, move store, mut aof, mut bg, cfg.max_clients, signals, cfg.force_poll, cfg.password, cfg.limits, cfg.idle_timeout_ms)?
+        let tls_server: Option<tls.TlsServer> = if cfg.tls_port > 0u16 {
+            .Some(tls_load_server(cfg.tls_cert_file, cfg.tls_key_file)?)
+        } else {
+            .None
+        }
+        defer tls_close_opt(move tls_server)
+        let tls_listen_raw: i32 = if cfg.tls_port > 0u16 {
+            let b: [u8] = cfg.addr
+            let colon: Option<u64> = .None
+            let pos = b.len()
+            while pos > 0 {
+                pos -= 1
+                if b[pos] == ':' {
+                    colon = .Some(pos)
+                    break
+                }
+            }
+            let host = match colon {
+                .Some(c) => cfg.addr[0..c],
+                .None => "127.0.0.1",
+            }
+            let tls_addr = std.sys.SocketAddr.parse("${host}:${cfg.tls_port}")?
+            let tfd = std.sys.Net.listen(tls_addr, std.sys.ListenOptions {})?
+            errdefer std.sys.Net.close_quiet(move tfd)
+            std.sys.Net.set_nonblocking(tfd, true)?
+            std.os.into_raw(move tfd)
+        } else {
+            -1
+        }
+        defer if tls_listen_raw >= 0 { std.sys.Net.close_quiet(std.os.from_raw(tls_listen_raw)) }
+        serve(listener, tls_listen_raw, tls_server, move store, move extra_dbs, mut aof, mut bg, cfg.max_clients, signals, cfg.force_poll, cfg.password, cfg.limits, cfg.idle_timeout_ms, cfg.rdb_dir, cfg.rdb_filename, move cfg.rdb_save_rules)?
         let final_bg = std.mem.replace(mut bg, .None)
         async_aof_opt_stop(move final_bg, mut aof)
         aof_finish(mut aof)?
@@ -340,6 +465,10 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net,
         },
         CorruptLog { reason } => {
             std.sys.Stdio.eprintln("Cannot load AOF. $reason.")
+            1
+        },
+        RdbError { message } => {
+            std.sys.Stdio.eprintln("RDB error. $message.")
             1
         },
         AofError { message } => {
@@ -364,7 +493,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net,
 test "parse_config applies CLI flags over defaults and rejects invalid input" {
     let ver = parse_config_from_base(Config {}, ["--version"])?
     assert match ver {
-        .PrintAndExit(s) => s == "x2b 0.7.0",
+        .PrintAndExit(s) => s == "x2b 0.8.0",
         .Run(_) => false,
     }
     let h = parse_config_from_base(Config {}, ["-h"])?

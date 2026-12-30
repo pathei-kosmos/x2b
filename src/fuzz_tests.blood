@@ -107,7 +107,9 @@ test "fuzz AOF replay handles bit flips, truncation, and trailing noise" {
     finish_record(mut base, s2)
 
     let clean_store = Store {}
-    assert replay_aof(base, mut clean_store, 100, 1000)? == base.len()
+    let _ex_clean: Vec<Store> = []
+    let (_off_clean, _) = replay_aof_dbs_with_db(base, mut clean_store, mut _ex_clean, 100, 1000)?
+    assert _off_clean == base.len()
 
     let rng: u64 = 0xc3a5c85c97cb3127u64
     let checked: u64 = 0
@@ -124,7 +126,7 @@ test "fuzz AOF replay handles bit flips, truncation, and trailing noise" {
             let cut = fuzz_next(mut rng) % (mut_buf.len() + 1)
             let store = Store {}
             let _ = try {
-                let _ = replay_aof(mut_buf[0..cut], mut store, 100, 1000)?
+                let _ = { let _ex_db: Vec<Store> = []; let (_off, _) = replay_aof_dbs_with_db(mut_buf[0..cut], mut store, mut _ex_db, 100, 1000)?; _off }
                 true
             } catch {
                 CorruptLog { .. } => false,
@@ -139,7 +141,7 @@ test "fuzz AOF replay handles bit flips, truncation, and trailing noise" {
         }
         let store = Store {}
         let _ = try {
-            let _ = replay_aof(mut_buf, mut store, 100, 1000)?
+            let _ = { let _ex_db: Vec<Store> = []; let (_off, _) = replay_aof_dbs_with_db(mut_buf, mut store, mut _ex_db, 100, 1000)?; _off }
             true
         } catch {
             CorruptLog { .. } => false,
@@ -200,4 +202,128 @@ test "fuzz collection operations preserve expiry heap and memory accounting" {
     assert store.exp_heap.is_empty()
     assert store.exp_pos.is_empty()
     assert store.used_bytes == 0
+}
+
+test "fuzz RDB decoder and RESTORE handle mutated and truncated payloads" {
+    provide { std.sys.MemFs() } {
+        let seed_store = Store {}
+        let ctrl = ServerControl {}
+        let pubsub = PubSub {}
+        let aof = aof_disabled()
+        defer aof_close(move aof)
+        let s = Session { id: 1 }
+        let out = std.bytes.Bytes.new()
+        let b = std.bytes.Bytes.new()
+        let sp: Vec<Span> = []
+        set(mut seed_store, "s", "hello", NO_EXPIRY, 0)
+        set(mut seed_store, "n", "42", 5000, 0)
+        let _ = run_command(mut seed_store, 0, ["HSET", "h", "f", "v"])
+        let _ = run_command(mut seed_store, 0, ["RPUSH", "l", "a", "b"])
+        let _ = run_command(mut seed_store, 0, ["SADD", "st", "1", "2"])
+        let _ = run_command(mut seed_store, 0, ["ZADD", "z", "1.5", "m"])
+        let base_rdb = rdb_serialize_dbs(seed_store, ctrl.extra_dbs, ctrl.scripts.libs, 10, 1010)
+        let base_dump = rdb_dump_key(seed_store, 0, 10, 1010)
+        let rng: u64 = 0x9e3779b97f4a7c15u64
+        let checked: u64 = 0
+        let buf: Vec<u8> = []
+        for case_i in 0..200 {
+            buf.clear()
+            let mode = case_i % 4
+            if mode == 0 {
+                // Mutated RDB snapshot.
+                buf.push_bytes(base_rdb)
+                let flips = 1 + (fuzz_next(mut rng) % 4)
+                for _ in 0..flips {
+                    let pos = fuzz_next(mut rng) % buf.len()
+                    buf[pos] = (fuzz_next(mut rng) & 0xffu64).to_u8()
+                }
+                let _ = try { rdb_save_file("fz.rdb", buf, case_i)?; true } catch { RdbError { .. } => false }
+                let ls = Store {}
+                let lex: Vec<Store> = []
+                let lf: Vec<FuncAofEntry> = []
+                let _ = try { rdb_load_file("fz.rdb", mut ls, mut lex, mut lf, 10, 1010)?; true } catch { RdbError { .. } => false }
+            } else if mode == 1 {
+                // Truncated RDB snapshot.
+                let cut = fuzz_next(mut rng) % (base_rdb.len() + 1)
+                let _ = try { rdb_save_file("fz.rdb", base_rdb[0..cut], case_i)?; true } catch { RdbError { .. } => false }
+                let ls = Store {}
+                let lex: Vec<Store> = []
+                let lf: Vec<FuncAofEntry> = []
+                let _ = try { rdb_load_file("fz.rdb", mut ls, mut lex, mut lf, 10, 1010)?; true } catch { RdbError { .. } => false }
+            } else if mode == 2 {
+                // Mutated or truncated RESTORE payload.
+                buf.push_bytes(base_dump)
+                if fuzz_next(mut rng) % 2 == 0 {
+                    let pos = fuzz_next(mut rng) % buf.len()
+                    buf[pos] = (fuzz_next(mut rng) & 0xffu64).to_u8()
+                } else {
+                    let cut = fuzz_next(mut rng) % buf.len()
+                    buf.truncate(cut)
+                }
+                b.clear(); sp.clear(); out.clear()
+                let p0 = b.len(); b.push_str("RESTORE"); sp.push(Span { start: p0, end: b.len() })
+                let p1 = b.len(); b.push_str("fk"); sp.push(Span { start: p1, end: b.len() })
+                let p2 = b.len(); b.push_str("0"); sp.push(Span { start: p2, end: b.len() })
+                let p3 = b.len(); b.push_bytes(buf); sp.push(Span { start: p3, end: b.len() })
+                let p4 = b.len(); b.push_str("REPLACE"); sp.push(Span { start: p4, end: b.len() })
+                execute(mut seed_store, mut s, mut aof, mut pubsub, b, sp, 10, 1000, ServerStats {}, mut ctrl, mut out)
+            } else {
+                // Pure garbage RDB bytes.
+                let n = 1 + (fuzz_next(mut rng) % 64)
+                for _ in 0..n { buf.push((fuzz_next(mut rng) & 0xffu64).to_u8()) }
+                let _ = try { rdb_save_file("fz.rdb", buf, case_i)?; true } catch { RdbError { .. } => false }
+                let ls = Store {}
+                let lex: Vec<Store> = []
+                let lf: Vec<FuncAofEntry> = []
+                let _ = try { rdb_load_file("fz.rdb", mut ls, mut lex, mut lf, 10, 1010)?; true } catch { RdbError { .. } => false }
+            }
+            checked += 1
+        }
+        assert checked == 200
+    }
+}
+
+test "fuzz Lua compiler and VM handle mutated and random scripts" {
+    let tokens: [str; 24] = [
+        "local ", "function ", "end ", "if ", "then ", "else ", "while ", "do ",
+        "for ", "in ", "return ", "repeat ", "until ", "a ", "b ", "1 ",
+        "\"x\" ", "{", "} ", "(", ") ", "= ", "+ ", ".. ",
+    ]
+    let sip = (Store {}).sip_key
+    let rng: u64 = 0xd1b54a32d192ed03u64
+    let buf: Vec<u8> = []
+    let checked: u64 = 0
+    for case_i in 0..200 {
+        buf.clear()
+        if case_i % 3 == 0 {
+            let n = 1 + (fuzz_next(mut rng) % 14)
+            for _ in 0..n {
+                buf.push_bytes(tokens[fuzz_next(mut rng) % 24])
+            }
+        } else if case_i % 3 == 1 {
+            buf.push_bytes("local x = 1; if x then return x + 2 end")
+            let flips = 1 + (fuzz_next(mut rng) % 3)
+            for _ in 0..flips {
+                let pos = fuzz_next(mut rng) % buf.len()
+                buf[pos] = (fuzz_next(mut rng) & 0x7fu64).to_u8()
+            }
+        } else {
+            let n = 1 + (fuzz_next(mut rng) % 32)
+            for _ in 0..n {
+                buf.push((fuzz_next(mut rng) & 0xffu64).to_u8())
+            }
+        }
+        let ran = try {
+            let chunk = lua_compile(buf)?
+            let vm = lua_vm_new(sip)?
+            lua_vm_start_chunk(mut vm, move chunk, [])?
+            let _ = lua_vm_run(mut vm)
+            true
+        } catch {
+            LuaError { .. } => false,
+        }
+        let _ = ran
+        checked += 1
+    }
+    assert checked == 200
 }

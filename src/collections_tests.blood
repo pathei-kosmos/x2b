@@ -138,7 +138,7 @@ test "WRONGTYPE, RENAME, AOF replay, TAG_TX, and compaction work across all coll
     provide { std.sys.MemFs() } {
         let store = Store {}
         {
-            let aof = aof_open("colls.aof", .Always, 0, mut store, 0, 1000)?
+            let aof = { let _ex_db: Vec<Store> = []; aof_open_dbs("colls.aof", .Always, 0, mut store, mut _ex_db, 0, 1000)? }
             defer aof_close(move aof)
             assert exec_with_aof(mut store, mut aof, 0, 1000, ["HSET", "h", "k", "v"]) == ":1\r\n"
             assert exec_with_aof(mut store, mut aof, 0, 1000, ["GET", "h"]).starts_with("-WRONGTYPE")
@@ -150,11 +150,11 @@ test "WRONGTYPE, RENAME, AOF replay, TAG_TX, and compaction work across all coll
             assert exec_with_aof(mut store, mut aof, 0, 1000, ["ZADD", "z", "1.5", "a", "2.5", "b"]) == ":2\r\n"
             assert exec_with_aof(mut store, mut aof, 0, 1000, ["EXPIRE", "hr", "60"]) == ":1\r\n"
             aof_flush(mut aof, 1)?
-            aof_compact(mut aof, mut store, 2, 1002)?
+            aof_compact_dbs(mut aof, mut store, [], 2, 1002)?
         }
 
         let reopened = Store {}
-        let aof2 = aof_open("colls.aof", .Always, 0, mut reopened, 3, 1003)?
+        let aof2 = { let _ex_db: Vec<Store> = []; aof_open_dbs("colls.aof", .Always, 0, mut reopened, mut _ex_db, 3, 1003)? }
         defer aof_close(move aof2)
         assert run_command(mut reopened, 3, ["HGET", "hr", "k"]) == "$1\r\nv\r\n"
         assert ttl(mut reopened, "hr", 3) > 0

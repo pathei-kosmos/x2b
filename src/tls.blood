@@ -1,0 +1,489 @@
+namespace x2b
+
+priv const TLS_HANDSHAKE_TIMEOUT_MS: i64 = 5000
+
+@derive(Copy)
+enum TlsStep {
+    NeedMore
+    Established
+    Data
+    PeerClosed
+    Error
+}
+
+enum ClientTls {
+    Handshaking { hs: tls.ServerHandshake, rx: std.bytes.Bytes, started_ms: i64 }
+    Established { session: tls.Session, rx: std.bytes.Bytes }
+    Failed
+    Closed
+}
+
+fn tls_close_opt(move srv: Option<tls.TlsServer>) {
+    match move srv {
+        .Some(s) => tls.TlsServer.close(move s),
+        .None => (),
+    }
+}
+
+priv fn tls_entry_close(move entry: ClientTls) {
+    match move entry {
+        .Handshaking { hs, rx: _, started_ms: _ } => {
+            let _ = tls.ServerHandshake.abort(move hs)
+        },
+        .Established { session, rx: _ } => {
+            tls.Session.abort(move session)
+        },
+        .Failed | .Closed => (),
+    }
+}
+
+fn tls_slots_close_all(move slots: Vec<ClientTls>) {
+    while true {
+        try {
+            let entry = std.Vec.pop_linear(mut slots)?
+            tls_entry_close(move entry)
+        } catch {
+            std.NotFound {} => break,
+        }
+    }
+    match std.Vec.into_empty(move slots) {
+        .Ok(()) => (),
+        .Err(rem) => tls_slots_close_all(move rem),
+    }
+}
+
+priv fn tls_slot_put(mut slots: Vec<ClientTls>, tidx: u64, move val: ClientTls) {
+    let old = std.mem.replace(mut slots[tidx], move val)
+    tls_entry_close(move old)
+}
+
+priv fn tls_slot_alloc(mut slots: Vec<ClientTls>, mut free: Vec<u64>, move hs: tls.ServerHandshake, now_ms: i64) -> u64 {
+    let entry = ClientTls.Handshaking { hs: move hs, rx: std.bytes.Bytes.new(), started_ms: now_ms }
+    if !free.is_empty() {
+        let last = free.len() - 1
+        let idx = free[last]
+        free.truncate(last)
+        let prev = std.mem.replace(mut slots[idx], move entry)
+        tls_entry_close(move prev)
+        idx
+    } else {
+        let idx = slots.len()
+        slots.push(move entry)
+        idx
+    }
+}
+
+priv fn tls_slot_free(mut slots: Vec<ClientTls>, mut free: Vec<u64>, tidx: u64) {
+    if tidx >= slots.len() { return }
+    let prev = std.mem.replace(mut slots[tidx], ClientTls.Closed)
+    let was_closed = prev is .Closed
+    tls_entry_close(move prev)
+    if !was_closed {
+        free.push(tidx)
+    }
+}
+
+priv fn client_tls_drop(mut slots: Vec<ClientTls>, mut free: Vec<u64>, tidx_opt: Option<u64>) -> bool {
+    if tidx_opt is .Some(tidx) {
+        tls_slot_free(mut slots, mut free, tidx)
+        true
+    } else {
+        false
+    }
+}
+
+priv fn tls_random_seed() -> [u8; 32] needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(32)?
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        out[i] = raw[i]
+    }
+    out
+}
+
+fn tls_load_server(cert_path: str, key_path: str) -> tls.TlsServer needs { std.sys.Fs } fails { ConfigError } {
+    let cert_pem = std.bytes.Bytes.new()
+    try {
+        std.sys.Fs.read_into(cert_path, mut cert_pem)?
+    } catch {
+        err => fail ConfigError { message: "Cannot read TLS certificate file '$cert_path': ${err.kind.message()}" },
+    }
+    let key_pem = std.bytes.Bytes.new()
+    try {
+        std.sys.Fs.read_into(key_path, mut key_pem)?
+    } catch {
+        err => fail ConfigError { message: "Cannot read TLS key file '$key_path': ${err.kind.message()}" },
+    }
+    let ident = try {
+        tls.ServerIdentity.from_pem(cert_pem, key_pem, [])?
+    } catch {
+        _ => fail ConfigError { message: "Invalid TLS certificate or private key PEM." },
+    }
+    try {
+        tls.TlsServer.from_config(tls.ServerConfig { identities: [move ident], fallback: .Some(0) })?
+    } catch {
+        _ => fail ConfigError { message: "Failed to build TLS server configuration." },
+    }
+}
+
+priv fn tls_is_established(slots: [ClientTls], tidx: u64) -> bool {
+    if tidx >= slots.len() { return false }
+    slots[tidx] is .Established { .. }
+}
+
+priv fn tls_has_pending_rx(slots: [ClientTls], tidx: u64) -> bool {
+    if tidx >= slots.len() { return false }
+    match slots[tidx] {
+        .Handshaking { rx, .. } => !rx.is_empty(),
+        .Established { rx, .. } => !rx.is_empty(),
+        .Failed | .Closed => false,
+    }
+}
+
+priv fn tls_is_handshake_expired(slots: [ClientTls], tidx: u64, now_ms: i64) -> bool {
+    if tidx >= slots.len() { return false }
+    match slots[tidx] {
+        .Handshaking { started_ms, .. } => now_ms - started_ms >= TLS_HANDSHAKE_TIMEOUT_MS,
+        _ => false,
+    }
+}
+
+priv fn tls_feed_rx(mut slots: Vec<ClientTls>, tidx: u64, data: [u8], max_rx: u64) -> bool {
+    if tidx >= slots.len() || data.is_empty() { return tidx < slots.len() }
+    let state = std.mem.replace(mut slots[tidx], ClientTls.Failed)
+    match move state {
+        .Handshaking { hs, rx, started_ms } => {
+            if rx.len() + data.len() > max_rx {
+                let _ = tls.ServerHandshake.abort(move hs)
+                return false
+            }
+            let buf = rx
+            buf.push_bytes(data)
+            tls_slot_put(mut slots, tidx, ClientTls.Handshaking { hs: move hs, rx: move buf, started_ms })
+            true
+        },
+        .Established { session, rx } => {
+            if rx.len() + data.len() > max_rx {
+                tls.Session.abort(move session)
+                return false
+            }
+            let buf = rx
+            buf.push_bytes(data)
+            tls_slot_put(mut slots, tidx, ClientTls.Established { session: move session, rx: move buf })
+            true
+        },
+        .Failed | .Closed => false,
+    }
+}
+
+priv fn tls_step_rx(
+    mut slots: Vec<ClientTls>,
+    tidx: u64,
+    mut plain_in: std.bytes.Bytes,
+    mut wire_out: std.bytes.Bytes,
+    max_plain: u64,
+) -> TlsStep {
+    if tidx >= slots.len() { return .Error }
+    let state = std.mem.replace(mut slots[tidx], ClientTls.Failed)
+    let became_established = false
+    let cur = match move state {
+        .Handshaking { hs, rx, started_ms } => {
+            let rx_buf = rx
+            let res: Result<tls.ServerProgress, tls.Error> = try {
+                .Ok(tls.ServerHandshake.step(move hs, mut rx_buf, mut wire_out)?)
+            } catch {
+                e => .Err(e),
+            }
+            match move res {
+                .Ok(.NeedMore { hs: next_hs }) => {
+                    tls_slot_put(mut slots, tidx, ClientTls.Handshaking { hs: move next_hs, rx: move rx_buf, started_ms })
+                    return .NeedMore
+                },
+                .Ok(.Established { session, peer: _ }) => {
+                    became_established = true
+                    ClientTls.Established { session: move session, rx: move rx_buf }
+                },
+                .Err(_) => {
+                    return .Error
+                },
+            }
+        },
+        .Established { session, rx } => ClientTls.Established { session: move session, rx: move rx },
+        .Failed | .Closed => return .Error,
+    }
+    match move cur {
+        .Established { session, rx } => {
+            let sess = session
+            let rx_buf = rx
+            let got_data = false
+            let out_step: TlsStep = if became_established { .Established } else { .NeedMore }
+            while rx_buf.len() > 0 && plain_in.len() < max_plain {
+                let prev_plain = plain_in.len()
+                let op_res: Result<tls.Opened, tls.Error> = try {
+                    .Ok(tls.Session.open(mut sess, mut rx_buf, mut plain_in, mut wire_out)?)
+                } catch {
+                    e => .Err(e),
+                }
+                match op_res {
+                    .Ok(.NeedMore) => break,
+                    .Ok(.Data) => {
+                        if plain_in.len() > prev_plain { got_data = true }
+                    },
+                    .Ok(.Handled) => continue,
+                    .Ok(.PeerClosed) => {
+                        tls.Session.close_notify_in_place(mut sess, mut wire_out)
+                        out_step = .PeerClosed
+                        break
+                    },
+                    .Err(_) => {
+                        tls.Session.abort(move sess)
+                        return .Error
+                    },
+                }
+            }
+            if rx_buf.is_empty() && rx_buf.cap() > SHRINK_CAP {
+                rx_buf = std.bytes.Bytes.new()
+            }
+            tls_slot_put(mut slots, tidx, ClientTls.Established { session: move sess, rx: move rx_buf })
+            if out_step is .PeerClosed { .PeerClosed }
+            else if got_data { .Data }
+            else { out_step }
+        },
+        other => {
+            tls_entry_close(move other)
+            .Error
+        },
+    }
+}
+
+priv fn tls_seal_plain(
+    mut slots: Vec<ClientTls>,
+    tidx: u64,
+    mut plain_out: std.bytes.Bytes,
+    mut wire_out: std.bytes.Bytes,
+) -> bool {
+    if plain_out.is_empty() { return true }
+    if tidx >= slots.len() {
+        plain_out.clear()
+        return false
+    }
+    let state = std.mem.replace(mut slots[tidx], ClientTls.Failed)
+    match move state {
+        .Established { session, rx } => {
+            let sess = session
+            let need = tls.sealed_len(plain_out.len())
+            if wire_out.cap() - wire_out.len() < need {
+                wire_out.reserve(need)
+            }
+            let ok = match tls.Session.seal(mut sess, plain_out, mut wire_out) {
+                .Ok(()) => true,
+                .Err(_) => false,
+            }
+            plain_out.clear()
+            if ok {
+                tls_slot_put(mut slots, tidx, ClientTls.Established { session: move sess, rx: move rx })
+            } else {
+                tls.Session.abort(move sess)
+            }
+            ok
+        },
+        other => {
+            plain_out.clear()
+            tls_entry_close(move other)
+            false
+        },
+    }
+}
+
+test "TLS 1.3 in-memory handshake, RESP framing, corrupt record, and timeout" {
+    let max_rec_read: u64 = 65536
+    let validity = tls.CertValidity {
+        not_before: std.time.Timestamp { ns: 0 },
+        not_after: std.time.Timestamp { ns: 4000000000000000000 },
+    }
+    let ca_key: [u8; 32] = [1u8; 32]
+    let leaf_key: [u8; 32] = [2u8; 32]
+    let ca_serial: [u8; 16] = [1u8; 16]
+    let leaf_serial: [u8; 16] = [2u8; 16]
+    let ca_der = tls.cert_ca_p256(tls.CertAuthority {
+        common_name: "x2b-test-ca",
+        key: ca_key,
+        serial: ca_serial,
+        validity,
+    })?
+    let leaf_der = tls.cert_leaf_p256("localhost", validity, ca_der, ca_key, leaf_key, leaf_serial)?
+    let leaf_pem = tls.cert_pem(leaf_der)
+    let key_pem = tls.p256_pkcs8_pem(leaf_key)?
+    let ident = tls.ServerIdentity.from_pem(leaf_pem, key_pem, [])?
+    let srv = tls.TlsServer.from_config(tls.ServerConfig { identities: [move ident], fallback: .Some(0) })?
+    defer tls.TlsServer.close(move srv)
+
+    let roots = tls.TrustStore.new()
+    roots.insert_der(ca_der)?
+    let sname = tls.ServerName.parse("localhost")?
+    let cli_cfg = tls.ClientConfig { server_name: move sname, roots: move roots }
+    let cli_seed: [u8; 32] = [7u8; 32]
+    let srv_seed: [u8; 32] = [9u8; 32]
+    let now_ts = std.time.Timestamp { ns: 1000000000000 }
+    let cli_hs = tls.TlsHandshake.client(move cli_cfg, cli_seed, now_ts)
+    let srv_hs = tls.TlsServer.handshake(srv, srv_seed)
+
+    let slots: Vec<ClientTls> = []
+    let free: Vec<u64> = []
+    defer tls_slots_close_all(move slots)
+    let tidx = tls_slot_alloc(mut slots, mut free, move srv_hs, 1000)
+    assert !tls_is_established(slots, tidx)
+    assert !tls_is_handshake_expired(slots, tidx, 5999)
+    assert tls_is_handshake_expired(slots, tidx, 6000)
+
+    let c2s = std.bytes.Bytes.new()
+    let s2c = std.bytes.Bytes.new()
+    let srv_plain = std.bytes.Bytes.new()
+    let cli_plain = std.bytes.Bytes.new()
+    let cli_hs_opt: Option<tls.TlsHandshake> = .Some(move cli_hs)
+    defer match move cli_hs_opt {
+        .Some(rem_hs) => { let _ = tls.TlsHandshake.abort(move rem_hs) },
+        .None => (),
+    }
+    let cli_sess_opt: Option<tls.Session> = .None
+    defer match move cli_sess_opt {
+        .Some(rem_s) => tls.Session.abort(move rem_s),
+        .None => (),
+    }
+    let done_cli = false
+    let done_srv = false
+    for _ in 0..8 {
+        if !done_cli {
+            let taken = std.mem.replace(mut cli_hs_opt, .None)
+            match move taken {
+                .Some(cur_hs) => {
+                    match tls.TlsHandshake.step(move cur_hs, mut s2c, mut c2s)? {
+                        .NeedMore { hs } => {
+                            let prev_h = std.mem.replace(mut cli_hs_opt, .Some(move hs))
+                            match move prev_h {
+                                .Some(ph) => { let _ = tls.TlsHandshake.abort(move ph) },
+                                .None => (),
+                            }
+                        },
+                        .Established { session, peer: _ } => {
+                            let prev_s = std.mem.replace(mut cli_sess_opt, .Some(move session))
+                            match move prev_s {
+                                .Some(ps) => tls.Session.abort(move ps),
+                                .None => (),
+                            }
+                            done_cli = true
+                        },
+                    }
+                },
+                .None => (),
+            }
+        }
+        if !done_srv && c2s.len() > 0 {
+            assert tls_feed_rx(mut slots, tidx, c2s, max_rec_read)
+            c2s.clear()
+            let st = tls_step_rx(mut slots, tidx, mut srv_plain, mut s2c, max_rec_read)
+            if st is .Established || st is .Data {
+                done_srv = true
+            }
+        }
+        if done_cli && done_srv { break }
+    }
+    assert done_cli && done_srv && tls_is_established(slots, tidx)
+    let taken_sess = std.mem.replace(mut cli_sess_opt, .None)
+    let .Some(cli_sess) = move taken_sess else { assert false; return }
+    defer tls.Session.abort(move cli_sess)
+
+    // Client seals PING + SET k v over TLS 1.3.
+    let req = "*1\r\n$4\r\nPING\r\n*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n"
+    let req_bytes: [u8] = req
+    c2s.reserve(tls.sealed_len(req_bytes.len()))
+    assert tls.Session.seal(mut cli_sess, req_bytes, mut c2s) is .Ok(())
+    assert tls_feed_rx(mut slots, tidx, c2s, max_rec_read)
+    c2s.clear()
+    let st_data = tls_step_rx(mut slots, tidx, mut srv_plain, mut s2c, max_rec_read)
+    assert st_data is .Data
+
+    let store = Store {}
+    let session = Session {}
+    let aof = aof_disabled()
+    let pubsub = PubSub {}
+    provide { std.sys.MemFs(), std.sim.SimClockStore(), std.sim.SimClock } {
+        defer aof_close(move aof)
+        let spans: Vec<Span> = Vec.with_capacity(16)
+        let batch = batch_frames_new()
+        let ctrl = ServerControl {}
+        let plain_out = std.bytes.Bytes.new()
+        let next = reply(mut store, mut session, mut aof, mut pubsub, mut spans, mut batch, mut srv_plain, 1000, 0, ServerStats {}, mut ctrl, mut plain_out)
+        assert next is .Read
+        assert tls_seal_plain(mut slots, tidx, mut plain_out, mut s2c)
+    }
+    let op = tls.Session.open(mut cli_sess, mut s2c, mut cli_plain, mut c2s)?
+    assert op is .Data
+    assert cli_plain.to_str()? == "+PONG\r\n+OK\r\n"
+
+    // Corrupted wire record produces .Error cleanly and failed slot is recycled.
+    let garbage: [u8] = [0x17u8, 0x03u8, 0x03u8, 0x00u8, 0x05u8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8]
+    assert tls_feed_rx(mut slots, tidx, garbage, max_rec_read)
+    assert tls_step_rx(mut slots, tidx, mut srv_plain, mut s2c, max_rec_read) is .Error
+    assert client_tls_drop(mut slots, mut free, .Some(tidx))
+    assert free.len() == 1 && free[0] == tidx
+    let hs2 = tls.TlsServer.handshake(srv, [9u8; 32])
+    let tidx2 = tls_slot_alloc(mut slots, mut free, move hs2, 2000)
+    assert tidx2 == tidx && free.is_empty()
+
+    // Pipelined TLS rx draining with tight max_plain leaves ciphertext pending.
+    let roots2 = tls.TrustStore.new()
+    roots2.insert_der(ca_der)?
+    let sname2 = tls.ServerName.parse("localhost")?
+    let cli_cfg2 = tls.ClientConfig { server_name: move sname2, roots: move roots2 }
+    let cli_hs2_opt: Option<tls.TlsHandshake> = .Some(tls.TlsHandshake.client(move cli_cfg2, [8u8; 32], now_ts))
+    defer match move cli_hs2_opt { .Some(h) => { let _ = tls.TlsHandshake.abort(move h) }, .None => () }
+    let c2s2 = std.bytes.Bytes.new()
+    let s2c2 = std.bytes.Bytes.new()
+    let cli_sess2_opt: Option<tls.Session> = .None
+    defer match move cli_sess2_opt { .Some(s) => tls.Session.abort(move s), .None => () }
+    let done_cli2 = false
+    let done_srv2 = false
+    for _ in 0..8 {
+        if !done_cli2 {
+            let taken = std.mem.replace(mut cli_hs2_opt, .None)
+            match move taken {
+                .Some(cur_hs) => {
+                    match tls.TlsHandshake.step(move cur_hs, mut s2c2, mut c2s2)? {
+                        .NeedMore { hs } => {
+                            let prev = std.mem.replace(mut cli_hs2_opt, .Some(move hs))
+                            match move prev { .Some(ph) => { let _ = tls.TlsHandshake.abort(move ph) }, .None => () }
+                        },
+                        .Established { session, peer: _ } => {
+                            let prev = std.mem.replace(mut cli_sess2_opt, .Some(move session))
+                            match move prev { .Some(ps) => tls.Session.abort(move ps), .None => () }
+                            done_cli2 = true
+                        },
+                    }
+                },
+                .None => (),
+            }
+        }
+        if !done_srv2 && c2s2.len() > 0 {
+            assert tls_feed_rx(mut slots, tidx2, c2s2, max_rec_read)
+            c2s2.clear()
+            if tls_step_rx(mut slots, tidx2, mut srv_plain, mut s2c2, max_rec_read) is .Established {
+                done_srv2 = true
+            }
+        }
+        if done_cli2 && done_srv2 { break }
+    }
+    assert done_cli2 && done_srv2
+    let .Some(cli_sess2) = std.mem.replace(mut cli_sess2_opt, .None) else { assert false; return }
+    defer tls.Session.abort(move cli_sess2)
+    let p_in: [u8] = "*1\r\n$4\r\nPING\r\n"
+    c2s2.clear(); s2c2.clear(); srv_plain.clear()
+    c2s2.reserve(tls.sealed_len(p_in.len()) * 2)
+    assert tls.Session.seal(mut cli_sess2, p_in, mut c2s2) is .Ok(())
+    assert tls.Session.seal(mut cli_sess2, p_in, mut c2s2) is .Ok(())
+    assert tls_feed_rx(mut slots, tidx2, c2s2, max_rec_read)
+    let _ = tls_step_rx(mut slots, tidx2, mut srv_plain, mut s2c2, 1)
+    assert tls_has_pending_rx(slots, tidx2)
+    let _ = tls_step_rx(mut slots, tidx2, mut srv_plain, mut s2c2, 1024)
+    assert !tls_has_pending_rx(slots, tidx2) && srv_plain.len() == p_in.len() * 2
+}

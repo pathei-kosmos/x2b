@@ -19,6 +19,8 @@ __pycache__/
 *.tmp
 *.aof
 *.aof.tmp.*
+*.rdb
+*.rdb.tmp.*
 scripts/make_*.py
 .DS_Store
 Thumbs.db

@@ -1,0 +1,2472 @@
+namespace x2b
+
+const LUA_MAX_STEPS: u64 = 1000000
+const LUA_MAX_CALL_DEPTH: u64 = 64
+const LUA_MAX_TABLES: u64 = 16384
+const LUA_MAX_STRINGS: u64 = 65536
+const LUA_MAX_STACK: u64 = 4096
+priv const LUA_MAX_LOCALS: u64 = 200
+priv const LUA_MAX_PARSE_DEPTH: u64 = 128
+
+// Native IDs reserved across base, stdlibs, and host bridge.
+const LUA_NAT_TYPE: u16 = 1u16
+const LUA_NAT_TOSTRING: u16 = 2u16
+const LUA_NAT_TONUMBER: u16 = 3u16
+const LUA_NAT_PAIRS: u16 = 4u16
+const LUA_NAT_IPAIRS: u16 = 5u16
+const LUA_NAT_NEXT: u16 = 6u16
+const LUA_NAT_SELECT: u16 = 7u16
+const LUA_NAT_UNPACK: u16 = 8u16
+const LUA_NAT_PCALL: u16 = 9u16
+const LUA_NAT_ERROR: u16 = 10u16
+const LUA_NAT_ASSERT: u16 = 11u16
+const LUA_NAT_RAWGET: u16 = 12u16
+const LUA_NAT_RAWSET: u16 = 13u16
+const LUA_NAT_RAWEQUAL: u16 = 14u16
+const LUA_NAT_GETMT: u16 = 15u16
+const LUA_NAT_SETMT: u16 = 16u16
+const LUA_NAT_IPAIRS_ITER: u16 = 17u16
+
+const LUA_NAT_STR_LEN: u16 = 20u16
+const LUA_NAT_STR_SUB: u16 = 21u16
+const LUA_NAT_STR_BYTE: u16 = 22u16
+const LUA_NAT_STR_CHAR: u16 = 23u16
+const LUA_NAT_STR_UPPER: u16 = 24u16
+const LUA_NAT_STR_LOWER: u16 = 25u16
+const LUA_NAT_STR_REP: u16 = 26u16
+const LUA_NAT_STR_REV: u16 = 27u16
+const LUA_NAT_STR_FIND: u16 = 28u16
+const LUA_NAT_STR_MATCH: u16 = 29u16
+const LUA_NAT_STR_GMATCH: u16 = 30u16
+const LUA_NAT_STR_GSUB: u16 = 31u16
+const LUA_NAT_STR_FORMAT: u16 = 32u16
+const LUA_NAT_STR_GMATCH_ITER: u16 = 33u16
+
+const LUA_NAT_TBL_INSERT: u16 = 40u16
+const LUA_NAT_TBL_REMOVE: u16 = 41u16
+const LUA_NAT_TBL_CONCAT: u16 = 42u16
+const LUA_NAT_TBL_SORT: u16 = 43u16
+const LUA_NAT_TBL_MAXN: u16 = 44u16
+
+const LUA_NAT_MATH_ABS: u16 = 50u16
+const LUA_NAT_MATH_FLOOR: u16 = 51u16
+const LUA_NAT_MATH_CEIL: u16 = 52u16
+const LUA_NAT_MATH_MIN: u16 = 53u16
+const LUA_NAT_MATH_MAX: u16 = 54u16
+const LUA_NAT_MATH_SQRT: u16 = 55u16
+const LUA_NAT_MATH_POW: u16 = 56u16
+const LUA_NAT_MATH_LOG: u16 = 57u16
+const LUA_NAT_MATH_LOG10: u16 = 58u16
+const LUA_NAT_MATH_EXP: u16 = 59u16
+const LUA_NAT_MATH_SIN: u16 = 60u16
+const LUA_NAT_MATH_COS: u16 = 61u16
+const LUA_NAT_MATH_TAN: u16 = 62u16
+const LUA_NAT_MATH_FMOD: u16 = 63u16
+const LUA_NAT_MATH_MODF: u16 = 64u16
+const LUA_NAT_MATH_RANDOM: u16 = 65u16
+const LUA_NAT_MATH_RANDOMSEED: u16 = 66u16
+
+const LUA_NAT_BIT_TOBIT: u16 = 70u16
+const LUA_NAT_BIT_BNOT: u16 = 71u16
+const LUA_NAT_BIT_BAND: u16 = 72u16
+const LUA_NAT_BIT_BOR: u16 = 73u16
+const LUA_NAT_BIT_BXOR: u16 = 74u16
+const LUA_NAT_BIT_LSHIFT: u16 = 75u16
+const LUA_NAT_BIT_RSHIFT: u16 = 76u16
+const LUA_NAT_BIT_ARSHIFT: u16 = 77u16
+const LUA_NAT_BIT_ROL: u16 = 78u16
+const LUA_NAT_BIT_ROR: u16 = 79u16
+const LUA_NAT_BIT_BSWAP: u16 = 80u16
+const LUA_NAT_BIT_TOHEX: u16 = 81u16
+
+const LUA_NAT_CJSON_ENCODE: u16 = 90u16
+const LUA_NAT_CJSON_DECODE: u16 = 91u16
+
+struct LuaError {
+    message: str,
+}
+
+@derive(Copy)
+enum LuaVal {
+    Nil,
+    Bool(bool),
+    Num(f64),
+    Str(u32),
+    Table(u32),
+    Closure(u32),
+    Native(u16),
+    NullMarker,
+}
+
+@derive(Copy)
+struct LuaKV {
+    key: LuaVal,
+    val: LuaVal,
+}
+
+struct LuaTable {
+    arr: Vec<LuaVal> = [],
+    hash: Vec<LuaKV> = [],
+    hash_idx: Map<u64, Vec<u32>> = Map.new(),
+    hash_indexed: bool = false,
+    metatable: Option<u32> = .None,
+}
+
+@derive(Copy)
+struct LuaUpval {
+    val: LuaVal = .Nil,
+}
+
+struct LuaClosure {
+    proto_id: u32,
+    upvals: Vec<u32> = [],
+}
+
+@derive(Copy)
+struct LuaGmatchState {
+    str_id: u32,
+    pat_id: u32,
+    pos: u64,
+    done: bool,
+}
+
+@derive(Copy)
+struct LuaUpvalDesc {
+    is_local: bool,
+    idx: u16,
+}
+
+@derive(Copy)
+enum LuaOp {
+    PushNil,
+    PushBool(bool),
+    PushNum(u32),
+    PushStr(u32),
+    Pop,
+    LoadLocal(u16),
+    StoreLocal(u16),
+    LoadUpval(u16),
+    StoreUpval(u16),
+    LoadGlobal(u32),
+    StoreGlobal(u32),
+    NewTable,
+    GetTable,
+    SetTable,
+    SetTableKeep,
+    SetArray(u32),
+    SetArrayLast(u32),
+    NewClosure(u32),
+    LoadVararg(i16),
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Pow,
+    Neg,
+    Not,
+    Len,
+    Concat(u16),
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Jump(i32),
+    JumpIfFalse(i32),
+    JumpIfTrue(i32),
+    JumpIfFalseKeep(i32),
+    JumpIfTrueKeep(i32),
+    ForPrep(u16),
+    ForLoop(u16, i32),
+    Call(u16, i16),
+    CallLast(u16, i16),
+    Return(u16),
+    ReturnLast(u16),
+    SetLastNret(u16),
+    PushLastNret,
+}
+
+struct LuaProto {
+    code: Vec<LuaOp> = [],
+    nums: Vec<f64> = [],
+    strs: Vec<Vec<u8>> = [],
+    nparams: u16 = 0u16,
+    is_vararg: bool = false,
+    nlocals: u16 = 0u16,
+    captured: Vec<bool> = [],
+    upval_descs: Vec<LuaUpvalDesc> = [],
+}
+
+struct LuaChunk {
+    protos: Vec<LuaProto> = [],
+    root: u32 = 0u32,
+}
+
+struct LuaFrame {
+    closure_id: u32,
+    proto_id: u32,
+    pc: u64,
+    base: u64,
+    want_ret: i16,
+    is_pcall: bool,
+    locals: Vec<LuaVal> = [],
+    slot_uv: Vec<i32> = [],
+    varargs: Vec<LuaVal> = [],
+}
+
+enum LuaRunState {
+    Done { results: Vec<LuaVal> },
+    Error { message: str },
+    HostCall { native_id: u16, args: Vec<LuaVal> },
+}
+
+struct LuaVm {
+    protos: Vec<LuaProto> = [],
+    strings: Vec<Vec<u8>> = [],
+    str_map: Map<u64, Vec<u32>> = Map.new(),
+    tables: Vec<LuaTable> = [],
+    upvals: Vec<LuaUpval> = [],
+    closures: Vec<LuaClosure> = [],
+    stack: Vec<LuaVal> = [],
+    frames: Vec<LuaFrame> = [],
+    globals_tid: u32 = 0u32,
+    str_mt_tid: u32 = 0u32,
+    last_nret: u64 = 0,
+    steps: u64 = 0,
+    max_steps: u64 = LUA_MAX_STEPS,
+    rng_state: u64 = 0x517cc1b727220a95u64,
+    gmatches: Vec<LuaGmatchState> = [],
+    sip_key: std.crypto.SipKey = std.crypto.SipKey.from_bytes([0u8; 16]),
+    // Saved call metadata for pending host call.
+    host_base: u64 = 0,
+    host_want: i16 = 0,
+}
+
+priv fn lua_val_truthy(v: LuaVal) -> bool {
+    match v {
+        .Nil => false,
+        .Bool(b) => b,
+        _ => true,
+    }
+}
+
+priv fn lua_val_eq(vm: LuaVm, a: LuaVal, b: LuaVal) -> bool {
+    match a {
+        .Nil => b is .Nil,
+        .Bool(x) => match b { .Bool(y) => x == y, _ => false },
+        .Num(x) => match b { .Num(y) => x == y, _ => false },
+        .Str(x) => match b {
+            .Str(y) => x == y,
+            _ => false,
+        },
+        .Table(x) => match b { .Table(y) => x == y, _ => false },
+        .Closure(x) => match b { .Closure(y) => x == y, _ => false },
+        .Native(x) => match b { .Native(y) => x == y, _ => false },
+        .NullMarker => b is .NullMarker,
+    }
+}
+
+priv fn lua_intern_str(mut vm: LuaVm, s: [u8]) -> u32 fails { LuaError } {
+    let kh = hash_key(vm.sip_key, s)
+    let idx_opt: Option<u64> = try { .Some(vm.str_map.index_of(kh)?) } catch { std.NotFound {} => .None }
+    if idx_opt is .Some(bi) {
+        for sid in vm.str_map.values_view()[bi] {
+            if std.bytes.eq(vm.strings[sid.to_u64()], s) { return sid }
+        }
+    }
+    if vm.strings.len() >= LUA_MAX_STRINGS {
+        fail LuaError { message: "string limit exceeded" }
+    }
+    let sid = vm.strings.len().to_u32()
+    vm.strings.push(s.to_vec())
+    match idx_opt {
+        .Some(bi) => {
+            let vals = vm.str_map.values_view_mut()
+            vals[bi].push(sid)
+        },
+        .None => {
+            vm.str_map.insert(kh, [sid])
+        },
+    }
+    sid
+}
+
+priv fn lua_str_val(mut vm: LuaVm, s: [u8]) -> LuaVal fails { LuaError } {
+    LuaVal.Str(lua_intern_str(mut vm, s)?)
+}
+
+priv fn lua_new_table(mut vm: LuaVm) -> u32 fails { LuaError } {
+    if vm.tables.len() >= LUA_MAX_TABLES {
+        fail LuaError { message: "table limit exceeded" }
+    }
+    let tid = vm.tables.len().to_u32()
+    vm.tables.push(LuaTable {})
+    tid
+}
+
+priv fn lua_array_idx(k: LuaVal) -> Option<u64> {
+    match k {
+        .Num(n) => {
+            if !std.f64.is_finite(n) || n < 1.0 || n > 1073741824.0 { return .None }
+            let i = n.to_i64()
+            if i.to_f64() == n { .Some(i.to_u64()) } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+@overflow(wrap)
+priv fn lua_val_hash(k: LuaVal) -> u64 {
+    match k {
+        .Nil => 0x9e3779b97f4a7c15u64,
+        .Bool(false) => 0x100000001b3u64,
+        .Bool(true) => 0x20000000367u64,
+        .Num(n) => {
+            let norm = if n == 0.0 { 0.0 } else { n }
+            let bits = std.f64.to_bits(norm)
+            (bits ^ (bits >> 30)) * 0xbf58476d1ce4e5b9u64
+        },
+        .Str(id) => (id.to_u64() + 0x517cc1b727220a95u64) * 0x9e3779b97f4a7c15u64,
+        .Table(id) => (id.to_u64() + 0x2545f4914f6cdd1du64) * 0xbf58476d1ce4e5b9u64,
+        .Closure(id) => (id.to_u64() + 0x94d049bb133111ebu64) * 0x9e3779b97f4a7c15u64,
+        .Native(id) => (id.to_u64() + 0xd1b54a32d192ed03u64) * 0xbf58476d1ce4e5b9u64,
+        .NullMarker => 0x7f4a7c159e3779b9u64,
+    }
+}
+
+priv fn lua_tbl_idx_add(mut idx_map: Map<u64, Vec<u32>>, k: LuaVal, pos: u32) {
+    let h = lua_val_hash(k)
+    let bi_opt: Option<u64> = try { .Some(idx_map.index_of(h)?) } catch { std.NotFound {} => .None }
+    match bi_opt {
+        .Some(bi) => {
+            let vals = idx_map.values_view_mut()
+            vals[bi].push(pos)
+        },
+        .None => {
+            idx_map.insert(h, [pos])
+        },
+    }
+}
+
+priv fn lua_tbl_idx_remove(mut idx_map: Map<u64, Vec<u32>>, k: LuaVal, pos: u32) {
+    let h = lua_val_hash(k)
+    let bi_opt: Option<u64> = try { .Some(idx_map.index_of(h)?) } catch { std.NotFound {} => .None }
+    let .Some(bi) = bi_opt else { return }
+    let empty = false
+    {
+        let vals = idx_map.values_view_mut()
+        let keep: u64 = 0
+        for i in 0..vals[bi].len() {
+            if vals[bi][i] != pos {
+                if keep != i { vals[bi][keep] = vals[bi][i] }
+                keep += 1
+            }
+        }
+        vals[bi].truncate(keep)
+        empty = vals[bi].is_empty()
+    }
+    if empty {
+        let _ = idx_map.remove(h)
+    }
+}
+
+priv fn lua_tbl_idx_replace(mut idx_map: Map<u64, Vec<u32>>, k: LuaVal, old_pos: u32, new_pos: u32) {
+    let h = lua_val_hash(k)
+    let bi_opt: Option<u64> = try { .Some(idx_map.index_of(h)?) } catch { std.NotFound {} => .None }
+    let .Some(bi) = bi_opt else { return }
+    let vals = idx_map.values_view_mut()
+    for i in 0..vals[bi].len() {
+        if vals[bi][i] == old_pos {
+            vals[bi][i] = new_pos
+            return
+        }
+    }
+}
+
+priv fn lua_tbl_find_hash(vm: LuaVm, t: LuaTable, key: LuaVal) -> i64 {
+    if t.hash_indexed {
+        let h = lua_val_hash(key)
+        let bi_opt: Option<u64> = try { .Some(t.hash_idx.index_of(h)?) } catch { std.NotFound {} => .None }
+        let .Some(bi) = bi_opt else { return -1 }
+        for pos in t.hash_idx.values_view()[bi] {
+            let pu = pos.to_u64()
+            if pu < t.hash.len() && lua_val_eq(vm, t.hash[pu].key, key) {
+                return pu.to_i64()
+            }
+        }
+        return -1
+    }
+    for hi in 0..t.hash.len() {
+        if lua_val_eq(vm, t.hash[hi].key, key) { return hi.to_i64() }
+    }
+    -1
+}
+
+priv fn lua_tbl_hash_swap_remove(mut t: LuaTable, hi: u64) {
+    let last = t.hash.len() - 1
+    let rem_key = t.hash[hi].key
+    if t.hash_indexed {
+        lua_tbl_idx_remove(mut t.hash_idx, rem_key, hi.to_u32())
+    }
+    if hi != last {
+        let moved_key = t.hash[last].key
+        t.hash.swap(hi, last)
+        if t.hash_indexed {
+            lua_tbl_idx_replace(mut t.hash_idx, moved_key, last.to_u32(), hi.to_u32())
+        }
+    }
+    t.hash.truncate(last)
+}
+
+priv fn lua_table_get(vm: LuaVm, tid: u32, key: LuaVal) -> LuaVal {
+    if tid.to_u64() >= vm.tables.len() || key is .Nil { return .Nil }
+    let t = vm.tables[tid.to_u64()]
+    if lua_array_idx(key) is .Some(ai) {
+        if ai >= 1 && ai <= t.arr.len() {
+            return t.arr[ai - 1]
+        }
+    }
+    let hi = lua_tbl_find_hash(vm, t, key)
+    if hi >= 0 { t.hash[hi.to_u64()].val } else { .Nil }
+}
+
+priv fn lua_table_set(mut vm: LuaVm, tid: u32, key: LuaVal, val: LuaVal) fails { LuaError } {
+    if key is .Nil { fail LuaError { message: "table index is nil" } }
+    if key is .Num(n) && std.f64.is_nan(n) { fail LuaError { message: "table index is NaN" } }
+    let tu = tid.to_u64()
+    if lua_array_idx(key) is .Some(ai) {
+        if ai >= 1 && ai <= vm.tables[tu].arr.len() {
+            vm.tables[tu].arr[ai - 1] = val
+            return
+        }
+        if ai == vm.tables[tu].arr.len() + 1 && !(val is .Nil) {
+            vm.tables[tu].arr.push(val)
+            // Absorb contiguous hash keys.
+            while true {
+                let next_k = LuaVal.Num((vm.tables[tu].arr.len() + 1).to_f64())
+                let hit = lua_tbl_find_hash(vm, vm.tables[tu], next_k)
+                if hit < 0 { break }
+                let hu = hit.to_u64()
+                let absorbed = vm.tables[tu].hash[hu].val
+                lua_tbl_hash_swap_remove(mut vm.tables[tu], hu)
+                if absorbed is .Nil { break }
+                vm.tables[tu].arr.push(absorbed)
+            }
+            return
+        }
+    }
+    let hi = lua_tbl_find_hash(vm, vm.tables[tu], key)
+    if hi >= 0 {
+        let hu = hi.to_u64()
+        if val is .Nil {
+            lua_tbl_hash_swap_remove(mut vm.tables[tu], hu)
+        } else {
+            vm.tables[tu].hash[hu].val = val
+        }
+        return
+    }
+    if !(val is .Nil) {
+        let new_pos = vm.tables[tu].hash.len().to_u32()
+        vm.tables[tu].hash.push(LuaKV { key, val })
+        if vm.tables[tu].hash_indexed {
+            lua_tbl_idx_add(mut vm.tables[tu].hash_idx, key, new_pos)
+        } else if vm.tables[tu].hash.len() > 16 {
+            vm.tables[tu].hash_indexed = true
+            for i in 0..vm.tables[tu].hash.len() {
+                let ek = vm.tables[tu].hash[i].key
+                lua_tbl_idx_add(mut vm.tables[tu].hash_idx, ek, i.to_u32())
+            }
+        }
+    }
+}
+
+priv fn lua_table_len(vm: LuaVm, tid: u32) -> u64 {
+    let arr = vm.tables[tid.to_u64()].arr
+    let n = arr.len()
+    while n > 0 && arr[n - 1] is .Nil {
+        n -= 1
+    }
+    n
+}
+
+priv fn lua_table_next(vm: LuaVm, tid: u32, key: LuaVal) -> Option<(LuaVal, LuaVal)> {
+    let t = vm.tables[tid.to_u64()]
+    let start_arr: u64 = 0
+    let in_hash = false
+    let start_hash: u64 = 0
+    if !(key is .Nil) {
+        if lua_array_idx(key) is .Some(ai) && ai >= 1 && ai <= t.arr.len() {
+            start_arr = ai
+        } else {
+            in_hash = true
+            let found = lua_tbl_find_hash(vm, t, key)
+            if found < 0 { return .None }
+            start_hash = found.to_u64() + 1
+        }
+    }
+    if !in_hash {
+        for i in start_arr..t.arr.len() {
+            if !(t.arr[i] is .Nil) {
+                return .Some((LuaVal.Num((i + 1).to_f64()), t.arr[i]))
+            }
+        }
+    }
+    for hi in start_hash..t.hash.len() {
+        if !(t.hash[hi].val is .Nil) {
+            return .Some((t.hash[hi].key, t.hash[hi].val))
+        }
+    }
+    .None
+}
+
+priv fn lua_num_to_str(n: f64) -> str {
+    if std.f64.is_nan(n) { return "nan" }
+    if !std.f64.is_finite(n) { return if n < 0.0 { "-inf" } else { "inf" } }
+    if n == 0.0 { return "0" }
+    if n >= -9007199254740992.0 && n <= 9007199254740992.0 {
+        let i = n.to_i64()
+        if i.to_f64() == n { return "$i" }
+    }
+    format_zscore(n)
+}
+
+priv fn lua_to_number(vm: LuaVm, v: LuaVal) -> Option<f64> {
+    match v {
+        .Num(n) => .Some(n),
+        .Str(sid) => {
+            let s = vm.strings[sid.to_u64()]
+            let a: u64 = 0
+            let b = s.len()
+            while a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\n' || s[a] == '\r') { a += 1 }
+            while b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\n' || s[b - 1] == '\r') { b -= 1 }
+            if a == b { return .None }
+            let trimmed = s[a..b]
+            if trimmed.len() >= 2 && trimmed[0] == '0' && (trimmed[1] == 'x' || trimmed[1] == 'X') {
+                return lua_parse_hex(trimmed[2..trimmed.len()])
+            }
+            try { .Some(parse_redis_f64(trimmed)?) } catch { InvalidFloat {} => .None }
+        },
+        _ => .None,
+    }
+}
+
+priv fn lua_parse_hex(s: [u8]) -> Option<f64> {
+    if s.is_empty() { return .None }
+    let acc: u64 = 0u64
+    for ch in s {
+        let d: u64 = if ch >= '0' && ch <= '9' { (ch - '0').to_u64() }
+            else if ch >= 'a' && ch <= 'f' { (ch - 'a').to_u64() + 10 }
+            else if ch >= 'A' && ch <= 'F' { (ch - 'A').to_u64() + 10 }
+            else { return .None }
+        acc = (acc << 4) | d
+    }
+    .Some(acc.to_f64())
+}
+
+priv fn lua_to_string_bytes(vm: LuaVm, v: LuaVal) -> Vec<u8> {
+    match v {
+        .Nil | .NullMarker => { let b: [u8] = "nil"; b.to_vec() },
+        .Bool(true) => { let b: [u8] = "true"; b.to_vec() },
+        .Bool(false) => { let b: [u8] = "false"; b.to_vec() },
+        .Num(n) => { let s = lua_num_to_str(n); let b: [u8] = s; b.to_vec() },
+        .Str(sid) => vm.strings[sid.to_u64()].clone(),
+        .Table(tid) => { let s = "table:$tid"; let b: [u8] = s; b.to_vec() },
+        .Closure(cid) => { let s = "function:$cid"; let b: [u8] = s; b.to_vec() },
+        .Native(nid) => { let s = "function:n$nid"; let b: [u8] = s; b.to_vec() },
+    }
+}
+
+priv fn lua_type_name(v: LuaVal) -> str {
+    match v {
+        .Nil | .NullMarker => "nil",
+        .Bool(_) => "boolean",
+        .Num(_) => "number",
+        .Str(_) => "string",
+        .Table(_) => "table",
+        .Closure(_) | .Native(_) => "function",
+    }
+}
+
+// Lexer.
+@derive(Copy)
+priv enum TokKind {
+    Eof,
+    Name,
+    Num,
+    Str,
+    And, Break, Do, Else, ElseIf, End, False, For, Function, If, In, Local, Nil, Not, Or, Repeat, Return, Then, True, Until, While,
+    Plus, Minus, Star, Slash, Percent, Caret, Hash,
+    EqEq, TildeEq, LtEq, GtEq, Lt, Gt, Eq,
+    LParen, RParen, LBrace, RBrace, LBracket, RBracket,
+    Semi, Colon, Comma, Dot, DotDot, Dots,
+}
+
+priv struct Tok {
+    kind: TokKind,
+    text: Vec<u8> = [],
+    num: f64 = 0.0,
+}
+
+priv struct Lexer {
+    src: Vec<u8>,
+    pos: u64 = 0,
+    line: u64 = 1,
+}
+
+priv fn is_ident_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+priv fn is_ident_char(c: u8) -> bool {
+    is_ident_start(c) || (c >= '0' && c <= '9')
+}
+
+priv fn lex_keyword(b: [u8]) -> Option<TokKind> {
+    if std.bytes.eq(b, "and") { .Some(.And) }
+    else if std.bytes.eq(b, "break") { .Some(.Break) }
+    else if std.bytes.eq(b, "do") { .Some(.Do) }
+    else if std.bytes.eq(b, "else") { .Some(.Else) }
+    else if std.bytes.eq(b, "elseif") { .Some(.ElseIf) }
+    else if std.bytes.eq(b, "end") { .Some(.End) }
+    else if std.bytes.eq(b, "false") { .Some(.False) }
+    else if std.bytes.eq(b, "for") { .Some(.For) }
+    else if std.bytes.eq(b, "function") { .Some(.Function) }
+    else if std.bytes.eq(b, "if") { .Some(.If) }
+    else if std.bytes.eq(b, "in") { .Some(.In) }
+    else if std.bytes.eq(b, "local") { .Some(.Local) }
+    else if std.bytes.eq(b, "nil") { .Some(.Nil) }
+    else if std.bytes.eq(b, "not") { .Some(.Not) }
+    else if std.bytes.eq(b, "or") { .Some(.Or) }
+    else if std.bytes.eq(b, "repeat") { .Some(.Repeat) }
+    else if std.bytes.eq(b, "return") { .Some(.Return) }
+    else if std.bytes.eq(b, "then") { .Some(.Then) }
+    else if std.bytes.eq(b, "true") { .Some(.True) }
+    else if std.bytes.eq(b, "until") { .Some(.Until) }
+    else if std.bytes.eq(b, "while") { .Some(.While) }
+    else { .None }
+}
+
+priv fn lex_long_bracket_eq(src: [u8], pos: u64) -> Option<u64> {
+    if pos >= src.len() || src[pos] != '[' { return .None }
+    let p = pos + 1
+    let eqs: u64 = 0
+    while p < src.len() && src[p] == '=' { eqs += 1; p += 1 }
+    if p < src.len() && src[p] == '[' { .Some(eqs) } else { .None }
+}
+
+priv fn lex_read_long_string(mut lex: Lexer, eqs: u64) -> Vec<u8> fails { LuaError } {
+    lex.pos += 2 + eqs
+    if lex.pos < lex.src.len() && lex.src[lex.pos] == '\n' {
+        lex.pos += 1
+        lex.line += 1
+    } else if lex.pos + 1 < lex.src.len() && lex.src[lex.pos] == '\r' && lex.src[lex.pos + 1] == '\n' {
+        lex.pos += 2
+        lex.line += 1
+    }
+    let out: Vec<u8> = []
+    while lex.pos < lex.src.len() {
+        let c = lex.src[lex.pos]
+        if c == ']' {
+            let p = lex.pos + 1
+            let matched: u64 = 0
+            while matched < eqs && p < lex.src.len() && lex.src[p] == '=' { matched += 1; p += 1 }
+            if matched == eqs && p < lex.src.len() && lex.src[p] == ']' {
+                lex.pos = p + 1
+                return out
+            }
+        }
+        if c == '\n' { lex.line += 1 }
+        out.push(c)
+        lex.pos += 1
+    }
+    fail LuaError { message: "unfinished long string" }
+}
+
+priv fn lex_skip_ws(mut lex: Lexer) fails { LuaError } {
+    while lex.pos < lex.src.len() {
+        let c = lex.src[lex.pos]
+        if c == ' ' || c == '\t' || c == '\r' || c == 12u8 || c == 11u8 {
+            lex.pos += 1
+        } else if c == '\n' {
+            lex.line += 1
+            lex.pos += 1
+        } else if c == '-' && lex.pos + 1 < lex.src.len() && lex.src[lex.pos + 1] == '-' {
+            lex.pos += 2
+            if lex_long_bracket_eq(lex.src, lex.pos) is .Some(eqs) {
+                let _ = lex_read_long_string(mut lex, eqs)?
+            } else {
+                while lex.pos < lex.src.len() && lex.src[lex.pos] != '\n' { lex.pos += 1 }
+            }
+        } else {
+            break
+        }
+    }
+}
+
+priv fn lex_next(mut lex: Lexer) -> Tok fails { LuaError } {
+    lex_skip_ws(mut lex)?
+    if lex.pos >= lex.src.len() { return Tok { kind: .Eof } }
+    let c = lex.src[lex.pos]
+    if is_ident_start(c) {
+        let st = lex.pos
+        while lex.pos < lex.src.len() && is_ident_char(lex.src[lex.pos]) { lex.pos += 1 }
+        let word = lex.src[st..lex.pos]
+        match lex_keyword(word) {
+            .Some(k) => Tok { kind: k },
+            .None => Tok { kind: .Name, text: word.to_vec() },
+        }
+    } else if (c >= '0' && c <= '9') || (c == '.' && lex.pos + 1 < lex.src.len() && lex.src[lex.pos + 1] >= '0' && lex.src[lex.pos + 1] <= '9') {
+        let st = lex.pos
+        if c == '0' && lex.pos + 1 < lex.src.len() && (lex.src[lex.pos + 1] == 'x' || lex.src[lex.pos + 1] == 'X') {
+            lex.pos += 2
+            while lex.pos < lex.src.len() {
+                let ch = lex.src[lex.pos]
+                if (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F') { lex.pos += 1 } else { break }
+            }
+            let .Some(nv) = lua_parse_hex(lex.src[st + 2..lex.pos]) else { fail LuaError { message: "malformed hex number" } }
+            return Tok { kind: .Num, num: nv }
+        }
+        while lex.pos < lex.src.len() && lex.src[lex.pos] >= '0' && lex.src[lex.pos] <= '9' { lex.pos += 1 }
+        if lex.pos < lex.src.len() && lex.src[lex.pos] == '.' && !(lex.pos + 1 < lex.src.len() && lex.src[lex.pos + 1] == '.') {
+            lex.pos += 1
+            while lex.pos < lex.src.len() && lex.src[lex.pos] >= '0' && lex.src[lex.pos] <= '9' { lex.pos += 1 }
+        }
+        if lex.pos < lex.src.len() && (lex.src[lex.pos] == 'e' || lex.src[lex.pos] == 'E') {
+            lex.pos += 1
+            if lex.pos < lex.src.len() && (lex.src[lex.pos] == '+' || lex.src[lex.pos] == '-') { lex.pos += 1 }
+            while lex.pos < lex.src.len() && lex.src[lex.pos] >= '0' && lex.src[lex.pos] <= '9' { lex.pos += 1 }
+        }
+        let nv = try { parse_redis_f64(lex.src[st..lex.pos])? } catch { InvalidFloat {} => fail LuaError { message: "malformed number" } }
+        Tok { kind: .Num, num: nv }
+    } else if c == '"' || c == '\'' {
+        let q = c
+        lex.pos += 1
+        let out: Vec<u8> = []
+        while lex.pos < lex.src.len() {
+            let ch = lex.src[lex.pos]
+            if ch == q { lex.pos += 1; return Tok { kind: .Str, text: move out } }
+            if ch == '\n' { fail LuaError { message: "unfinished string" } }
+            if ch == '\\' {
+                lex.pos += 1
+                if lex.pos >= lex.src.len() { fail LuaError { message: "unfinished escape" } }
+                let e = lex.src[lex.pos]
+                lex.pos += 1
+                if e == 'n' { out.push('\n') }
+                else if e == 'r' { out.push('\r') }
+                else if e == 't' { out.push('\t') }
+                else if e == 'a' { out.push(7u8) }
+                else if e == 'b' { out.push(8u8) }
+                else if e == 'f' { out.push(12u8) }
+                else if e == 'v' { out.push(11u8) }
+                else if e == '\\' { out.push('\\') }
+                else if e == '"' { out.push('"') }
+                else if e == '\'' { out.push('\'') }
+                else if e == '\n' { lex.line += 1; out.push('\n') }
+                else if e >= '0' && e <= '9' {
+                    let val: u64 = (e - '0').to_u64()
+                    let digits: u64 = 1
+                    while digits < 3 && lex.pos < lex.src.len() && lex.src[lex.pos] >= '0' && lex.src[lex.pos] <= '9' {
+                        val = val * 10 + (lex.src[lex.pos] - '0').to_u64()
+                        lex.pos += 1
+                        digits += 1
+                    }
+                    if val > 255 { fail LuaError { message: "decimal escape too large" } }
+                    out.push(val.to_u8())
+                } else {
+                    out.push(e)
+                }
+            } else {
+                out.push(ch)
+                lex.pos += 1
+            }
+        }
+        fail LuaError { message: "unfinished string" }
+    } else if c == '[' {
+        if lex_long_bracket_eq(lex.src, lex.pos) is .Some(eqs) {
+            return Tok { kind: .Str, text: lex_read_long_string(mut lex, eqs)? }
+        }
+        lex.pos += 1
+        Tok { kind: .LBracket }
+    } else if c == '=' {
+        lex.pos += 1
+        if lex.pos < lex.src.len() && lex.src[lex.pos] == '=' { lex.pos += 1; Tok { kind: .EqEq } } else { Tok { kind: .Eq } }
+    } else if c == '~' && lex.pos + 1 < lex.src.len() && lex.src[lex.pos + 1] == '=' {
+        lex.pos += 2; Tok { kind: .TildeEq }
+    } else if c == '<' {
+        lex.pos += 1
+        if lex.pos < lex.src.len() && lex.src[lex.pos] == '=' { lex.pos += 1; Tok { kind: .LtEq } } else { Tok { kind: .Lt } }
+    } else if c == '>' {
+        lex.pos += 1
+        if lex.pos < lex.src.len() && lex.src[lex.pos] == '=' { lex.pos += 1; Tok { kind: .GtEq } } else { Tok { kind: .Gt } }
+    } else if c == '.' {
+        if lex.pos + 2 < lex.src.len() && lex.src[lex.pos + 1] == '.' && lex.src[lex.pos + 2] == '.' {
+            lex.pos += 3; Tok { kind: .Dots }
+        } else if lex.pos + 1 < lex.src.len() && lex.src[lex.pos + 1] == '.' {
+            lex.pos += 2; Tok { kind: .DotDot }
+        } else {
+            lex.pos += 1; Tok { kind: .Dot }
+        }
+    } else {
+        lex.pos += 1
+        if c == '+' { Tok { kind: .Plus } }
+        else if c == '-' { Tok { kind: .Minus } }
+        else if c == '*' { Tok { kind: .Star } }
+        else if c == '/' { Tok { kind: .Slash } }
+        else if c == '%' { Tok { kind: .Percent } }
+        else if c == '^' { Tok { kind: .Caret } }
+        else if c == '#' { Tok { kind: .Hash } }
+        else if c == '(' { Tok { kind: .LParen } }
+        else if c == ')' { Tok { kind: .RParen } }
+        else if c == '{' { Tok { kind: .LBrace } }
+        else if c == '}' { Tok { kind: .RBrace } }
+        else if c == ']' { Tok { kind: .RBracket } }
+        else if c == ';' { Tok { kind: .Semi } }
+        else if c == ':' { Tok { kind: .Colon } }
+        else if c == ',' { Tok { kind: .Comma } }
+        else { fail LuaError { message: "unexpected character in Lua script" } }
+    }
+}
+
+// Compiler.
+priv struct LocalVar {
+    name: Vec<u8>,
+    slot: u16,
+    depth: u32,
+}
+
+priv struct LoopBreak {
+    depth: u32,
+    patches: Vec<u64> = [],
+}
+
+priv struct FuncCtx {
+    proto_id: u32,
+    locals: Vec<LocalVar> = [],
+    scope_depth: u32 = 0u32,
+    next_slot: u16 = 0u16,
+    max_slots: u16 = 0u16,
+    loops: Vec<LoopBreak> = [],
+}
+
+priv struct Parser {
+    lex: Lexer,
+    cur: Tok = Tok { kind: .Eof },
+    protos: Vec<LuaProto> = [],
+    ctxs: Vec<FuncCtx> = [],
+    depth: u64 = 0,
+}
+
+priv fn p_advance(mut p: Parser) -> Tok fails { LuaError } {
+    let prev = std.mem.replace(mut p.cur, lex_next(mut p.lex)?)
+    prev
+}
+
+priv fn lua_cmp_bytes(a: [u8], b: [u8]) -> i64 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        if a[i] != b[i] { return if a[i] < b[i] { -1 } else { 1 } }
+    }
+    if a.len() < b.len() { -1 } else if a.len() > b.len() { 1 } else { 0 }
+}
+
+priv fn tok_tag(k: TokKind) -> u8 {
+    match k {
+        .Eof => 0u8, .Name => 1u8, .Num => 2u8, .Str => 3u8,
+        .And => 4u8, .Break => 5u8, .Do => 6u8, .Else => 7u8, .ElseIf => 8u8, .End => 9u8,
+        .False => 10u8, .For => 11u8, .Function => 12u8, .If => 13u8, .In => 14u8,
+        .Local => 15u8, .Nil => 16u8, .Not => 17u8, .Or => 18u8, .Repeat => 19u8,
+        .Return => 20u8, .Then => 21u8, .True => 22u8, .Until => 23u8, .While => 24u8,
+        .Plus => 25u8, .Minus => 26u8, .Star => 27u8, .Slash => 28u8, .Percent => 29u8,
+        .Caret => 30u8, .Hash => 31u8, .EqEq => 32u8, .TildeEq => 33u8, .LtEq => 34u8,
+        .GtEq => 35u8, .Lt => 36u8, .Gt => 37u8, .Eq => 38u8, .LParen => 39u8,
+        .RParen => 40u8, .LBrace => 41u8, .RBrace => 42u8, .LBracket => 43u8,
+        .RBracket => 44u8, .Semi => 45u8, .Colon => 46u8, .Comma => 47u8,
+        .Dot => 48u8, .DotDot => 49u8, .Dots => 50u8,
+    }
+}
+
+priv fn p_check(p: Parser, k: TokKind) -> bool {
+    tok_tag(p.cur.kind) == tok_tag(k)
+}
+
+priv fn p_expect(mut p: Parser, k: TokKind, msg: str) -> Tok fails { LuaError } {
+    if !p_check(p, k) { fail LuaError { message: msg.clone() } }
+    p_advance(mut p)?
+}
+
+priv fn p_match(mut p: Parser, k: TokKind) -> bool fails { LuaError } {
+    if p_check(p, k) {
+        let _ = p_advance(mut p)?
+        true
+    } else {
+        false
+    }
+}
+
+priv fn p_cur_pid(p: Parser) -> u64 {
+    p.ctxs[p.ctxs.len() - 1].proto_id.to_u64()
+}
+
+priv fn p_emit(mut p: Parser, op: LuaOp) -> u64 {
+    let pid = p_cur_pid(p)
+    let idx = p.protos[pid].code.len()
+    p.protos[pid].code.push(op)
+    idx
+}
+
+priv fn p_patch_jump(mut p: Parser, at: u64) {
+    let pid = p_cur_pid(p)
+    let cur = p.protos[pid].code.len()
+    let rel = (cur.to_i64() - at.to_i64() - 1).to_i32()
+    match p.protos[pid].code[at] {
+        .Jump(_) => { p.protos[pid].code[at] = .Jump(rel) },
+        .JumpIfFalse(_) => { p.protos[pid].code[at] = .JumpIfFalse(rel) },
+        .JumpIfTrue(_) => { p.protos[pid].code[at] = .JumpIfTrue(rel) },
+        .JumpIfFalseKeep(_) => { p.protos[pid].code[at] = .JumpIfFalseKeep(rel) },
+        .JumpIfTrueKeep(_) => { p.protos[pid].code[at] = .JumpIfTrueKeep(rel) },
+        _ => (),
+    }
+}
+
+priv fn p_add_str(mut p: Parser, s: [u8]) -> u32 {
+    let pid = p_cur_pid(p)
+    for i in 0..p.protos[pid].strs.len() {
+        if std.bytes.eq(p.protos[pid].strs[i], s) { return i.to_u32() }
+    }
+    let id = p.protos[pid].strs.len().to_u32()
+    p.protos[pid].strs.push(s.to_vec())
+    id
+}
+
+priv fn p_add_num(mut p: Parser, n: f64) -> u32 {
+    let pid = p_cur_pid(p)
+    for i in 0..p.protos[pid].nums.len() {
+        if std.f64.to_bits(p.protos[pid].nums[i]) == std.f64.to_bits(n) { return i.to_u32() }
+    }
+    let id = p.protos[pid].nums.len().to_u32()
+    p.protos[pid].nums.push(n)
+    id
+}
+
+priv fn p_alloc_local(mut p: Parser, name: [u8]) -> u16 fails { LuaError } {
+    let ci = p.ctxs.len() - 1
+    let slot = p.ctxs[ci].next_slot
+    if slot.to_u64() >= LUA_MAX_LOCALS {
+        fail LuaError { message: "too many local variables" }
+    }
+    p.ctxs[ci].next_slot = slot + 1u16
+    if p.ctxs[ci].next_slot > p.ctxs[ci].max_slots {
+        p.ctxs[ci].max_slots = p.ctxs[ci].next_slot
+    }
+    let pid = p.ctxs[ci].proto_id.to_u64()
+    while p.protos[pid].captured.len() < p.ctxs[ci].max_slots.to_u64() {
+        p.protos[pid].captured.push(false)
+    }
+    let depth = p.ctxs[ci].scope_depth
+    p.ctxs[ci].locals.push(LocalVar { name: name.to_vec(), slot, depth })
+    slot
+}
+
+priv fn p_find_local_in(ctx: FuncCtx, name: [u8]) -> Option<u16> {
+    let i = ctx.locals.len()
+    while i > 0 {
+        i -= 1
+        if std.bytes.eq(ctx.locals[i].name, name) { return .Some(ctx.locals[i].slot) }
+    }
+    .None
+}
+
+priv fn p_add_upval(mut p: Parser, ctx_idx: u64, is_local: bool, idx: u16) -> u16 {
+    let pid = p.ctxs[ctx_idx].proto_id.to_u64()
+    for i in 0..p.protos[pid].upval_descs.len() {
+        let d = p.protos[pid].upval_descs[i]
+        if d.is_local == is_local && d.idx == idx { return i.to_u16() }
+    }
+    let u = p.protos[pid].upval_descs.len().to_u16()
+    p.protos[pid].upval_descs.push(LuaUpvalDesc { is_local, idx })
+    u
+}
+
+priv fn p_resolve_upval(mut p: Parser, ctx_idx: u64, name: [u8]) -> Option<u16> {
+    if ctx_idx == 0 { return .None }
+    let parent = ctx_idx - 1
+    if p_find_local_in(p.ctxs[parent], name) is .Some(slot) {
+        let ppid = p.ctxs[parent].proto_id.to_u64()
+        p.protos[ppid].captured[slot.to_u64()] = true
+        return .Some(p_add_upval(mut p, ctx_idx, true, slot))
+    }
+    if p_resolve_upval(mut p, parent, name) is .Some(uv) {
+        return .Some(p_add_upval(mut p, ctx_idx, false, uv))
+    }
+    .None
+}
+
+priv fn p_enter_scope(mut p: Parser) {
+    let ci = p.ctxs.len() - 1
+    p.ctxs[ci].scope_depth += 1u32
+}
+
+priv fn p_leave_scope(mut p: Parser) {
+    let ci = p.ctxs.len() - 1
+    let d = p.ctxs[ci].scope_depth
+    while !p.ctxs[ci].locals.is_empty() && p.ctxs[ci].locals[p.ctxs[ci].locals.len() - 1].depth == d {
+        let last = p.ctxs[ci].locals.len() - 1
+        p.ctxs[ci].locals.truncate(last)
+    }
+    p.ctxs[ci].scope_depth = d - 1u32
+}
+
+priv fn p_is_block_end(k: TokKind) -> bool {
+    k is .Eof || k is .End || k is .Else || k is .ElseIf || k is .Until
+}
+
+priv fn p_is_multi_expr(op: LuaOp) -> bool {
+    match op {
+        .Call(_, w) => w == -1i16,
+        .CallLast(_, w) => w == -1i16,
+        .LoadVararg(w) => w == -1i16,
+        _ => false,
+    }
+}
+
+priv fn p_last_op_is_multi(p: Parser) -> bool {
+    let pid = p_cur_pid(p)
+    let len = p.protos[pid].code.len()
+    if len == 0 { return false }
+    p_is_multi_expr(p.protos[pid].code[len - 1])
+}
+
+priv fn p_force_single(mut p: Parser) {
+    let pid = p_cur_pid(p)
+    let len = p.protos[pid].code.len()
+    if len == 0 { return }
+    match p.protos[pid].code[len - 1] {
+        .Call(a, -1i16) => { p.protos[pid].code[len - 1] = .Call(a, 1i16) },
+        .CallLast(a, -1i16) => { p.protos[pid].code[len - 1] = .CallLast(a, 1i16) },
+        .LoadVararg(-1i16) => { p.protos[pid].code[len - 1] = .LoadVararg(1i16) },
+        _ => (),
+    }
+}
+
+priv fn p_binop_prec(k: TokKind) -> (i64, i64) {
+    match k {
+        .Or => (1, 1),
+        .And => (2, 2),
+        .Lt | .Gt | .LtEq | .GtEq | .TildeEq | .EqEq => (3, 3),
+        .DotDot => (5, 4),
+        .Plus | .Minus => (6, 6),
+        .Star | .Slash | .Percent => (7, 7),
+        .Caret => (10, 9),
+        _ => (0, 0),
+    }
+}
+
+@derive(Copy)
+priv enum AssignTarget {
+    Local(u16),
+    Upval(u16),
+    Global(u32),
+    Table,
+}
+
+priv fn p_parse_function_body(mut p: Parser, implicit_self: bool) -> u32 fails { LuaError } {
+    p.depth += 1
+    if p.depth > LUA_MAX_PARSE_DEPTH { fail LuaError { message: "nesting depth limit exceeded" } }
+    let child_pid = p.protos.len().to_u32()
+    p.protos.push(LuaProto {})
+    p.ctxs.push(FuncCtx { proto_id: child_pid })
+    let _ = p_expect(mut p, .LParen, "expected '('")?
+    if implicit_self {
+        let _ = p_alloc_local(mut p, "self")?
+        p.protos[child_pid.to_u64()].nparams += 1u16
+    }
+    if !p_check(p, .RParen) {
+        while true {
+            if p_match(mut p, .Dots)? {
+                p.protos[child_pid.to_u64()].is_vararg = true
+                break
+            }
+            let nt = p_expect(mut p, .Name, "expected parameter name")?
+            let _ = p_alloc_local(mut p, nt.text)?
+            p.protos[child_pid.to_u64()].nparams += 1u16
+            if !p_match(mut p, .Comma)? { break }
+        }
+    }
+    let _ = p_expect(mut p, .RParen, "expected ')'")?
+    p_parse_block(mut p)?
+    let _ = p_expect(mut p, .End, "expected 'end'")?
+    let _ = p_emit(mut p, .Return(0u16))
+    let max_s = p.ctxs[p.ctxs.len() - 1].max_slots
+    p.protos[child_pid.to_u64()].nlocals = max_s
+    let last_c = p.ctxs.len() - 1
+    p.ctxs.truncate(last_c)
+    p.depth -= 1
+    child_pid
+}
+
+priv fn p_parse_table_ctor(mut p: Parser) fails { LuaError } {
+    let _ = p_expect(mut p, .LBrace, "expected '{'")?
+    let _ = p_emit(mut p, .NewTable)
+    let arr_idx: u32 = 1u32
+    while !p_check(p, .RBrace) {
+        if p_match(mut p, .LBracket)? {
+            p_parse_expr(mut p, 0, false)?
+            let _ = p_expect(mut p, .RBracket, "expected ']'")?
+            let _ = p_expect(mut p, .Eq, "expected '='")?
+            p_parse_expr(mut p, 0, false)?
+            let _ = p_emit(mut p, .SetTableKeep)
+        } else {
+            let saved_lex = p.lex.pos
+            let saved_line = p.lex.line
+            let saved_cur = Tok { kind: p.cur.kind, text: p.cur.text.clone(), num: p.cur.num }
+            let is_named = false
+            if p_check(p, .Name) {
+                let name_tok = p_advance(mut p)?
+                if p_match(mut p, .Eq)? {
+                    is_named = true
+                    let sid = p_add_str(mut p, name_tok.text)
+                    let _ = p_emit(mut p, .PushStr(sid))
+                    p_parse_expr(mut p, 0, false)?
+                    let _ = p_emit(mut p, .SetTableKeep)
+                } else {
+                    p.lex.pos = saved_lex
+                    p.lex.line = saved_line
+                    p.cur = move saved_cur
+                }
+            }
+            if !is_named {
+                p_parse_expr(mut p, 0, true)?
+                let is_tail = !p_check(p, .Comma) && !p_check(p, .Semi)
+                if is_tail && p_last_op_is_multi(p) {
+                    let _ = p_emit(mut p, .SetArrayLast(arr_idx))
+                } else {
+                    p_force_single(mut p)
+                    let _ = p_emit(mut p, .SetArray(arr_idx))
+                    arr_idx += 1u32
+                }
+            }
+        }
+        if !p_match(mut p, .Comma)? && !p_match(mut p, .Semi)? { break }
+    }
+    let _ = p_expect(mut p, .RBrace, "expected '}'")?
+}
+
+priv fn p_parse_call_args(mut p: Parser, extra_first: bool, want_multi: bool) fails { LuaError } {
+    let want: i16 = if want_multi { -1i16 } else { 1i16 }
+    if p_check(p, .Str) {
+        let st = p_advance(mut p)?
+        let sid = p_add_str(mut p, st.text)
+        let _ = p_emit(mut p, .PushStr(sid))
+        let argc: u16 = if extra_first { 2u16 } else { 1u16 }
+        let _ = p_emit(mut p, .Call(argc, want))
+        return
+    }
+    if p_check(p, .LBrace) {
+        p_parse_table_ctor(mut p)?
+        let argc: u16 = if extra_first { 2u16 } else { 1u16 }
+        let _ = p_emit(mut p, .Call(argc, want))
+        return
+    }
+    let _ = p_expect(mut p, .LParen, "expected function arguments")?
+    let argc: u16 = if extra_first { 1u16 } else { 0u16 }
+    let last_multi = false
+    if !p_check(p, .RParen) {
+        while true {
+            p_parse_expr(mut p, 0, true)?
+            if p_check(p, .Comma) {
+                p_force_single(mut p)
+                argc += 1u16
+                let _ = p_advance(mut p)?
+            } else {
+                if p_last_op_is_multi(p) {
+                    last_multi = true
+                } else {
+                    argc += 1u16
+                }
+                break
+            }
+        }
+    }
+    let _ = p_expect(mut p, .RParen, "expected ')'")?
+    if last_multi {
+        let _ = p_emit(mut p, .CallLast(argc, want))
+    } else {
+        let _ = p_emit(mut p, .Call(argc, want))
+    }
+}
+
+priv fn p_parse_suffixed(mut p: Parser, allow_multi: bool) fails { LuaError } {
+    let wrapped = false
+    if p_match(mut p, .LParen)? {
+        p_parse_expr(mut p, 0, false)?
+        let _ = p_expect(mut p, .RParen, "expected ')'")?
+        wrapped = true
+    } else if p_check(p, .Name) {
+        let nt = p_advance(mut p)?
+        let ci = p.ctxs.len() - 1
+        if p_find_local_in(p.ctxs[ci], nt.text) is .Some(slot) {
+            let _ = p_emit(mut p, .LoadLocal(slot))
+        } else if p_resolve_upval(mut p, ci, nt.text) is .Some(uv) {
+            let _ = p_emit(mut p, .LoadUpval(uv))
+        } else {
+            let sid = p_add_str(mut p, nt.text)
+            let _ = p_emit(mut p, .LoadGlobal(sid))
+        }
+    } else {
+        fail LuaError { message: "unexpected symbol in expression" }
+    }
+    let _ = wrapped
+    while true {
+        if p_match(mut p, .Dot)? {
+            let nt = p_expect(mut p, .Name, "expected field name")?
+            let sid = p_add_str(mut p, nt.text)
+            let _ = p_emit(mut p, .PushStr(sid))
+            let _ = p_emit(mut p, .GetTable)
+        } else if p_match(mut p, .LBracket)? {
+            p_parse_expr(mut p, 0, false)?
+            let _ = p_expect(mut p, .RBracket, "expected ']'")?
+            let _ = p_emit(mut p, .GetTable)
+        } else if p_match(mut p, .Colon)? {
+            let nt = p_expect(mut p, .Name, "expected method name")?
+            let sid = p_add_str(mut p, nt.text)
+            // Duplicate receiver into a hidden local slot so obj:m(args) evaluates obj once.
+            let tmp = p_alloc_local(mut p, "\0self")?
+            let _ = p_emit(mut p, .StoreLocal(tmp))
+            let _ = p_emit(mut p, .LoadLocal(tmp))
+            let _ = p_emit(mut p, .PushStr(sid))
+            let _ = p_emit(mut p, .GetTable)
+            let _ = p_emit(mut p, .LoadLocal(tmp))
+            let ci = p.ctxs.len() - 1
+            let last_l = p.ctxs[ci].locals.len() - 1
+            p.ctxs[ci].locals.truncate(last_l)
+            p_parse_call_args(mut p, true, allow_multi && !p_check(p, .Dot) && !p_check(p, .LBracket) && !p_check(p, .Colon) && !p_check(p, .LParen) && !p_check(p, .Str) && !p_check(p, .LBrace))?
+        } else if p_check(p, .LParen) || p_check(p, .Str) || p_check(p, .LBrace) {
+            p_parse_call_args(mut p, false, allow_multi)?
+        } else {
+            break
+        }
+    }
+    if !allow_multi {
+        p_force_single(mut p)
+    }
+}
+
+priv fn p_parse_simple_expr(mut p: Parser, allow_multi: bool) fails { LuaError } {
+    if p_match(mut p, .Nil)? {
+        let _ = p_emit(mut p, .PushNil)
+    } else if p_match(mut p, .True)? {
+        let _ = p_emit(mut p, .PushBool(true))
+    } else if p_match(mut p, .False)? {
+        let _ = p_emit(mut p, .PushBool(false))
+    } else if p_check(p, .Num) {
+        let nt = p_advance(mut p)?
+        let nid = p_add_num(mut p, nt.num)
+        let _ = p_emit(mut p, .PushNum(nid))
+    } else if p_check(p, .Str) {
+        let st = p_advance(mut p)?
+        let sid = p_add_str(mut p, st.text)
+        let _ = p_emit(mut p, .PushStr(sid))
+    } else if p_match(mut p, .Dots)? {
+        let _ = p_emit(mut p, .LoadVararg(if allow_multi { -1i16 } else { 1i16 }))
+    } else if p_match(mut p, .Function)? {
+        let child = p_parse_function_body(mut p, false)?
+        let _ = p_emit(mut p, .NewClosure(child))
+    } else if p_check(p, .LBrace) {
+        p_parse_table_ctor(mut p)?
+    } else {
+        p_parse_suffixed(mut p, allow_multi)?
+    }
+}
+
+priv fn p_parse_expr(mut p: Parser, min_prec: i64, allow_multi: bool) fails { LuaError } {
+    p.depth += 1
+    if p.depth > LUA_MAX_PARSE_DEPTH { fail LuaError { message: "expression nesting limit exceeded" } }
+    if p_match(mut p, .Minus)? {
+        p_parse_expr(mut p, 8, false)?
+        let _ = p_emit(mut p, .Neg)
+    } else if p_match(mut p, .Not)? {
+        p_parse_expr(mut p, 8, false)?
+        let _ = p_emit(mut p, .Not)
+    } else if p_match(mut p, .Hash)? {
+        p_parse_expr(mut p, 8, false)?
+        let _ = p_emit(mut p, .Len)
+    } else {
+        p_parse_simple_expr(mut p, allow_multi)?
+    }
+    while true {
+        let opk = p.cur.kind
+        let (lp, rp) = p_binop_prec(opk)
+        if lp == 0 || lp < min_prec { break }
+        p_force_single(mut p)
+        let _ = p_advance(mut p)?
+        if opk is .And {
+            let j = p_emit(mut p, .JumpIfFalseKeep(0))
+            let _ = p_emit(mut p, .Pop)
+            p_parse_expr(mut p, rp, false)?
+            p_patch_jump(mut p, j)
+        } else if opk is .Or {
+            let j = p_emit(mut p, .JumpIfTrueKeep(0))
+            let _ = p_emit(mut p, .Pop)
+            p_parse_expr(mut p, rp, false)?
+            p_patch_jump(mut p, j)
+        } else {
+            p_parse_expr(mut p, rp, false)?
+            match opk {
+                .Plus => { let _ = p_emit(mut p, .Add) },
+                .Minus => { let _ = p_emit(mut p, .Sub) },
+                .Star => { let _ = p_emit(mut p, .Mul) },
+                .Slash => { let _ = p_emit(mut p, .Div) },
+                .Percent => { let _ = p_emit(mut p, .Mod) },
+                .Caret => { let _ = p_emit(mut p, .Pow) },
+                .DotDot => { let _ = p_emit(mut p, .Concat(2u16)) },
+                .EqEq => { let _ = p_emit(mut p, .Eq) },
+                .TildeEq => { let _ = p_emit(mut p, .Ne) },
+                .Lt => { let _ = p_emit(mut p, .Lt) },
+                .LtEq => { let _ = p_emit(mut p, .Le) },
+                .Gt => { let _ = p_emit(mut p, .Gt) },
+                .GtEq => { let _ = p_emit(mut p, .Ge) },
+                _ => (),
+            }
+        }
+    }
+    p.depth -= 1
+}
+
+priv fn p_parse_expr_list_exact(mut p: Parser, want: u64) fails { LuaError } {
+    let got: u64 = 0
+    let last_multi = false
+    if !p_is_block_end(p.cur.kind) {
+        while true {
+            p_parse_expr(mut p, 0, true)?
+            got += 1
+            if p_match(mut p, .Comma)? {
+                p_force_single(mut p)
+            } else {
+                last_multi = p_last_op_is_multi(p)
+                break
+            }
+        }
+    }
+    if last_multi {
+        let pid = p_cur_pid(p)
+        let last_i = p.protos[pid].code.len() - 1
+        let need_from_last: i16 = if want >= got { (want - got + 1).to_i16() } else { 0i16 }
+        match p.protos[pid].code[last_i] {
+            .Call(a, _) => { p.protos[pid].code[last_i] = .Call(a, need_from_last) },
+            .CallLast(a, _) => { p.protos[pid].code[last_i] = .CallLast(a, need_from_last) },
+            .LoadVararg(_) => { p.protos[pid].code[last_i] = .LoadVararg(need_from_last) },
+            _ => (),
+        }
+        if got > want {
+            for _ in 0..(got - want) { let _ = p_emit(mut p, .Pop) }
+        }
+    } else {
+        while got < want {
+            let _ = p_emit(mut p, .PushNil)
+            got += 1
+        }
+        while got > want {
+            let _ = p_emit(mut p, .Pop)
+            got -= 1
+        }
+    }
+}
+
+priv fn p_parse_block(mut p: Parser) fails { LuaError } {
+    p_enter_scope(mut p)
+    while !p_is_block_end(p.cur.kind) {
+        if p_match(mut p, .Semi)? { continue }
+        p_parse_stmt(mut p)?
+        let _ = p_match(mut p, .Semi)?
+    }
+    p_leave_scope(mut p)
+}
+
+priv fn p_store_target(mut p: Parser, t: AssignTarget) {
+    match t {
+        .Local(slot) => { let _ = p_emit(mut p, .StoreLocal(slot)) },
+        .Upval(uv) => { let _ = p_emit(mut p, .StoreUpval(uv)) },
+        .Global(sid) => { let _ = p_emit(mut p, .StoreGlobal(sid)) },
+        .Table => { let _ = p_emit(mut p, .SetTable) },
+    }
+}
+
+priv fn p_parse_stmt(mut p: Parser) fails { LuaError } {
+    if p_match(mut p, .Do)? {
+        p_parse_block(mut p)?
+        let _ = p_expect(mut p, .End, "expected 'end'")?
+    } else if p_match(mut p, .If)? {
+        let end_jumps: Vec<u64> = []
+        p_parse_expr(mut p, 0, false)?
+        let _ = p_expect(mut p, .Then, "expected 'then'")?
+        let jf = p_emit(mut p, .JumpIfFalse(0))
+        p_parse_block(mut p)?
+        while p_match(mut p, .ElseIf)? {
+            end_jumps.push(p_emit(mut p, .Jump(0)))
+            p_patch_jump(mut p, jf)
+            p_parse_expr(mut p, 0, false)?
+            let _ = p_expect(mut p, .Then, "expected 'then'")?
+            jf = p_emit(mut p, .JumpIfFalse(0))
+            p_parse_block(mut p)?
+        }
+        if p_match(mut p, .Else)? {
+            end_jumps.push(p_emit(mut p, .Jump(0)))
+            p_patch_jump(mut p, jf)
+            p_parse_block(mut p)?
+        } else {
+            p_patch_jump(mut p, jf)
+        }
+        let _ = p_expect(mut p, .End, "expected 'end'")?
+        for ej in end_jumps { p_patch_jump(mut p, ej) }
+    } else if p_match(mut p, .While)? {
+        let loop_start = p.protos[p_cur_pid(p)].code.len()
+        let ci = p.ctxs.len() - 1
+        let d = p.ctxs[ci].scope_depth
+        p.ctxs[ci].loops.push(LoopBreak { depth: d })
+        p_parse_expr(mut p, 0, false)?
+        let _ = p_expect(mut p, .Do, "expected 'do'")?
+        let jf = p_emit(mut p, .JumpIfFalse(0))
+        p_parse_block(mut p)?
+        let _ = p_expect(mut p, .End, "expected 'end'")?
+        let back = (loop_start.to_i64() - p.protos[p_cur_pid(p)].code.len().to_i64() - 1).to_i32()
+        let _ = p_emit(mut p, .Jump(back))
+        p_patch_jump(mut p, jf)
+        let lidx = p.ctxs[p.ctxs.len() - 1].loops.len() - 1
+        let brk = p.ctxs[p.ctxs.len() - 1].loops[lidx].patches.clone()
+        p.ctxs[p.ctxs.len() - 1].loops.truncate(lidx)
+        for bp in brk { p_patch_jump(mut p, bp) }
+    } else if p_match(mut p, .Repeat)? {
+        let loop_start = p.protos[p_cur_pid(p)].code.len()
+        let ci = p.ctxs.len() - 1
+        let d = p.ctxs[ci].scope_depth
+        p.ctxs[ci].loops.push(LoopBreak { depth: d })
+        p_enter_scope(mut p)
+        while !p_check(p, .Until) && !p_check(p, .Eof) {
+            if p_match(mut p, .Semi)? { continue }
+            p_parse_stmt(mut p)?
+            let _ = p_match(mut p, .Semi)?
+        }
+        let _ = p_expect(mut p, .Until, "expected 'until'")?
+        p_parse_expr(mut p, 0, false)?
+        p_leave_scope(mut p)
+        let back = (loop_start.to_i64() - p.protos[p_cur_pid(p)].code.len().to_i64() - 1).to_i32()
+        let _ = p_emit(mut p, .JumpIfFalse(back))
+        let lidx = p.ctxs[p.ctxs.len() - 1].loops.len() - 1
+        let brk = p.ctxs[p.ctxs.len() - 1].loops[lidx].patches.clone()
+        p.ctxs[p.ctxs.len() - 1].loops.truncate(lidx)
+        for bp in brk { p_patch_jump(mut p, bp) }
+    } else if p_match(mut p, .For)? {
+        let nt = p_expect(mut p, .Name, "expected loop variable")?
+        if p_match(mut p, .Eq)? {
+            // Numeric for.
+            p_enter_scope(mut p)
+            let var_slot = p_alloc_local(mut p, nt.text)?
+            let lim_slot = p_alloc_local(mut p, "\0lim")?
+            let stp_slot = p_alloc_local(mut p, "\0stp")?
+            p_parse_expr(mut p, 0, false)?
+            let _ = p_expect(mut p, .Comma, "expected ','")?
+            p_parse_expr(mut p, 0, false)?
+            if p_match(mut p, .Comma)? {
+                p_parse_expr(mut p, 0, false)?
+            } else {
+                let one = p_add_num(mut p, 1.0)
+                let _ = p_emit(mut p, .PushNum(one))
+            }
+            let _ = p_emit(mut p, .StoreLocal(stp_slot))
+            let _ = p_emit(mut p, .StoreLocal(lim_slot))
+            let _ = p_emit(mut p, .StoreLocal(var_slot))
+            let _ = p_expect(mut p, .Do, "expected 'do'")?
+            let ci = p.ctxs.len() - 1
+            let d = p.ctxs[ci].scope_depth
+            p.ctxs[ci].loops.push(LoopBreak { depth: d })
+            let prep = p_emit(mut p, .ForPrep(var_slot))
+            let body_start = p.protos[p_cur_pid(p)].code.len()
+            p_parse_block(mut p)?
+            let _ = p_expect(mut p, .End, "expected 'end'")?
+            let back = (body_start.to_i64() - p.protos[p_cur_pid(p)].code.len().to_i64() - 1).to_i32()
+            let _ = p_emit(mut p, .ForLoop(var_slot, back))
+            let exit_pc = p.protos[p_cur_pid(p)].code.len()
+            let _ = exit_pc
+            let _ = prep
+            let lidx = p.ctxs[p.ctxs.len() - 1].loops.len() - 1
+            let brk = p.ctxs[p.ctxs.len() - 1].loops[lidx].patches.clone()
+            p.ctxs[p.ctxs.len() - 1].loops.truncate(lidx)
+            for bp in brk { p_patch_jump(mut p, bp) }
+            p_leave_scope(mut p)
+        } else {
+            // Generic for: for k, v in iter, state, init do ... end
+            p_enter_scope(mut p)
+            let names: Vec<Vec<u8>> = [nt.text]
+            while p_match(mut p, .Comma)? {
+                let vn = p_expect(mut p, .Name, "expected variable name")?
+                names.push(vn.text)
+            }
+            let _ = p_expect(mut p, .In, "expected 'in'")?
+            let f_slot = p_alloc_local(mut p, "\0f")?
+            let s_slot = p_alloc_local(mut p, "\0s")?
+            let c_slot = p_alloc_local(mut p, "\0c")?
+            p_parse_expr_list_exact(mut p, 3)?
+            let _ = p_emit(mut p, .StoreLocal(c_slot))
+            let _ = p_emit(mut p, .StoreLocal(s_slot))
+            let _ = p_emit(mut p, .StoreLocal(f_slot))
+            let vslots: Vec<u16> = []
+            for nm in names {
+                vslots.push(p_alloc_local(mut p, nm)?)
+            }
+            let _ = p_expect(mut p, .Do, "expected 'do'")?
+            let ci = p.ctxs.len() - 1
+            let d = p.ctxs[ci].scope_depth
+            p.ctxs[ci].loops.push(LoopBreak { depth: d })
+            let loop_top = p.protos[p_cur_pid(p)].code.len()
+            let _ = p_emit(mut p, .LoadLocal(f_slot))
+            let _ = p_emit(mut p, .LoadLocal(s_slot))
+            let _ = p_emit(mut p, .LoadLocal(c_slot))
+            let _ = p_emit(mut p, .Call(2u16, vslots.len().to_i16()))
+            let vi = vslots.len()
+            while vi > 0 {
+                vi -= 1
+                let _ = p_emit(mut p, .StoreLocal(vslots[vi]))
+            }
+            let _ = p_emit(mut p, .LoadLocal(vslots[0]))
+            let jf = p_emit(mut p, .JumpIfFalse(0))
+            let _ = p_emit(mut p, .LoadLocal(vslots[0]))
+            let _ = p_emit(mut p, .StoreLocal(c_slot))
+            p_parse_block(mut p)?
+            let _ = p_expect(mut p, .End, "expected 'end'")?
+            let back = (loop_top.to_i64() - p.protos[p_cur_pid(p)].code.len().to_i64() - 1).to_i32()
+            let _ = p_emit(mut p, .Jump(back))
+            p_patch_jump(mut p, jf)
+            let lidx = p.ctxs[p.ctxs.len() - 1].loops.len() - 1
+            let brk = p.ctxs[p.ctxs.len() - 1].loops[lidx].patches.clone()
+            p.ctxs[p.ctxs.len() - 1].loops.truncate(lidx)
+            for bp in brk { p_patch_jump(mut p, bp) }
+            p_leave_scope(mut p)
+        }
+    } else if p_match(mut p, .Break)? {
+        let ci = p.ctxs.len() - 1
+        if p.ctxs[ci].loops.is_empty() {
+            fail LuaError { message: "no loop to break" }
+        }
+        let j = p_emit(mut p, .Jump(0))
+        let lidx = p.ctxs[ci].loops.len() - 1
+        p.ctxs[ci].loops[lidx].patches.push(j)
+    } else if p_match(mut p, .Return)? {
+        if p_is_block_end(p.cur.kind) || p_check(p, .Semi) {
+            let _ = p_emit(mut p, .Return(0u16))
+        } else {
+            let n: u16 = 0u16
+            let last_multi = false
+            while true {
+                p_parse_expr(mut p, 0, true)?
+                if p_match(mut p, .Comma)? {
+                    p_force_single(mut p)
+                    n += 1u16
+                } else {
+                    if p_last_op_is_multi(p) {
+                        last_multi = true
+                    } else {
+                        n += 1u16
+                    }
+                    break
+                }
+            }
+            if last_multi {
+                let _ = p_emit(mut p, .ReturnLast(n))
+            } else {
+                let _ = p_emit(mut p, .Return(n))
+            }
+        }
+    } else if p_match(mut p, .Function)? {
+        let base_t = p_expect(mut p, .Name, "expected function name")?
+        let ci = p.ctxs.len() - 1
+        let has_fields = false
+        let is_method = false
+        let target: AssignTarget = if p_find_local_in(p.ctxs[ci], base_t.text) is .Some(slot) {
+            .Local(slot)
+        } else if p_resolve_upval(mut p, ci, base_t.text) is .Some(uv) {
+            .Upval(uv)
+        } else {
+            .Global(p_add_str(mut p, base_t.text))
+        }
+        if p_check(p, .Dot) || p_check(p, .Colon) {
+            has_fields = true
+            match target {
+                .Local(slot) => { let _ = p_emit(mut p, .LoadLocal(slot)) },
+                .Upval(uv) => { let _ = p_emit(mut p, .LoadUpval(uv)) },
+                .Global(sid) => { let _ = p_emit(mut p, .LoadGlobal(sid)) },
+                .Table => (),
+            }
+            let last_name: Vec<u8> = []
+            while p_match(mut p, .Dot)? {
+                let ft = p_expect(mut p, .Name, "expected field name")?
+                if !last_name.is_empty() {
+                    let sid = p_add_str(mut p, last_name)
+                    let _ = p_emit(mut p, .PushStr(sid))
+                    let _ = p_emit(mut p, .GetTable)
+                }
+                last_name = ft.text
+            }
+            if p_match(mut p, .Colon)? {
+                if !last_name.is_empty() {
+                    let sid = p_add_str(mut p, last_name)
+                    let _ = p_emit(mut p, .PushStr(sid))
+                    let _ = p_emit(mut p, .GetTable)
+                }
+                let mt = p_expect(mut p, .Name, "expected method name")?
+                last_name = mt.text
+                is_method = true
+            }
+            let key_sid = p_add_str(mut p, last_name)
+            let _ = p_emit(mut p, .PushStr(key_sid))
+            let child = p_parse_function_body(mut p, is_method)?
+            let _ = p_emit(mut p, .NewClosure(child))
+            let _ = p_emit(mut p, .SetTable)
+        }
+        if !has_fields {
+            let child = p_parse_function_body(mut p, false)?
+            let _ = p_emit(mut p, .NewClosure(child))
+            p_store_target(mut p, target)
+        }
+    } else if p_match(mut p, .Local)? {
+        if p_match(mut p, .Function)? {
+            let nt = p_expect(mut p, .Name, "expected function name")?
+            let slot = p_alloc_local(mut p, nt.text)?
+            let child = p_parse_function_body(mut p, false)?
+            let _ = p_emit(mut p, .NewClosure(child))
+            let _ = p_emit(mut p, .StoreLocal(slot))
+        } else {
+            let names: Vec<Vec<u8>> = []
+            while true {
+                let nt = p_expect(mut p, .Name, "expected local variable name")?
+                names.push(nt.text)
+                if !p_match(mut p, .Comma)? { break }
+            }
+            if p_match(mut p, .Eq)? {
+                p_parse_expr_list_exact(mut p, names.len())?
+            } else {
+                for _ in 0..names.len() { let _ = p_emit(mut p, .PushNil) }
+            }
+            let slots: Vec<u16> = []
+            for nm in names {
+                slots.push(p_alloc_local(mut p, nm)?)
+            }
+            let i = slots.len()
+            while i > 0 {
+                i -= 1
+                let _ = p_emit(mut p, .StoreLocal(slots[i]))
+            }
+        }
+    } else {
+        // Expression statement (function call) or assignment (a, b.c, d[k] = ...).
+        let targets: Vec<AssignTarget> = []
+        let tbl_tmps: Vec<(u16, u16)> = []
+        let first_is_call = false
+        let start_op_len = p.protos[p_cur_pid(p)].code.len()
+        p_parse_expr_or_assign_lhs(mut p, mut targets, mut tbl_tmps, mut first_is_call)?
+        if first_is_call && !p_check(p, .Eq) && !p_check(p, .Comma) {
+            // Discard return value of bare call statement.
+            let pid = p_cur_pid(p)
+            let last_i = p.protos[pid].code.len() - 1
+            match p.protos[pid].code[last_i] {
+                .Call(a, _) => { p.protos[pid].code[last_i] = .Call(a, 0i16) },
+                .CallLast(a, _) => { p.protos[pid].code[last_i] = .CallLast(a, 0i16) },
+                _ => { let _ = p_emit(mut p, .Pop) },
+            }
+            let _ = start_op_len
+            return
+        }
+        while p_match(mut p, .Comma)? {
+            let dummy_call = false
+            p_parse_expr_or_assign_lhs(mut p, mut targets, mut tbl_tmps, mut dummy_call)?
+        }
+        let _ = p_expect(mut p, .Eq, "expected '=' or function call")?
+        p_parse_expr_list_exact(mut p, targets.len())?
+        let val_tmps: Vec<u16> = []
+        let ti = targets.len()
+        while ti > 0 {
+            ti -= 1
+            match targets[ti] {
+                .Table => {
+                    let vt = p_alloc_local(mut p, "\0val")?
+                    let _ = p_emit(mut p, .StoreLocal(vt))
+                    val_tmps.push(vt)
+                },
+                other => {
+                    p_store_target(mut p, other)
+                },
+            }
+        }
+        // Assign table targets from saved (table, key, value) slots.
+        let vti: u64 = 0
+        let tbl_i = tbl_tmps.len()
+        while tbl_i > 0 {
+            tbl_i -= 1
+            let (ts, ks) = tbl_tmps[tbl_i]
+            let vs = val_tmps[vti]
+            vti += 1
+            let _ = p_emit(mut p, .LoadLocal(ts))
+            let _ = p_emit(mut p, .LoadLocal(ks))
+            let _ = p_emit(mut p, .LoadLocal(vs))
+            let _ = p_emit(mut p, .SetTable)
+        }
+    }
+}
+
+priv fn p_parse_expr_or_assign_lhs(
+    mut p: Parser,
+    mut targets: Vec<AssignTarget>,
+    mut tbl_tmps: Vec<(u16, u16)>,
+    mut is_call: bool,
+) fails { LuaError } {
+    if p_match(mut p, .LParen)? {
+        p_parse_expr(mut p, 0, false)?
+        let _ = p_expect(mut p, .RParen, "expected ')'")?
+        is_call = false
+    } else if p_check(p, .Name) {
+        let nt = p_advance(mut p)?
+        let ci = p.ctxs.len() - 1
+        let base_t: AssignTarget = if p_find_local_in(p.ctxs[ci], nt.text) is .Some(slot) {
+            .Local(slot)
+        } else if p_resolve_upval(mut p, ci, nt.text) is .Some(uv) {
+            .Upval(uv)
+        } else {
+            .Global(p_add_str(mut p, nt.text))
+        }
+        if !p_check(p, .Dot) && !p_check(p, .LBracket) && !p_check(p, .Colon) && !p_check(p, .LParen) && !p_check(p, .Str) && !p_check(p, .LBrace) {
+            targets.push(base_t)
+            is_call = false
+            return
+        }
+        match base_t {
+            .Local(slot) => { let _ = p_emit(mut p, .LoadLocal(slot)) },
+            .Upval(uv) => { let _ = p_emit(mut p, .LoadUpval(uv)) },
+            .Global(sid) => { let _ = p_emit(mut p, .LoadGlobal(sid)) },
+            .Table => (),
+        }
+    } else {
+        fail LuaError { message: "unexpected statement" }
+    }
+    while true {
+        if p_match(mut p, .Dot)? {
+            let nt = p_expect(mut p, .Name, "expected field name")?
+            let sid = p_add_str(mut p, nt.text)
+            let _ = p_emit(mut p, .PushStr(sid))
+            if !p_check(p, .Dot) && !p_check(p, .LBracket) && !p_check(p, .Colon) && !p_check(p, .LParen) && !p_check(p, .Str) && !p_check(p, .LBrace) {
+                let ks = p_alloc_local(mut p, "\0k")?
+                let ts = p_alloc_local(mut p, "\0t")?
+                let _ = p_emit(mut p, .StoreLocal(ks))
+                let _ = p_emit(mut p, .StoreLocal(ts))
+                tbl_tmps.push((ts, ks))
+                targets.push(.Table)
+                is_call = false
+                return
+            }
+            let _ = p_emit(mut p, .GetTable)
+        } else if p_match(mut p, .LBracket)? {
+            p_parse_expr(mut p, 0, false)?
+            let _ = p_expect(mut p, .RBracket, "expected ']'")?
+            if !p_check(p, .Dot) && !p_check(p, .LBracket) && !p_check(p, .Colon) && !p_check(p, .LParen) && !p_check(p, .Str) && !p_check(p, .LBrace) {
+                let ks = p_alloc_local(mut p, "\0k")?
+                let ts = p_alloc_local(mut p, "\0t")?
+                let _ = p_emit(mut p, .StoreLocal(ks))
+                let _ = p_emit(mut p, .StoreLocal(ts))
+                tbl_tmps.push((ts, ks))
+                targets.push(.Table)
+                is_call = false
+                return
+            }
+            let _ = p_emit(mut p, .GetTable)
+        } else if p_match(mut p, .Colon)? {
+            let nt = p_expect(mut p, .Name, "expected method name")?
+            let sid = p_add_str(mut p, nt.text)
+            let tmp = p_alloc_local(mut p, "\0self")?
+            let _ = p_emit(mut p, .StoreLocal(tmp))
+            let _ = p_emit(mut p, .LoadLocal(tmp))
+            let _ = p_emit(mut p, .PushStr(sid))
+            let _ = p_emit(mut p, .GetTable)
+            let _ = p_emit(mut p, .LoadLocal(tmp))
+            let ci = p.ctxs.len() - 1
+            let last_l = p.ctxs[ci].locals.len() - 1
+            p.ctxs[ci].locals.truncate(last_l)
+            p_parse_call_args(mut p, true, false)?
+            is_call = true
+        } else if p_check(p, .LParen) || p_check(p, .Str) || p_check(p, .LBrace) {
+            p_parse_call_args(mut p, false, false)?
+            is_call = true
+        } else {
+            break
+        }
+    }
+}
+
+fn lua_compile(src: [u8]) -> LuaChunk fails { LuaError } {
+    let lex = Lexer { src: src.to_vec() }
+    let p = Parser { lex: move lex }
+    p.cur = lex_next(mut p.lex)?
+    p.protos.push(LuaProto { is_vararg: true })
+    p.ctxs.push(FuncCtx { proto_id: 0u32 })
+    p_parse_block(mut p)?
+    if !p_check(p, .Eof) { fail LuaError { message: "unexpected token after end of chunk" } }
+    let _ = p_emit(mut p, .Return(0u16))
+    p.protos[0].nlocals = p.ctxs[0].max_slots
+    LuaChunk { protos: move p.protos, root: 0u32 }
+}
+
+// VM execution.
+fn lua_vm_new(sip_key: std.crypto.SipKey) -> LuaVm fails { LuaError } {
+    let vm = LuaVm { sip_key }
+    vm.globals_tid = lua_new_table(mut vm)?
+    let g_val = LuaVal.Table(vm.globals_tid)
+    let g_key = lua_str_val(mut vm, "_G")?
+    lua_table_set(mut vm, vm.globals_tid, g_key, g_val)?
+    lua_register_stdlib(mut vm)?
+    vm
+}
+
+priv fn lua_push(mut vm: LuaVm, v: LuaVal) fails { LuaError } {
+    if vm.stack.len() >= LUA_MAX_STACK {
+        fail LuaError { message: "stack overflow" }
+    }
+    vm.stack.push(v)
+}
+
+priv fn lua_pop(mut vm: LuaVm) -> LuaVal fails { LuaError } {
+    if vm.stack.is_empty() { fail LuaError { message: "stack underflow" } }
+    let last = vm.stack.len() - 1
+    let v = vm.stack[last]
+    vm.stack.truncate(last)
+    v
+}
+
+priv fn lua_make_closure(mut vm: LuaVm, proto_id: u32) -> u32 {
+    let uvs: Vec<u32> = []
+    let descs = vm.protos[proto_id.to_u64()].upval_descs.clone()
+    for d in descs {
+        if d.is_local {
+            let fi = vm.frames.len() - 1
+            let sidx = d.idx.to_u64()
+            let existing = vm.frames[fi].slot_uv[sidx]
+            if existing >= 0 {
+                uvs.push(existing.to_u32())
+            } else {
+                let uid = vm.upvals.len().to_u32()
+                let cur_v = vm.frames[fi].locals[sidx]
+                vm.upvals.push(LuaUpval { val: cur_v })
+                vm.frames[fi].slot_uv[sidx] = uid.to_i32()
+                uvs.push(uid)
+            }
+        } else {
+            let fi = vm.frames.len() - 1
+            let cid = vm.frames[fi].closure_id.to_u64()
+            uvs.push(vm.closures[cid].upvals[d.idx.to_u64()])
+        }
+    }
+    let cid = vm.closures.len().to_u32()
+    vm.closures.push(LuaClosure { proto_id, upvals: move uvs })
+    cid
+}
+
+priv fn lua_push_frame(mut vm: LuaVm, cid: u32, args: [LuaVal], want_ret: i16, is_pcall: bool) fails { LuaError } {
+    if vm.frames.len() >= LUA_MAX_CALL_DEPTH {
+        fail LuaError { message: "stack overflow" }
+    }
+    let pid = vm.closures[cid.to_u64()].proto_id
+    let nlocals = vm.protos[pid.to_u64()].nlocals.to_u64()
+    let nparams = vm.protos[pid.to_u64()].nparams.to_u64()
+    let locals: Vec<LuaVal> = Vec.filled(nlocals, .Nil)
+    let slot_uv: Vec<i32> = Vec.filled(nlocals, -1)
+    for i in 0..nlocals {
+        if vm.protos[pid.to_u64()].captured.len() > i && vm.protos[pid.to_u64()].captured[i] {
+            let uid = vm.upvals.len().to_u32()
+            vm.upvals.push(LuaUpval { val: .Nil })
+            slot_uv[i] = uid.to_i32()
+        }
+    }
+    for i in 0..nparams {
+        if i >= args.len() { break }
+        if slot_uv[i] >= 0 {
+            vm.upvals[slot_uv[i].to_u64()].val = args[i]
+        } else {
+            locals[i] = args[i]
+        }
+    }
+    let varargs: Vec<LuaVal> = []
+    if vm.protos[pid.to_u64()].is_vararg && args.len() > nparams {
+        for i in nparams..args.len() { varargs.push(args[i]) }
+    }
+    let base = vm.stack.len()
+    vm.frames.push(LuaFrame {
+        closure_id: cid,
+        proto_id: pid,
+        pc: 0,
+        base,
+        want_ret,
+        is_pcall,
+        locals: move locals,
+        slot_uv: move slot_uv,
+        varargs: move varargs,
+    })
+}
+
+priv fn lua_deliver_results(mut vm: LuaVm, results: [LuaVal], base: u64, want: i16) fails { LuaError } {
+    vm.stack.truncate(base)
+    if want == -1i16 {
+        vm.last_nret = results.len()
+        for r in results { lua_push(mut vm, r)? }
+    } else {
+        let w = want.to_u64()
+        for i in 0..w {
+            lua_push(mut vm, if i < results.len() { results[i] } else { .Nil })?
+        }
+        vm.last_nret = w
+    }
+}
+
+priv fn lua_raise(mut vm: LuaVm, msg: str) -> Option<LuaError> {
+    // Unwind to nearest pcall frame, otherwise return fatal error.
+    while !vm.frames.is_empty() {
+        let fi = vm.frames.len() - 1
+        let f = vm.frames[fi]
+        let is_pc = f.is_pcall
+        let base = f.base
+        let want = f.want_ret
+        vm.frames.truncate(fi)
+        if is_pc {
+            let err_val = try { lua_str_val(mut vm, msg)? } catch { LuaError { .. } => .Nil }
+            let res: Vec<LuaVal> = [.Bool(false), err_val]
+            return try {
+                lua_deliver_results(mut vm, res, base, want)?
+                .None
+            } catch {
+                e => .Some(e),
+            }
+        }
+    }
+    .Some(LuaError { message: msg.clone() })
+}
+
+priv fn lua_get_mt(vm: LuaVm, v: LuaVal) -> Option<u32> {
+    match v {
+        .Table(tid) => vm.tables[tid.to_u64()].metatable,
+        .Str(_) => if vm.str_mt_tid > 0u32 { .Some(vm.str_mt_tid) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn lua_num_op(vm: LuaVm, v: LuaVal) -> f64 fails { LuaError } {
+    match lua_to_number(vm, v) {
+        .Some(n) => n,
+        .None => fail LuaError { message: "attempt to perform arithmetic on a ${lua_type_name(v)} value" },
+    }
+}
+
+fn lua_vm_start_chunk(mut vm: LuaVm, move chunk: LuaChunk, args: [LuaVal]) fails { LuaError } {
+    let base_pid = vm.protos.len().to_u32()
+    for pr in chunk.protos {
+        let strs_c: Vec<Vec<u8>> = Vec.with_capacity(pr.strs.len())
+        for s in pr.strs { strs_c.push(s.clone()) }
+        vm.protos.push(LuaProto {
+            code: pr.code.clone(),
+            nums: pr.nums.clone(),
+            strs: move strs_c,
+            nparams: pr.nparams,
+            is_vararg: pr.is_vararg,
+            nlocals: pr.nlocals,
+            captured: pr.captured.clone(),
+            upval_descs: pr.upval_descs.clone(),
+        })
+    }
+    let root_pid = base_pid + chunk.root
+    // Remap NewClosure proto ids if appended onto existing protos.
+    if base_pid > 0u32 {
+        for pi in base_pid.to_u64()..vm.protos.len() {
+            for oi in 0..vm.protos[pi].code.len() {
+                match vm.protos[pi].code[oi] {
+                    .NewClosure(cp) => { vm.protos[pi].code[oi] = .NewClosure(cp + base_pid) },
+                    _ => (),
+                }
+            }
+        }
+    }
+    let cid = vm.closures.len().to_u32()
+    vm.closures.push(LuaClosure { proto_id: root_pid })
+    vm.stack.clear()
+    vm.frames.clear()
+    vm.last_nret = 0
+    vm.steps = 0
+    lua_push_frame(mut vm, cid, args, -1i16, false)?
+}
+
+fn lua_vm_start_closure(mut vm: LuaVm, fn_val: LuaVal, args: [LuaVal]) fails { LuaError } {
+    match fn_val {
+        .Closure(cid) => {
+            vm.stack.clear()
+            vm.frames.clear()
+            vm.last_nret = 0
+            vm.steps = 0
+            lua_push_frame(mut vm, cid, args, -1i16, false)?
+        },
+        _ => fail LuaError { message: "expected Lua function callback" },
+    }
+}
+
+fn lua_vm_resume(mut vm: LuaVm, results: [LuaVal], is_err: bool, err_msg: str) -> LuaRunState {
+    if is_err {
+        if lua_raise(mut vm, err_msg) is .Some(err) {
+            return .Error { message: err.message }
+        }
+        return lua_vm_run(mut vm)
+    }
+    let base = vm.host_base
+    let want = vm.host_want
+    let _ = try { lua_deliver_results(mut vm, results, base, want)? } catch {
+        LuaError { message } => {
+            if lua_raise(mut vm, message) is .Some(err) {
+                return .Error { message: err.message }
+            }
+        },
+    }
+    lua_vm_run(mut vm)
+}
+
+fn lua_vm_run(mut vm: LuaVm) -> LuaRunState {
+    let stop_depth: u64 = 0
+    lua_vm_run_until(mut vm, stop_depth)
+}
+
+priv fn lua_vm_call_sync(mut vm: LuaVm, fn_val: LuaVal, args: [LuaVal], want: i16) -> Vec<LuaVal> fails { LuaError } {
+    let saved_depth = vm.frames.len()
+    let saved_stack = vm.stack.len()
+    match fn_val {
+        .Native(nid) => {
+            return lua_call_native(mut vm, nid, args)?
+        },
+        .Closure(cid) => {
+            lua_push_frame(mut vm, cid, args, want, false)?
+        },
+        _ => fail LuaError { message: "attempt to call a ${lua_type_name(fn_val)} value" },
+    }
+    match lua_vm_run_until(mut vm, saved_depth) {
+        .Done { results } => move results,
+        .Error { message } => fail LuaError { message },
+        .HostCall { .. } => {
+            vm.frames.truncate(saved_depth)
+            vm.stack.truncate(saved_stack)
+            fail LuaError { message: "cannot yield across callback boundary" }
+        },
+    }
+}
+
+priv fn lua_vm_run_until(mut vm: LuaVm, stop_depth: u64) -> LuaRunState {
+    while vm.frames.len() > stop_depth {
+        vm.steps += 1
+        if vm.steps > vm.max_steps {
+            return .Error { message: "script reached max execution steps" }
+        }
+        let fi = vm.frames.len() - 1
+        let pid = vm.frames[fi].proto_id.to_u64()
+        let pc = vm.frames[fi].pc
+        if pc >= vm.protos[pid].code.len() {
+            let fbase = vm.frames[fi].base
+            let fwant = vm.frames[fi].want_ret
+            let fis_pc = vm.frames[fi].is_pcall
+            vm.frames.truncate(fi)
+            if fi == stop_depth {
+                return .Done { results: [] }
+            }
+            let res: Vec<LuaVal> = if fis_pc { [.Bool(true)] } else { [] }
+            let _ = try { lua_deliver_results(mut vm, res, fbase, fwant)? } catch {
+                LuaError { message } => return .Error { message },
+            }
+            continue
+        }
+        let op = vm.protos[pid].code[pc]
+        vm.frames[fi].pc = pc + 1
+        let step_err: Option<LuaError> = try {
+            match op {
+                .PushNil => lua_push(mut vm, .Nil)?,
+                .PushBool(b) => lua_push(mut vm, .Bool(b))?,
+                .PushNum(id) => lua_push(mut vm, .Num(vm.protos[pid].nums[id.to_u64()]))?,
+                .PushStr(id) => {
+                    let s = vm.protos[pid].strs[id.to_u64()].clone()
+                    let v = lua_str_val(mut vm, s)?
+                    lua_push(mut vm, v)?
+                },
+                .Pop => { let _ = lua_pop(mut vm)? },
+                .LoadLocal(slot) => {
+                    let uv = vm.frames[fi].slot_uv[slot.to_u64()]
+                    let v = if uv >= 0 { vm.upvals[uv.to_u64()].val } else { vm.frames[fi].locals[slot.to_u64()] }
+                    lua_push(mut vm, v)?
+                },
+                .StoreLocal(slot) => {
+                    let v = lua_pop(mut vm)?
+                    let uv = vm.frames[fi].slot_uv[slot.to_u64()]
+                    if uv >= 0 { vm.upvals[uv.to_u64()].val = v } else { vm.frames[fi].locals[slot.to_u64()] = v }
+                },
+                .LoadUpval(idx) => {
+                    let cid = vm.frames[fi].closure_id.to_u64()
+                    let uid = vm.closures[cid].upvals[idx.to_u64()].to_u64()
+                    lua_push(mut vm, vm.upvals[uid].val)?
+                },
+                .StoreUpval(idx) => {
+                    let v = lua_pop(mut vm)?
+                    let cid = vm.frames[fi].closure_id.to_u64()
+                    let uid = vm.closures[cid].upvals[idx.to_u64()].to_u64()
+                    vm.upvals[uid].val = v
+                },
+                .LoadGlobal(id) => {
+                    let s = vm.protos[pid].strs[id.to_u64()].clone()
+                    let k = lua_str_val(mut vm, s)?
+                    let v = lua_table_get(vm, vm.globals_tid, k)
+                    lua_push(mut vm, v)?
+                },
+                .StoreGlobal(id) => {
+                    let v = lua_pop(mut vm)?
+                    let s = vm.protos[pid].strs[id.to_u64()].clone()
+                    let k = lua_str_val(mut vm, s)?
+                    lua_table_set(mut vm, vm.globals_tid, k, v)?
+                },
+                .NewTable => {
+                    let tid = lua_new_table(mut vm)?
+                    lua_push(mut vm, .Table(tid))?
+                },
+                .GetTable => {
+                    let k = lua_pop(mut vm)?
+                    let obj = lua_pop(mut vm)?
+                    let res: LuaVal = .Nil
+                    if obj is .Table(tid) {
+                        res = lua_table_get(vm, tid, k)
+                        if res is .Nil {
+                            if lua_get_mt(vm, obj) is .Some(mt) {
+                                let ik = lua_str_val(mut vm, "__index")?
+                                let idx_mm = lua_table_get(vm, mt, ik)
+                                match idx_mm {
+                                    .Table(mt_tbl) => { res = lua_table_get(vm, mt_tbl, k) },
+                                    .Closure(_) | .Native(_) => {
+                                        let r = lua_vm_call_sync(mut vm, idx_mm, [obj, k], 1i16)?
+                                        res = if r.is_empty() { .Nil } else { r[0] }
+                                    },
+                                    _ => (),
+                                }
+                            }
+                        }
+                    } else if lua_get_mt(vm, obj) is .Some(mt) {
+                        let ik = lua_str_val(mut vm, "__index")?
+                        let idx_mm = lua_table_get(vm, mt, ik)
+                        match idx_mm {
+                            .Table(mt_tbl) => { res = lua_table_get(vm, mt_tbl, k) },
+                            _ => (),
+                        }
+                    } else {
+                        fail LuaError { message: "attempt to index a ${lua_type_name(obj)} value" }
+                    }
+                    lua_push(mut vm, res)?
+                },
+                .SetTable => {
+                    let val = lua_pop(mut vm)?
+                    let k = lua_pop(mut vm)?
+                    let obj = lua_pop(mut vm)?
+                    match obj {
+                        .Table(tid) => {
+                            let existing = lua_table_get(vm, tid, k)
+                            if existing is .Nil {
+                                if lua_get_mt(vm, obj) is .Some(mt) {
+                                    let nk = lua_str_val(mut vm, "__newindex")?
+                                    let ni_mm = lua_table_get(vm, mt, nk)
+                                    match ni_mm {
+                                        .Table(mt_tbl) => { lua_table_set(mut vm, mt_tbl, k, val)? },
+                                        .Closure(_) | .Native(_) => {
+                                            let _ = lua_vm_call_sync(mut vm, ni_mm, [obj, k, val], 0i16)?
+                                        },
+                                        _ => { lua_table_set(mut vm, tid, k, val)? },
+                                    }
+                                } else {
+                                    lua_table_set(mut vm, tid, k, val)?
+                                }
+                            } else {
+                                lua_table_set(mut vm, tid, k, val)?
+                            }
+                        },
+                        _ => fail LuaError { message: "attempt to index a ${lua_type_name(obj)} value" },
+                    }
+                },
+                .SetTableKeep => {
+                    let val = lua_pop(mut vm)?
+                    let k = lua_pop(mut vm)?
+                    let tbl = vm.stack[vm.stack.len() - 1]
+                    match tbl {
+                        .Table(tid) => lua_table_set(mut vm, tid, k, val)?,
+                        _ => fail LuaError { message: "internal table ctor error" },
+                    }
+                },
+                .SetArray(idx) => {
+                    let val = lua_pop(mut vm)?
+                    let tbl = vm.stack[vm.stack.len() - 1]
+                    match tbl {
+                        .Table(tid) => lua_table_set(mut vm, tid, .Num(idx.to_f64()), val)?,
+                        _ => fail LuaError { message: "internal table ctor error" },
+                    }
+                },
+                .SetArrayLast(start_idx) => {
+                    let cnt = vm.last_nret
+                    let vals: Vec<LuaVal> = Vec.filled(cnt, .Nil)
+                    let i = cnt
+                    while i > 0 { i -= 1; vals[i] = lua_pop(mut vm)? }
+                    let tbl = vm.stack[vm.stack.len() - 1]
+                    match tbl {
+                        .Table(tid) => {
+                            for j in 0..cnt {
+                                lua_table_set(mut vm, tid, .Num((start_idx.to_u64() + j).to_f64()), vals[j])?
+                            }
+                        },
+                        _ => fail LuaError { message: "internal table ctor error" },
+                    }
+                },
+                .NewClosure(child_pid) => {
+                    let cid = lua_make_closure(mut vm, child_pid)
+                    lua_push(mut vm, .Closure(cid))?
+                },
+                .LoadVararg(want) => {
+                    let vas = vm.frames[fi].varargs.clone()
+                    if want == -1i16 {
+                        vm.last_nret = vas.len()
+                        for v in vas { lua_push(mut vm, v)? }
+                    } else {
+                        let w = want.to_u64()
+                        for i in 0..w {
+                            lua_push(mut vm, if i < vas.len() { vas[i] } else { .Nil })?
+                        }
+                        vm.last_nret = w
+                    }
+                },
+                .Add => { let b = lua_num_op(vm, lua_pop(mut vm)?)?; let a = lua_num_op(vm, lua_pop(mut vm)?)?; lua_push(mut vm, .Num(a + b))? },
+                .Sub => { let b = lua_num_op(vm, lua_pop(mut vm)?)?; let a = lua_num_op(vm, lua_pop(mut vm)?)?; lua_push(mut vm, .Num(a - b))? },
+                .Mul => { let b = lua_num_op(vm, lua_pop(mut vm)?)?; let a = lua_num_op(vm, lua_pop(mut vm)?)?; lua_push(mut vm, .Num(a * b))? },
+                .Div => { let b = lua_num_op(vm, lua_pop(mut vm)?)?; let a = lua_num_op(vm, lua_pop(mut vm)?)?; lua_push(mut vm, .Num(a / b))? },
+                .Mod => {
+                    let b = lua_num_op(vm, lua_pop(mut vm)?)?
+                    let a = lua_num_op(vm, lua_pop(mut vm)?)?
+                    lua_push(mut vm, .Num(a - std.f64.floor(a / b) * b))?
+                },
+                .Pow => { let b = lua_num_op(vm, lua_pop(mut vm)?)?; let a = lua_num_op(vm, lua_pop(mut vm)?)?; lua_push(mut vm, .Num(std.f64.pow(a, b)))? },
+                .Neg => { let a = lua_num_op(vm, lua_pop(mut vm)?)?; lua_push(mut vm, .Num(0.0 - a))? },
+                .Not => { let a = lua_pop(mut vm)?; lua_push(mut vm, .Bool(!lua_val_truthy(a)))? },
+                .Len => {
+                    let a = lua_pop(mut vm)?
+                    let n: u64 = match a {
+                        .Str(sid) => vm.strings[sid.to_u64()].len(),
+                        .Table(tid) => lua_table_len(vm, tid),
+                        _ => fail LuaError { message: "attempt to get length of a ${lua_type_name(a)} value" },
+                    }
+                    lua_push(mut vm, .Num(n.to_f64()))?
+                },
+                .Concat(cnt) => {
+                    let n = cnt.to_u64()
+                    let parts: Vec<LuaVal> = Vec.filled(n, .Nil)
+                    let i = n
+                    while i > 0 { i -= 1; parts[i] = lua_pop(mut vm)? }
+                    let buf = std.bytes.Bytes.new()
+                    for pv in parts {
+                        match pv {
+                            .Str(sid) => buf.push_bytes(vm.strings[sid.to_u64()]),
+                            .Num(num) => buf.push_str(lua_num_to_str(num)),
+                            _ => fail LuaError { message: "attempt to concatenate a ${lua_type_name(pv)} value" },
+                        }
+                    }
+                    let res = lua_str_val(mut vm, buf)?
+                    lua_push(mut vm, res)?
+                },
+                .Eq => { let b = lua_pop(mut vm)?; let a = lua_pop(mut vm)?; lua_push(mut vm, .Bool(lua_val_eq(vm, a, b)))? },
+                .Ne => { let b = lua_pop(mut vm)?; let a = lua_pop(mut vm)?; lua_push(mut vm, .Bool(!lua_val_eq(vm, a, b)))? },
+                .Lt | .Le | .Gt | .Ge => {
+                    let b = lua_pop(mut vm)?
+                    let a = lua_pop(mut vm)?
+                    let res = match a {
+                        .Num(na) => match b {
+                            .Num(nb) => match op {
+                                .Lt => na < nb, .Le => na <= nb, .Gt => na > nb, _ => na >= nb,
+                            },
+                            _ => fail LuaError { message: "attempt to compare ${lua_type_name(a)} with ${lua_type_name(b)}" },
+                        },
+                        .Str(sa) => match b {
+                            .Str(sb) => {
+                                let cmp = lua_cmp_bytes(vm.strings[sa.to_u64()], vm.strings[sb.to_u64()])
+                                match op {
+                                    .Lt => cmp < 0, .Le => cmp <= 0, .Gt => cmp > 0, _ => cmp >= 0,
+                                }
+                            },
+                            _ => fail LuaError { message: "attempt to compare ${lua_type_name(a)} with ${lua_type_name(b)}" },
+                        },
+                        _ => fail LuaError { message: "attempt to compare ${lua_type_name(a)} with ${lua_type_name(b)}" },
+                    }
+                    lua_push(mut vm, .Bool(res))?
+                },
+                .Jump(rel) => { vm.frames[fi].pc = (vm.frames[fi].pc.to_i64() + rel.to_i64()).to_u64() },
+                .JumpIfFalse(rel) => {
+                    let v = lua_pop(mut vm)?
+                    if !lua_val_truthy(v) { vm.frames[fi].pc = (vm.frames[fi].pc.to_i64() + rel.to_i64()).to_u64() }
+                },
+                .JumpIfTrue(rel) => {
+                    let v = lua_pop(mut vm)?
+                    if lua_val_truthy(v) { vm.frames[fi].pc = (vm.frames[fi].pc.to_i64() + rel.to_i64()).to_u64() }
+                },
+                .JumpIfFalseKeep(rel) => {
+                    if !lua_val_truthy(vm.stack[vm.stack.len() - 1]) {
+                        vm.frames[fi].pc = (vm.frames[fi].pc.to_i64() + rel.to_i64()).to_u64()
+                    }
+                },
+                .JumpIfTrueKeep(rel) => {
+                    if lua_val_truthy(vm.stack[vm.stack.len() - 1]) {
+                        vm.frames[fi].pc = (vm.frames[fi].pc.to_i64() + rel.to_i64()).to_u64()
+                    }
+                },
+                .ForPrep(vs) => {
+                    let vu = vs.to_u64()
+                    let init = lua_num_op(vm, vm.frames[fi].locals[vu])?
+                    let lim = lua_num_op(vm, vm.frames[fi].locals[vu + 1])?
+                    let stp = lua_num_op(vm, vm.frames[fi].locals[vu + 2])?
+                    if vm.frames[fi].slot_uv[vu] >= 0 {
+                        vm.upvals[vm.frames[fi].slot_uv[vu].to_u64()].val = .Num(init)
+                    } else {
+                        vm.frames[fi].locals[vu] = .Num(init)
+                    }
+                    vm.frames[fi].locals[vu + 1] = .Num(lim)
+                    vm.frames[fi].locals[vu + 2] = .Num(stp)
+                    let ok = if stp >= 0.0 { init <= lim } else { init >= lim }
+                    if !ok {
+                        // Skip loop body to matching ForLoop + 1.
+                        let scan = vm.frames[fi].pc
+                        let depth: u64 = 1
+                        while scan < vm.protos[pid].code.len() {
+                            match vm.protos[pid].code[scan] {
+                                .ForPrep(_) => { depth += 1 },
+                                .ForLoop(fs, _) => {
+                                    depth -= 1
+                                    if depth == 0 && fs == vs { scan += 1; break }
+                                },
+                                _ => (),
+                            }
+                            scan += 1
+                        }
+                        vm.frames[fi].pc = scan
+                    }
+                },
+                .ForLoop(vs, back) => {
+                    let vu = vs.to_u64()
+                    let cur_v = if vm.frames[fi].slot_uv[vu] >= 0 { vm.upvals[vm.frames[fi].slot_uv[vu].to_u64()].val } else { vm.frames[fi].locals[vu] }
+                    let cur = lua_num_op(vm, cur_v)?
+                    let lim = lua_num_op(vm, vm.frames[fi].locals[vu + 1])?
+                    let stp = lua_num_op(vm, vm.frames[fi].locals[vu + 2])?
+                    let nxt = cur + stp
+                    let ok = if stp >= 0.0 { nxt <= lim } else { nxt >= lim }
+                    if ok {
+                        if vm.frames[fi].slot_uv[vu] >= 0 {
+                            vm.upvals[vm.frames[fi].slot_uv[vu].to_u64()].val = .Num(nxt)
+                        } else {
+                            vm.frames[fi].locals[vu] = .Num(nxt)
+                        }
+                        vm.frames[fi].pc = (vm.frames[fi].pc.to_i64() + back.to_i64()).to_u64()
+                    }
+                },
+                .Call(fixed, want) | .CallLast(fixed, want) => {
+                    let argc = if op is .CallLast(_, _) { fixed.to_u64() + vm.last_nret } else { fixed.to_u64() }
+                    let args: Vec<LuaVal> = Vec.filled(argc, .Nil)
+                    let i = argc
+                    while i > 0 { i -= 1; args[i] = lua_pop(mut vm)? }
+                    let fn_val = lua_pop(mut vm)?
+                    match fn_val {
+                        .Closure(cid) => {
+                            lua_push_frame(mut vm, cid, args, want, false)?
+                        },
+                        .Native(nid) => {
+                            if nid >= 100u16 && nid <= 115u16 {
+                                vm.host_base = vm.stack.len()
+                                vm.host_want = want
+                                return .HostCall { native_id: nid, args: move args }
+                            }
+                            if nid == LUA_NAT_PCALL {
+                                if args.is_empty() { fail LuaError { message: "bad argument #1 to 'pcall' (value expected)" } }
+                                let target = args[0]
+                                let cargs: Vec<LuaVal> = if args.len() > 1 { args[1..args.len()].to_vec() } else { [] }
+                                match target {
+                                    .Closure(cid) => {
+                                        lua_push_frame(mut vm, cid, cargs, want, true)?
+                                    },
+                                    .Native(tnid) => {
+                                        if tnid >= 100u16 && tnid <= 115u16 {
+                                            // Push a sentinel pcall frame so host error unwinds cleanly.
+                                            let base_s = vm.stack.len()
+                                            let dummy_cid = vm.closures[0].proto_id
+                                            let _ = dummy_cid
+                                            vm.frames.push(LuaFrame { closure_id: 0u32, proto_id: 0u32, pc: vm.protos[0].code.len(), base: base_s, want_ret: want, is_pcall: true })
+                                            vm.host_base = base_s
+                                            vm.host_want = -1i16
+                                            return .HostCall { native_id: tnid, args: move cargs }
+                                        }
+                                        let pc_res: Result<Vec<LuaVal>, LuaError> = try {
+                                            .Ok(lua_call_native(mut vm, tnid, cargs)?)
+                                        } catch {
+                                            e => .Err(e),
+                                        }
+                                        let out_r: Vec<LuaVal> = match move pc_res {
+                                            .Ok(rs) => {
+                                                let v: Vec<LuaVal> = [.Bool(true)]
+                                                for x in rs { v.push(x) }
+                                                v
+                                            },
+                                            .Err(LuaError { message }) => {
+                                                [.Bool(false), lua_str_val(mut vm, message)?]
+                                            },
+                                        }
+                                        lua_deliver_results(mut vm, out_r, vm.stack.len(), want)?
+                                    },
+                                    _ => {
+                                        let out_r: Vec<LuaVal> = [.Bool(false), lua_str_val(mut vm, "attempt to call a ${lua_type_name(target)} value")?]
+                                        lua_deliver_results(mut vm, out_r, vm.stack.len(), want)?
+                                    },
+                                }
+                            } else {
+                                let res = lua_call_native(mut vm, nid, args)?
+                                lua_deliver_results(mut vm, res, vm.stack.len(), want)?
+                            }
+                        },
+                        _ => fail LuaError { message: "attempt to call a ${lua_type_name(fn_val)} value" },
+                    }
+                },
+                .Return(fixed) | .ReturnLast(fixed) => {
+                    let nret = if op is .ReturnLast(_) { fixed.to_u64() + vm.last_nret } else { fixed.to_u64() }
+                    let res: Vec<LuaVal> = Vec.filled(nret, .Nil)
+                    let i = nret
+                    while i > 0 { i -= 1; res[i] = lua_pop(mut vm)? }
+                    let fbase = vm.frames[fi].base
+                    let fwant = vm.frames[fi].want_ret
+                    let fis_pc = vm.frames[fi].is_pcall
+                    vm.frames.truncate(fi)
+                    if fi == stop_depth {
+                        return .Done { results: move res }
+                    }
+                    if fis_pc {
+                        let wrapped: Vec<LuaVal> = [.Bool(true)]
+                        for x in res { wrapped.push(x) }
+                        lua_deliver_results(mut vm, wrapped, fbase, fwant)?
+                    } else {
+                        lua_deliver_results(mut vm, res, fbase, fwant)?
+                    }
+                },
+                .SetLastNret(n) => { vm.last_nret = n.to_u64() },
+                .PushLastNret => { lua_push(mut vm, .Num(vm.last_nret.to_f64()))? },
+            }
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        if step_err is .Some(LuaError { message }) {
+            if lua_raise(mut vm, message) is .Some(fatal) {
+                return .Error { message: fatal.message }
+            }
+        }
+    }
+    .Done { results: [] }
+}

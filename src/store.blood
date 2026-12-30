@@ -35,6 +35,8 @@ enum ValueKind {
     HashPacked,
     ListPacked,
     Hll,
+    Stream,
+    VectorSet,
 }
 
 @derive(Copy)
@@ -52,6 +54,8 @@ priv fn value_kind_code(k: ValueKind) -> u64 {
         .HashPacked => 6u64,
         .ListPacked => 7u64,
         .Hll => 8u64,
+        .Stream => 9u64,
+        .VectorSet => 10u64,
     }
 }
 
@@ -65,6 +69,8 @@ priv fn value_kind_from_code(c: u64) -> ValueKind {
     else if c == 6u64 { .HashPacked }
     else if c == 7u64 { .ListPacked }
     else if c == 8u64 { .Hll }
+    else if c == 9u64 { .Stream }
+    else if c == 10u64 { .VectorSet }
     else { .StrBytes }
 }
 
@@ -75,6 +81,8 @@ fn value_kind_name(k: ValueKind) -> str {
         .List | .ListPacked => "list",
         .Set => "set",
         .ZSet => "zset",
+        .Stream => "stream",
+        .VectorSet => "vectorset",
     }
 }
 
@@ -301,6 +309,10 @@ struct Store {
     free_zsets: Vec<u32> = [],
     hlls: Vec<HllVal> = [],
     free_hlls: Vec<u32> = [],
+    streams: Vec<StreamVal> = [],
+    free_streams: Vec<u32> = [],
+    vsets: Vec<VSetVal> = [],
+    free_vsets: Vec<u32> = [],
     scratch: Vec<u8> = [],
     sip_key: std.crypto.SipKey = std.crypto.SipKey.from_bytes([0u8; 16]),
     compact_cursor: u64 = 0,
@@ -638,6 +650,8 @@ fn entry_bytes_in_store(store: Store, idx: u64) -> u64 {
         .Set => ENTRY_OVERHEAD + e.key_ref.len() + store.sets[e.val_word].byte_cost,
         .ZSet => ENTRY_OVERHEAD + e.key_ref.len() + store.zsets[e.val_word].byte_cost,
         .Hll => ENTRY_OVERHEAD + e.key_ref.len() + store.hlls[e.val_word].byte_cost,
+        .Stream => ENTRY_OVERHEAD + e.key_ref.len() + store.streams[e.val_word].byte_cost,
+        .VectorSet => ENTRY_OVERHEAD + e.key_ref.len() + store.vsets[e.val_word].byte_cost,
     }
 }
 
@@ -711,6 +725,34 @@ priv fn alloc_hll_slot(mut store: Store, move h: HllVal) -> u32 {
     }
 }
 
+priv fn alloc_stream_slot(mut store: Store, move s: StreamVal) -> u32 {
+    if !store.free_streams.is_empty() {
+        let last = store.free_streams.len() - 1
+        let id = store.free_streams[last]
+        store.free_streams.truncate(last)
+        store.streams[id.to_u64()] = move s
+        id
+    } else {
+        let id = store.streams.len().to_u32()
+        store.streams.push(move s)
+        id
+    }
+}
+
+priv fn alloc_vset_slot(mut store: Store, move vs: VSetVal) -> u32 {
+    if !store.free_vsets.is_empty() {
+        let last = store.free_vsets.len() - 1
+        let id = store.free_vsets[last]
+        store.free_vsets.truncate(last)
+        store.vsets[id.to_u64()] = move vs
+        id
+    } else {
+        let id = store.vsets.len().to_u32()
+        store.vsets.push(move vs)
+        id
+    }
+}
+
 priv fn release_payload_only(mut store: Store, kind: ValueKind, val_word: u64) -> u64 {
     match kind {
         .StrBytes | .HashPacked | .ListPacked => {
@@ -756,6 +798,20 @@ priv fn release_payload_only(mut store: Store, kind: ValueKind, val_word: u64) -
             let cost = store.hlls[id].byte_cost
             hll_reset(mut store.hlls[id])
             store.free_hlls.push(id.to_u32())
+            cost
+        },
+        .Stream => {
+            let id = val_word
+            let cost = store.streams[id].byte_cost
+            stream_reset(mut store.streams[id])
+            store.free_streams.push(id.to_u32())
+            cost
+        },
+        .VectorSet => {
+            let id = val_word
+            let cost = store.vsets[id].byte_cost
+            vset_reset(mut store.vsets[id])
+            store.free_vsets.push(id.to_u32())
             cost
         },
     }
@@ -831,6 +887,12 @@ fn store_allocated_bytes(store: Store) -> u64 {
     }
     for h in store.hlls {
         total += hll_allocated_bytes(h)
+    }
+    for s in store.streams {
+        total += stream_allocated_bytes(s)
+    }
+    for vs in store.vsets {
+        total += vset_allocated_bytes(vs)
     }
     total
 }
@@ -1296,6 +1358,10 @@ priv fn maybe_shrink(mut store: Store) {
         store.free_zsets = []
         store.hlls = []
         store.free_hlls = []
+        store.streams = []
+        store.free_streams = []
+        store.vsets = []
+        store.free_vsets = []
         store.scratch = []
         store.peak_len = 0
         store.compact_cursor = 0
@@ -1354,6 +1420,10 @@ fn clear(mut store: Store) {
     store.free_zsets = []
     store.hlls = []
     store.free_hlls = []
+    store.streams = []
+    store.free_streams = []
+    store.vsets = []
+    store.free_vsets = []
     store.scratch = []
     store.compact_cursor = 0
     store.peak_len = 0

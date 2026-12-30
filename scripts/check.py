@@ -138,7 +138,7 @@ def check_x2b(sock, reader):
     items = [read_item() for _ in range(14)]
     info = dict(zip(items[::2], items[1::2], strict=True))
     assert info[b"server"] == b"x2b", info
-    assert info[b"version"] == b"0.7.0", info
+    assert info[b"version"] == b"0.8.0", info
     assert info[b"proto"] == 2, info
     assert info[b"mode"] == b"standalone", info
     assert info[b"role"] == b"master", info

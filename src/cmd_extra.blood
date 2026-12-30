@@ -350,6 +350,59 @@ priv fn copy_key_cmd(
             aof_pfset(mut aof, dst, is_dense, raw)
             if sexp != NO_EXPIRY { aof_expire(mut aof, dst, wall_expiry(sexp, wall_offset_ms)) }
         },
+        .Stream => {
+            let ns = stream_clone(store.streams[se.val_word])
+            let cost = ns.byte_cost
+            let sid_dst = alloc_stream_slot(mut store, move ns)
+            let _ = insert_raw_entry(mut store, dst, .Stream, sid_dst.to_u64(), cost, sexp, now_ms)
+            let s = store.streams[sid_dst.to_u64()]
+            for blk in s.blocks {
+                for sl in blk.entries {
+                    if sl.deleted { continue }
+                    let fields: Vec<Vec<u8>> = []
+                    let vals: Vec<Vec<u8>> = []
+                    let pos = sl.pay_off.to_u64()
+                    for _ in 0..sl.field_count.to_u64() {
+                        let fidx = std.bytes.load_u16_le(blk.payload, pos).to_u64()
+                        let vlen = std.bytes.load_u32_le(blk.payload, pos + 2).to_u64()
+                        let foff = blk.field_offs[fidx].to_u64()
+                        let flen = blk.field_lens[fidx].to_u64()
+                        fields.push(blk.field_dict[foff..foff + flen].to_vec())
+                        vals.push(blk.payload[pos + 6..pos + 6 + vlen].to_vec())
+                        pos += 6 + vlen
+                    }
+                    aof_xadd(mut aof, dst, sl.id, fields, vals)
+                }
+            }
+            aof_xsetid(mut aof, dst, s.last_id, true, s.entries_added, true, s.max_deleted_id)
+            for g in s.groups {
+                aof_xgroup(mut aof, 0u8, true, dst, g.name, "", g.last_id, g.entries_read)
+                for c in g.consumers {
+                    aof_xgroup(mut aof, 3u8, false, dst, g.name, c.name, sid_zero(), 0)
+                }
+                for pe in g.pel {
+                    let ci = pe.consumer_idx.to_u64()
+                    if ci < g.consumers.len() {
+                        aof_xgroup_deliver(mut aof, false, dst, g.name, g.consumers[ci].name, pe.id, pe.delivery_ms, pe.delivery_count)
+                    }
+                }
+            }
+            if sexp != NO_EXPIRY { aof_expire(mut aof, dst, wall_expiry(sexp, wall_offset_ms)) }
+        },
+        .VectorSet => {
+            let nvs = vset_clone(store.vsets[se.val_word])
+            let cost = nvs.byte_cost
+            let vid_dst = alloc_vset_slot(mut store, move nvs)
+            let _ = insert_raw_entry(mut store, dst, .VectorSet, vid_dst.to_u64(), cost, sexp, now_ms)
+            let vs = store.vsets[vid_dst.to_u64()]
+            for ni in 0..vs.nodes.len() {
+                if vs.nodes[ni].deleted { continue }
+                let fv = v_decode_node_f32(vs, ni)
+                let raw = v_f32_to_le_bytes(fv)
+                aof_vadd(mut aof, dst, v_node_name(vs, ni), v_node_attr(vs, ni), vs.quant, vs.m, vs.ef_construction, vs.dim, raw)
+            }
+            if sexp != NO_EXPIRY { aof_expire(mut aof, dst, wall_expiry(sexp, wall_offset_ms)) }
+        },
     }
     note_key_mutated(mut store, dst)
     .Copied
@@ -2094,6 +2147,869 @@ priv fn exec_extra_cmd(
             note_key_mutated(mut store, dst)
             number(mut out, rlen.to_i64())
         },
+        .GetSet => {
+            if count != 3 { return wrong_arity(mut out, "getset") }
+            let key = arg(bytes, spans, 1)
+            let value = arg(bytes, spans, 2)
+            let existing = lookup(mut store, key, now_ms)
+            if existing is .Some(idx) && !entry_is_string(store, idx) { fail WrongType {} }
+            if store.max_memory > 0 {
+                let delta = entry_growth_bytes(store, existing, key, value.len())
+                ensure_memory(mut store, mut aof, delta, now_ms, existing is .Some(_), key)?
+                existing = lookup(mut store, key, now_ms)
+            }
+            if existing is .Some(idx) {
+                write_bulk_value(store, idx, mut out)
+            } else {
+                write_null(mut out, session.proto)
+            }
+            set(mut store, key, value, NO_EXPIRY, now_ms)
+            if aof_enabled(aof) {
+                aof_put(mut aof, key, value, NO_EXPIRY)
+            }
+        },
+        .SetEx | .PsetEx => {
+            if count != 4 { return wrong_arity(mut out, cmd_name(cmd)) }
+            let key = arg(bytes, spans, 1)
+            let unit_ms: i64 = if cmd is .SetEx { 1000 } else { 1 }
+            let duration = integer(arg(bytes, spans, 2))?
+            if duration <= 0 { fail InvalidExpiry {} }
+            let value = arg(bytes, spans, 3)
+            let end_ms = deadline_checked(now_ms, duration, unit_ms, wall_offset_ms)?
+            if store.max_memory > 0 {
+                let existing = lookup(mut store, key, now_ms)
+                let delta = entry_growth_bytes(store, existing, key, value.len())
+                ensure_memory(mut store, mut aof, delta, now_ms, existing is .Some(_), key)?
+            }
+            set(mut store, key, value, end_ms, now_ms)
+            if aof_enabled(aof) {
+                aof_put(mut aof, key, value, wall_expiry(end_ms, wall_offset_ms))
+            }
+            out.push_str("+OK\r\n")
+        },
+        .DelEx => {
+            if count != 2 && count != 4 { return wrong_arity(mut out, "delex") }
+            let key = arg(bytes, spans, 1)
+            if count == 2 {
+                if lookup_slot(mut store, key, now_ms) is .Some(found) {
+                    remove_slot_and_shrink(mut store, found.entry, found.slot)
+                    aof_del(mut aof, key)
+                    number(mut out, 1)
+                } else {
+                    number(mut out, 0)
+                }
+                return
+            }
+            let opt = arg(bytes, spans, 2)
+            let want_eq = if eq_letters(opt, "ifeq") { true }
+                else if eq_letters(opt, "ifne") { false }
+                else { fail SyntaxError {} }
+            let target = arg(bytes, spans, 3)
+            let .Some(found) = lookup_slot(mut store, key, now_ms) else {
+                number(mut out, 0)
+                return
+            }
+            let tmp = std.bytes.Bytes.new()
+            let cur = bitmap_read_bytes(store, found.entry, mut tmp)?
+            let eq = std.bytes.eq(cur, target)
+            if eq == want_eq {
+                remove_slot_and_shrink(mut store, found.entry, found.slot)
+                aof_del(mut aof, key)
+                number(mut out, 1)
+            } else {
+                number(mut out, 0)
+            }
+        },
+        .MsetEx => {
+            if count < 4 { return wrong_arity(mut out, "msetex") }
+            let numkeys_i = integer(arg(bytes, spans, 1))?
+            if numkeys_i <= 0 {
+                out.push_str("-ERR numkeys must be > 0\r\n")
+                return
+            }
+            let numkeys = numkeys_i.to_u64()
+            if numkeys > (count - 2) / 2 { fail SyntaxError {} }
+            let opts_start = 2 + numkeys * 2
+            let nx = false
+            let xx = false
+            let keep_ttl = false
+            let exp_set = false
+            let expires_at_ms = NO_EXPIRY
+            let op_i = opts_start
+            while op_i < count {
+                let opt = arg(bytes, spans, op_i)
+                if eq_letters(opt, "nx") {
+                    nx = true
+                    op_i += 1
+                } else if eq_letters(opt, "xx") {
+                    xx = true
+                    op_i += 1
+                } else if eq_letters(opt, "keepttl") {
+                    if exp_set { fail SyntaxError {} }
+                    keep_ttl = true
+                    exp_set = true
+                    op_i += 1
+                } else if eq_letters(opt, "ex") || eq_letters(opt, "px") {
+                    if exp_set || op_i + 1 >= count { fail SyntaxError {} }
+                    let unit_ms: i64 = if eq_letters(opt, "ex") { 1000 } else { 1 }
+                    let dur = integer(arg(bytes, spans, op_i + 1))?
+                    if dur <= 0 { fail InvalidExpiry {} }
+                    expires_at_ms = deadline_checked(now_ms, dur, unit_ms, wall_offset_ms)?
+                    exp_set = true
+                    op_i += 2
+                } else if eq_letters(opt, "exat") || eq_letters(opt, "pxat") {
+                    if exp_set || op_i + 1 >= count { fail SyntaxError {} }
+                    let unit_ms: i64 = if eq_letters(opt, "exat") { 1000 } else { 1 }
+                    let ts = integer(arg(bytes, spans, op_i + 1))?
+                    if ts <= 0 { fail InvalidExpiry {} }
+                    expires_at_ms = abs_deadline_checked(now_ms, ts, unit_ms, wall_offset_ms)?
+                    exp_set = true
+                    op_i += 2
+                } else {
+                    fail SyntaxError {}
+                }
+            }
+            if nx && xx { fail SyntaxError {} }
+            if nx || xx {
+                for ki in 0..numkeys {
+                    let exists_k = lookup(mut store, arg(bytes, spans, 2 + ki * 2), now_ms) is .Some(_)
+                    if (nx && exists_k) || (xx && !exists_k) {
+                        number(mut out, 0)
+                        return
+                    }
+                }
+            }
+            let wrap_tx = !aof.in_tx && aof_enabled(aof)
+            if exp_set && !keep_ttl && expires_at_ms <= now_ms {
+                if wrap_tx { aof_tx_begin(mut aof) }
+                defer if wrap_tx { aof_tx_commit(mut aof) }
+                for ki in 0..numkeys {
+                    let key = arg(bytes, spans, 2 + ki * 2)
+                    if lookup_slot(mut store, key, now_ms) is .Some(found) {
+                        remove_slot_and_shrink(mut store, found.entry, found.slot)
+                        aof_del(mut aof, key)
+                    }
+                }
+                number(mut out, 1)
+                return
+            }
+            if store.max_memory > 0 {
+                let final_bytes: u64 = 0
+                let existing_bytes: u64 = 0
+                for ki in 0..numkeys {
+                    let p = 2 + ki * 2
+                    let key = arg(bytes, spans, p)
+                    let duplicated = for qk in (ki + 1)..numkeys {
+                        if std.bytes.eq(key, arg(bytes, spans, 2 + qk * 2)) {
+                            break true
+                        }
+                    } else { false }
+                    if !duplicated {
+                        let val = arg(bytes, spans, p + 1)
+                        final_bytes += ENTRY_OVERHEAD + key.len() + val.len()
+                        if lookup(mut store, key, now_ms) is .Some(idx) {
+                            existing_bytes += entry_bytes_in_store(store, idx)
+                        }
+                    }
+                }
+                if final_bytes > store.max_memory { fail OutOfMemory {} }
+                let needed: u64 = if final_bytes > existing_bytes { final_bytes - existing_bytes } else { 0 }
+                if needed > 0 {
+                    ensure_memory_except_spans(mut store, mut aof, needed, now_ms, bytes, spans[1..opts_start])?
+                }
+            }
+            if wrap_tx { aof_tx_begin(mut aof) }
+            defer if wrap_tx { aof_tx_commit(mut aof) }
+            for ki in 0..numkeys {
+                let p = 2 + ki * 2
+                let key = arg(bytes, spans, p)
+                let val = arg(bytes, spans, p + 1)
+                let final_exp = if keep_ttl {
+                    match lookup(mut store, key, now_ms) {
+                        .Some(idx) => entry_expiry(store, idx),
+                        .None => NO_EXPIRY,
+                    }
+                } else {
+                    expires_at_ms
+                }
+                set(mut store, key, val, final_exp, now_ms)
+                if aof_enabled(aof) {
+                    aof_put(mut aof, key, val, wall_expiry(final_exp, wall_offset_ms))
+                }
+            }
+            number(mut out, 1)
+        },
+        .Lcs => {
+            exec_lcs_cmd(mut store, session, bytes, spans, now_ms, reply_limit, mut out)?
+        },
+        .Sort | .SortRo => {
+            exec_sort_cmd(mut store, session, mut aof, cmd is .SortRo, bytes, spans, now_ms, reply_limit, mut out)?
+        },
         _ => out.push_str("-ERR unknown command\r\n"),
+    }
+}
+
+priv const LCS_MAX_CELLS: u64 = 134217728
+
+@overflow(wrap)
+priv fn lcs_popcount_u64(x: u64) -> u64 {
+    let v = x - ((x >> 1) & 0x5555555555555555u64)
+    v = (v & 0x3333333333333333u64) + ((v >> 2) & 0x3333333333333333u64)
+    v = (v + (v >> 4)) & 0x0f0f0f0f0f0f0f0fu64
+    (v * 0x0101010101010101u64) >> 56
+}
+
+@overflow(wrap)
+priv fn lcs_bit_step(peq: [u64], words: u64, ch: u8, mut state: [u64]) {
+    let base = ch.to_u64() * words
+    let carry: u64 = 0u64
+    for w in 0..words {
+        let s = state[w]
+        let u = s & peq[base + w]
+        let sum1 = s + u
+        let c1: u64 = if sum1 < s { 1u64 } else { 0u64 }
+        let sum2 = sum1 + carry
+        let c2: u64 = if sum2 < sum1 { 1u64 } else { 0u64 }
+        carry = c1 | c2
+        state[w] = sum2 | (s ^ u)
+    }
+}
+
+priv fn lcs_build_peq(rows_s: [u8], words: u64) -> Vec<u64> {
+    let peq: Vec<u64> = Vec.filled(256 * words, 0u64)
+    for i in 0..rows_s.len() {
+        let w = i / 64
+        let bit = 1u64 << (i % 64)
+        let idx = rows_s[i].to_u64() * words + w
+        peq[idx] = peq[idx] | bit
+    }
+    peq
+}
+
+priv fn lcs_bit_len_only(s1: [u8], s2: [u8]) -> u64 {
+    let a: [u8] = if s1.len() <= s2.len() { s1 } else { s2 }
+    let b: [u8] = if s1.len() <= s2.len() { s2 } else { s1 }
+    let m = a.len()
+    if m == 0 || b.is_empty() { return 0 }
+    let words = (m + 63) / 64
+    let peq = lcs_build_peq(a, words)
+    let state: Vec<u64> = Vec.filled(words, std.u64.MAX)
+    for ch in b {
+        lcs_bit_step(peq, words, ch, mut state)
+    }
+    let last_rem = m % 64
+    let last_mask: u64 = if last_rem == 0 { std.u64.MAX } else { (1u64 << last_rem) - 1u64 }
+    let total: u64 = 0
+    for w in 0..words {
+        let mask: u64 = if w + 1 == words { last_mask } else { std.u64.MAX }
+        total += lcs_popcount_u64((state[w] ^ std.u64.MAX) & mask)
+    }
+    total
+}
+
+priv fn lcs_bit_matrix(s1: [u8], s2: [u8]) -> (Vec<u64>, u64, u64) {
+    let m = s1.len()
+    let n = s2.len()
+    let words = (m + 63) / 64
+    let peq = lcs_build_peq(s1, words)
+    let state: Vec<u64> = Vec.filled(words, std.u64.MAX)
+    let mat: Vec<u64> = Vec.filled(n * words, 0u64)
+    for j in 0..n {
+        lcs_bit_step(peq, words, s2[j], mut state)
+        let off = j * words
+        for w in 0..words {
+            mat[off + w] = state[w]
+        }
+    }
+    let last_rem = m % 64
+    let last_mask: u64 = if last_rem == 0 { std.u64.MAX } else { (1u64 << last_rem) - 1u64 }
+    let total: u64 = 0
+    for w in 0..words {
+        let mask: u64 = if w + 1 == words { last_mask } else { std.u64.MAX }
+        total += lcs_popcount_u64((state[w] ^ std.u64.MAX) & mask)
+    }
+    (move mat, words, total)
+}
+
+@inline
+priv fn lcs_mat_is_eq_up(mat: [u64], words: u64, i: u64, j: u64) -> bool {
+    let r = i - 1
+    let w = r / 64
+    let bit = 1u64 << (r % 64)
+    (mat[(j - 1) * words + w] & bit) != 0u64
+}
+
+@cold
+priv fn exec_lcs_cmd(
+    mut store: Store,
+    session: Session,
+    bytes: [u8],
+    spans: [Span],
+    now_ms: i64,
+    reply_limit: u64,
+    mut out: std.bytes.Bytes,
+) fails { SyntaxError, InvalidInteger, WrongType } {
+    let count = spans.len()
+    if count < 3 { return wrong_arity(mut out, "lcs") }
+    let get_len = false
+    let get_idx = false
+    let with_match_len = false
+    let min_match_len: u64 = 0
+    let p: u64 = 3
+    while p < count {
+        let opt = arg(bytes, spans, p)
+        if eq_letters(opt, "len") {
+            get_len = true
+            p += 1
+        } else if eq_letters(opt, "idx") {
+            get_idx = true
+            p += 1
+        } else if eq_letters(opt, "minmatchlen") {
+            if p + 1 >= count { fail SyntaxError {} }
+            let mv = integer(arg(bytes, spans, p + 1))?
+            if mv < 0 {
+                out.push_str("-ERR value is not an integer or out of range\r\n")
+                return
+            }
+            min_match_len = mv.to_u64()
+            p += 2
+        } else if eq_letters(opt, "withmatchlen") {
+            with_match_len = true
+            p += 1
+        } else {
+            fail SyntaxError {}
+        }
+    }
+    if get_len && get_idx {
+        out.push_str("-ERR If you want both the length and indexes, please just use IDX.\r\n")
+        return
+    }
+    if with_match_len && !get_idx { fail SyntaxError {} }
+    let tmp = std.bytes.Bytes.new()
+    let s1: Vec<u8> = match lookup(mut store, arg(bytes, spans, 1), now_ms) {
+        .Some(idx) => bitmap_read_bytes(store, idx, mut tmp)?.to_vec(),
+        .None => [],
+    }
+    let s2: [u8] = match lookup(mut store, arg(bytes, spans, 2), now_ms) {
+        .Some(idx) => bitmap_read_bytes(store, idx, mut tmp)?,
+        .None => "",
+    }
+    let n1 = s1.len()
+    let n2 = s2.len()
+    if n1 == 0 || n2 == 0 {
+        if get_len {
+            number(mut out, 0)
+        } else if get_idx {
+            write_map_header(mut out, 2, session.proto)
+            out.push_str("$7\r\nmatches\r\n*0\r\n$3\r\nlen\r\n:0\r\n")
+        } else {
+            out.push_str("$0\r\n\r\n")
+        }
+        return
+    }
+    if get_len {
+        number(mut out, lcs_bit_len_only(s1, s2).to_i64())
+        return
+    }
+    let words = (n1 + 63) / 64
+    if n2 > 0 && words > LCS_MAX_CELLS / n2 {
+        out.push_str("-ERR LCS input too large\r\n")
+        return
+    }
+    let (mat, mat_words, lcs_len) = lcs_bit_matrix(s1, s2)
+    if !get_idx {
+        if bulk_resp_len(lcs_len) > reply_limit {
+            out.push_str("-ERR reply exceeds limit\r\n")
+            return
+        }
+        let rev_buf: Vec<u8> = Vec.filled(lcs_len, 0u8)
+        let wi = lcs_len
+        let i = n1
+        let j = n2
+        while i > 0 && j > 0 && wi > 0 {
+            if s1[i - 1] == s2[j - 1] {
+                wi -= 1
+                rev_buf[wi] = s1[i - 1]
+                i -= 1
+                j -= 1
+            } else if lcs_mat_is_eq_up(mat, mat_words, i, j) {
+                i -= 1
+            } else {
+                j -= 1
+            }
+        }
+        bulk(mut out, rev_buf)
+        return
+    }
+    // Backtrack contiguous match ranges.
+    let matches_a0: Vec<u64> = []
+    let matches_a1: Vec<u64> = []
+    let matches_b0: Vec<u64> = []
+    let matches_b1: Vec<u64> = []
+    let in_run = false
+    let a_end: u64 = 0
+    let b_end: u64 = 0
+    let a_start: u64 = 0
+    let b_start: u64 = 0
+    let i = n1
+    let j = n2
+    while i > 0 && j > 0 {
+        if s1[i - 1] == s2[j - 1] {
+            if !in_run {
+                in_run = true
+                a_end = i - 1
+                b_end = j - 1
+            }
+            a_start = i - 1
+            b_start = j - 1
+            i -= 1
+            j -= 1
+        } else {
+            if in_run {
+                let rlen = a_end - a_start + 1
+                if rlen >= min_match_len {
+                    matches_a0.push(a_start)
+                    matches_a1.push(a_end)
+                    matches_b0.push(b_start)
+                    matches_b1.push(b_end)
+                }
+                in_run = false
+            }
+            if lcs_mat_is_eq_up(mat, mat_words, i, j) {
+                i -= 1
+            } else {
+                j -= 1
+            }
+        }
+    }
+    if in_run {
+        let rlen = a_end - a_start + 1
+        if rlen >= min_match_len {
+            matches_a0.push(a_start)
+            matches_a1.push(a_end)
+            matches_b0.push(b_start)
+            matches_b1.push(b_end)
+        }
+    }
+    let out_start = out.len()
+    let mcount = matches_a0.len()
+    write_map_header(mut out, 2, session.proto)
+    out.push_str("$7\r\nmatches\r\n*$mcount\r\n")
+    let tuple_len: u64 = if with_match_len { 3 } else { 2 }
+    for mi in 0..mcount {
+        let a0 = matches_a0[mi]
+        let a1 = matches_a1[mi]
+        let b0 = matches_b0[mi]
+        let b1 = matches_b1[mi]
+        out.push_str("*$tuple_len\r\n*2\r\n")
+        number(mut out, a0.to_i64())
+        number(mut out, a1.to_i64())
+        out.push_str("*2\r\n")
+        number(mut out, b0.to_i64())
+        number(mut out, b1.to_i64())
+        if with_match_len {
+            number(mut out, (a1 - a0 + 1).to_i64())
+        }
+        if check_reply_limit(mut out, out_start, reply_limit) { return }
+    }
+    out.push_str("$3\r\nlen\r\n")
+    number(mut out, lcs_len.to_i64())
+    let _ = check_reply_limit(mut out, out_start, reply_limit)
+}
+
+priv fn sort_bytes_cmp(a: [u8], b: [u8]) -> i64 {
+    let min_n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..min_n {
+        if a[i] < b[i] { return -1 }
+        if a[i] > b[i] { return 1 }
+    }
+    if a.len() < b.len() { -1 }
+    else if a.len() > b.len() { 1 }
+    else { 0 }
+}
+
+priv fn sort_lookup_pattern(
+    mut store: Store,
+    pat: [u8],
+    elem: [u8],
+    now_ms: i64,
+    mut key_buf: std.bytes.Bytes,
+    mut val_buf: std.bytes.Bytes,
+) -> Option<[u8]> from { store, val_buf } {
+    let star_opt: Option<u64> = for i in 0..pat.len() {
+        if pat[i] == '*' { break .Some(i) }
+    } else { .None }
+    let .Some(star) = star_opt else { return .None }
+    let arrow_opt: Option<u64> = if pat.len() >= 2 {
+        for i in 0..(pat.len() - 1) {
+            if pat[i] == '-' && pat[i + 1] == '>' { break .Some(i) }
+        } else { .None }
+    } else { .None }
+    let is_hash_pat = false
+    let key_end = pat.len()
+    let field_start: u64 = 0
+    if arrow_opt is .Some(arrow) {
+        if star > arrow { return .None }
+        is_hash_pat = true
+        key_end = arrow
+        field_start = arrow + 2
+    }
+    key_buf.clear()
+    key_buf.push_bytes(pat[0..star])
+    key_buf.push_bytes(elem)
+    if star + 1 < key_end {
+        key_buf.push_bytes(pat[star + 1..key_end])
+    }
+    let .Some(idx) = lookup(mut store, key_buf, now_ms) else { return .None }
+    if is_hash_pat {
+        if !is_hash(entry_kind(store, idx)) { return .None }
+        let field = pat[field_start..pat.len()]
+        let .Some(idx2) = hash_live_field_check(mut store, idx, key_buf, field, now_ms) else { return .None }
+        let .Some(copied) = hash_get_field_copy(store, idx2, field) else { return .None }
+        val_buf.clear()
+        val_buf.push_bytes(copied)
+        .Some(val_buf)
+    } else {
+        if !entry_is_string(store, idx) { return .None }
+        if entry_is_int(store, idx) {
+            val_buf.clear()
+            val_buf.push_i64(entry_int(store, idx))
+            .Some(val_buf)
+        } else {
+            val_buf.clear()
+            val_buf.push_bytes(entry_bytes_val(store, idx))
+            .Some(val_buf)
+        }
+    }
+}
+
+priv fn sort_item_cmp(
+    a: u64,
+    b: u64,
+    elems: [Vec<u8>],
+    has_by: bool,
+    alpha: bool,
+    desc: bool,
+    num_keys: [f64],
+    str_keys: [Vec<u8>],
+) -> i64 {
+    let cmp: i64 = 0
+    if alpha {
+        if has_by {
+            cmp = sort_bytes_cmp(str_keys[a], str_keys[b])
+            if cmp == 0 {
+                cmp = sort_bytes_cmp(elems[a], elems[b])
+            }
+        } else {
+            cmp = sort_bytes_cmp(elems[a], elems[b])
+        }
+    } else {
+        let ka = num_keys[a]
+        let kb = num_keys[b]
+        if ka < kb { cmp = -1 }
+        else if ka > kb { cmp = 1 }
+        else { cmp = sort_bytes_cmp(elems[a], elems[b]) }
+    }
+    if desc { cmp = -cmp }
+    if cmp != 0 { cmp }
+    else if a < b { -1 }
+    else if a > b { 1 }
+    else { 0 }
+}
+
+priv fn sort_mergesort(
+    mut order: Vec<u64>,
+    elems: [Vec<u8>],
+    has_by: bool,
+    alpha: bool,
+    desc: bool,
+    num_keys: [f64],
+    str_keys: [Vec<u8>],
+) {
+    let n = order.len()
+    if n < 2 { return }
+    let scratch: Vec<u64> = Vec.filled(n, 0)
+    let width: u64 = 1
+    while width < n {
+        let left: u64 = 0
+        while left < n {
+            let mid = if left + width < n { left + width } else { n }
+            let right = if mid + width < n { mid + width } else { n }
+            let i = left
+            let j = mid
+            let k = left
+            while i < mid && j < right {
+                if sort_item_cmp(order[i], order[j], elems, has_by, alpha, desc, num_keys, str_keys) <= 0 {
+                    scratch[k] = order[i]
+                    i += 1
+                } else {
+                    scratch[k] = order[j]
+                    j += 1
+                }
+                k += 1
+            }
+            while i < mid {
+                scratch[k] = order[i]
+                i += 1
+                k += 1
+            }
+            while j < right {
+                scratch[k] = order[j]
+                j += 1
+                k += 1
+            }
+            for x in left..right {
+                order[x] = scratch[x]
+            }
+            left += width * 2
+        }
+        width *= 2
+    }
+}
+
+@cold
+priv fn exec_sort_cmd(
+    mut store: Store,
+    session: Session,
+    mut aof: Aof,
+    is_ro: bool,
+    bytes: [u8],
+    spans: [Span],
+    now_ms: i64,
+    reply_limit: u64,
+    mut out: std.bytes.Bytes,
+) fails { SyntaxError, InvalidInteger, OutOfMemory, WrongType } {
+    let count = spans.len()
+    if count < 2 { return wrong_arity(mut out, if is_ro { "sort_ro" } else { "sort" }) }
+    let key = arg(bytes, spans, 1)
+    let has_by = false
+    let by_nosort = false
+    let by_pat: [u8] = ""
+    let has_limit = false
+    let offset: i64 = 0
+    let limit_count: i64 = -1
+    let alpha = false
+    let desc = false
+    let has_store = false
+    let dst: [u8] = ""
+    let get_pats: Vec<Span> = []
+    let p: u64 = 2
+    while p < count {
+        let opt = arg(bytes, spans, p)
+        if eq_letters(opt, "by") {
+            if p + 1 >= count { fail SyntaxError {} }
+            let bp = arg(bytes, spans, p + 1)
+            if eq_letters(bp, "nosort") {
+                by_nosort = true
+                has_by = false
+            } else {
+                by_nosort = false
+                has_by = true
+                by_pat = bp
+            }
+            p += 2
+        } else if eq_letters(opt, "limit") {
+            if p + 2 >= count { fail SyntaxError {} }
+            has_limit = true
+            offset = integer(arg(bytes, spans, p + 1))?
+            limit_count = integer(arg(bytes, spans, p + 2))?
+            p += 3
+        } else if eq_letters(opt, "get") {
+            if p + 1 >= count { fail SyntaxError {} }
+            get_pats.push(spans[p + 1])
+            p += 2
+        } else if eq_letters(opt, "asc") {
+            desc = false
+            p += 1
+        } else if eq_letters(opt, "desc") {
+            desc = true
+            p += 1
+        } else if eq_letters(opt, "alpha") {
+            alpha = true
+            p += 1
+        } else if eq_letters(opt, "store") {
+            if is_ro || p + 1 >= count { fail SyntaxError {} }
+            has_store = true
+            dst = arg(bytes, spans, p + 1)
+            p += 2
+        } else {
+            fail SyntaxError {}
+        }
+    }
+    let src_opt = lookup(mut store, key, now_ms)
+    let elems: Vec<Vec<u8>> = []
+    if src_opt is .Some(idx) {
+        let kind = entry_kind(store, idx)
+        if kind is .ListPacked || kind is .List {
+            let n = list_len_at(store, idx)
+            for i in 0..n {
+                if list_elem_at(store, idx, i) is .Some(e) {
+                    elems.push(e.to_vec())
+                }
+            }
+        } else if kind is .Set {
+            let s = store.sets[store.entries[idx].val_word]
+            let n = set_val_len(s)
+            let tmp = std.bytes.Bytes.new()
+            for i in 0..n {
+                let m = set_val_member_at(s, i, mut tmp)
+                elems.push(m.to_vec())
+            }
+        } else if kind is .ZSet {
+            let z = store.zsets[store.entries[idx].val_word]
+            let n = zset_val_len(z)
+            for i in 0..n {
+                elems.push(zmember_bytes(z, i).to_vec())
+            }
+        } else {
+            fail WrongType {}
+        }
+    } else {
+        if has_store {
+            let _ = remove_key(mut store, dst)
+            aof_del(mut aof, dst)
+            note_key_mutated(mut store, dst)
+            number(mut out, 0)
+        } else {
+            out.push_str("*0\r\n")
+        }
+        return
+    }
+    let n = elems.len()
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { order.push(i) }
+    if !by_nosort && n > 0 {
+        let num_keys: Vec<f64> = []
+        let str_keys: Vec<Vec<u8>> = []
+        let key_buf = std.bytes.Bytes.new()
+        let val_buf = std.bytes.Bytes.new()
+        if alpha {
+            if has_by {
+                for i in 0..n {
+                    match sort_lookup_pattern(mut store, by_pat, elems[i], now_ms, mut key_buf, mut val_buf) {
+                        .Some(v) => str_keys.push(v.to_vec()),
+                        .None => str_keys.push([]),
+                    }
+                }
+            }
+        } else {
+            for i in 0..n {
+                let raw_opt: Option<[u8]> = if has_by {
+                    sort_lookup_pattern(mut store, by_pat, elems[i], now_ms, mut key_buf, mut val_buf)
+                } else {
+                    .Some(elems[i])
+                }
+                match raw_opt {
+                    .Some(raw) => {
+                        let fv = try { parse_redis_f64(raw)? } catch {
+                            InvalidFloat {} => {
+                                out.push_str("-ERR One or more scores can't be converted into double\r\n")
+                                return
+                            },
+                        }
+                        if !std.f64.is_finite(fv) {
+                            out.push_str("-ERR One or more scores can't be converted into double\r\n")
+                            return
+                        }
+                        num_keys.push(fv)
+                    },
+                    .None => num_keys.push(0.0),
+                }
+            }
+        }
+        sort_mergesort(mut order, elems, has_by, alpha, desc, num_keys, str_keys)
+    }
+    let start_i: u64 = 0
+    let end_i: u64 = n
+    if has_limit {
+        if offset >= n.to_i64() || limit_count == 0 {
+            start_i = n
+            end_i = n
+        } else {
+            start_i = if offset < 0 { 0 } else { offset.to_u64() }
+            if limit_count > 0 {
+                let lim = limit_count.to_u64()
+                end_i = if lim > n - start_i { n } else { start_i + lim }
+            }
+        }
+    }
+    let selected = end_i - start_i
+    let use_gets = !get_pats.is_empty()
+    let get_count: u64 = if use_gets { get_pats.len() } else { 1 }
+    let key_buf = std.bytes.Bytes.new()
+    let val_buf = std.bytes.Bytes.new()
+    if has_store {
+        let result_items: Vec<Vec<u8>> = []
+        let total_elem_bytes: u64 = 0
+        for oi in start_i..end_i {
+            let elem = elems[order[oi]]
+            if use_gets {
+                for gsp in get_pats {
+                    let gpat = bytes[gsp.start..gsp.end]
+                    if std.bytes.eq(gpat, "#") {
+                        total_elem_bytes += elem.len()
+                        result_items.push(elem.clone())
+                    } else {
+                        match sort_lookup_pattern(mut store, gpat, elem, now_ms, mut key_buf, mut val_buf) {
+                            .Some(v) => {
+                                total_elem_bytes += v.len()
+                                result_items.push(v.to_vec())
+                            },
+                            .None => result_items.push([]),
+                        }
+                    }
+                }
+            } else {
+                total_elem_bytes += elem.len()
+                result_items.push(elem.clone())
+            }
+        }
+        let rlen = result_items.len()
+        if store.max_memory > 0 && rlen > 0 {
+            let dst_opt = lookup(mut store, dst, now_ms)
+            let old_dst_bytes: u64 = match dst_opt {
+                .Some(didx) => entry_bytes_in_store(store, didx),
+                .None => 0,
+            }
+            let new_dst_bytes = ENTRY_OVERHEAD + dst.len() + total_elem_bytes + rlen * 16
+            if new_dst_bytes > old_dst_bytes {
+                ensure_memory(mut store, mut aof, new_dst_bytes - old_dst_bytes, now_ms, dst_opt is .Some(_), dst)?
+            }
+        }
+        let _ = remove_key(mut store, dst)
+        let wrap_tx = !aof.in_tx && aof_enabled(aof)
+        if wrap_tx { aof_tx_begin(mut aof) }
+        defer if wrap_tx { aof_tx_commit(mut aof) }
+        aof_del(mut aof, dst)
+        for item in result_items {
+            let _ = list_push_one(mut store, dst, item, false, now_ms)?
+            aof_rpush(mut aof, dst, item)
+        }
+        note_key_mutated(mut store, dst)
+        number(mut out, rlen.to_i64())
+        return
+    }
+    let out_start = out.len()
+    let total_out = selected * get_count
+    out.push_str("*$total_out\r\n")
+    for oi in start_i..end_i {
+        let elem = elems[order[oi]]
+        if use_gets {
+            for gsp in get_pats {
+                let gpat = bytes[gsp.start..gsp.end]
+                if std.bytes.eq(gpat, "#") {
+                    bulk(mut out, elem)
+                } else {
+                    match sort_lookup_pattern(mut store, gpat, elem, now_ms, mut key_buf, mut val_buf) {
+                        .Some(v) => bulk(mut out, v),
+                        .None => write_null(mut out, session.proto),
+                    }
+                }
+                if check_reply_limit(mut out, out_start, reply_limit) { return }
+            }
+        } else {
+            bulk(mut out, elem)
+            if check_reply_limit(mut out, out_start, reply_limit) { return }
+        }
     }
 }

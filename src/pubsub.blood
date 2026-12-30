@@ -1,7 +1,7 @@
 namespace x2b
 
 struct PubEvent {
-    is_pattern: bool,
+    kind: u8, // 0=message, 1=pmessage, 2=smessage
     pattern: Vec<u8>,
     channel: Vec<u8>,
     message: Vec<u8>,
@@ -13,10 +13,28 @@ priv struct PubSubEntry {
     clients: Vec<u64>,
 }
 
+struct RawPush {
+    target: u64,
+    payload: Vec<u8>,
+}
+
+struct TrackBcast {
+    client_id: u64,
+    prefix: Vec<u8>,
+    noloop: bool,
+}
+
 struct PubSub {
     channels: Vec<PubSubEntry> = [],
     patterns: Vec<PubSubEntry> = [],
+    shard_channels: Vec<PubSubEntry> = [],
     pending: Vec<PubEvent> = [],
+    monitors: Vec<u64> = [],
+    raw_pushes: Vec<RawPush> = [],
+    tracking_keys: Map<u64, Vec<u64>> = Map.new(),
+    tracking_bcast: Vec<TrackBcast> = [],
+    tracking_noloop: Map<u64, bool> = Map.new(),
+    tracking_active: u64 = 0,
 }
 
 priv fn pubsub_find_entry(entries: [PubSubEntry], name: [u8]) -> Option<u64> {
@@ -127,6 +145,77 @@ fn pubsub_drop_pending_for(mut pubsub: PubSub, client_id: u64) {
         }
     }
     pubsub.pending.truncate(keep)
+    let rkeep: u64 = 0
+    for i in 0..pubsub.raw_pushes.len() {
+        if pubsub.raw_pushes[i].target != client_id {
+            if rkeep != i {
+                pubsub.raw_pushes.swap(rkeep, i)
+            }
+            rkeep += 1
+        }
+    }
+    pubsub.raw_pushes.truncate(rkeep)
+}
+
+priv fn pubsub_remove_monitor(mut pubsub: PubSub, client_id: u64) {
+    let i: u64 = 0
+    while i < pubsub.monitors.len() {
+        if pubsub.monitors[i] == client_id {
+            let last = pubsub.monitors.len() - 1
+            pubsub.monitors[i] = pubsub.monitors[last]
+            pubsub.monitors.truncate(last)
+            return
+        }
+        i += 1
+    }
+}
+
+priv fn pubsub_remove_tracking(mut pubsub: PubSub, client_id: u64) {
+    let was_active = false
+    if pubsub.tracking_noloop.remove(client_id) is .Some(_) {
+        was_active = true
+    }
+    let bi: u64 = 0
+    while bi < pubsub.tracking_bcast.len() {
+        if pubsub.tracking_bcast[bi].client_id == client_id {
+            let last = pubsub.tracking_bcast.len() - 1
+            if bi != last {
+                pubsub.tracking_bcast.swap(bi, last)
+            }
+            pubsub.tracking_bcast.truncate(last)
+            was_active = true
+        } else {
+            bi += 1
+        }
+    }
+    if was_active && pubsub.tracking_active > 0 {
+        pubsub.tracking_active -= 1
+    }
+    if pubsub.tracking_keys.is_empty() { return }
+    let empty_keys: Vec<u64> = []
+    let key_hashes: Vec<u64> = []
+    for kh in pubsub.tracking_keys.keys_view() {
+        key_hashes.push(kh)
+    }
+    let vals = pubsub.tracking_keys.values_view_mut()
+    for ki in 0..vals.len() {
+        let ci: u64 = 0
+        while ci < vals[ki].len() {
+            if vals[ki][ci] == client_id {
+                let last = vals[ki].len() - 1
+                vals[ki][ci] = vals[ki][last]
+                vals[ki].truncate(last)
+            } else {
+                ci += 1
+            }
+        }
+        if vals[ki].is_empty() {
+            empty_keys.push(key_hashes[ki])
+        }
+    }
+    for kh in empty_keys {
+        let _ = pubsub.tracking_keys.remove(kh)
+    }
 }
 
 priv fn pubsub_subscribe(mut pubsub: PubSub, mut session: Session, channel: [u8]) {
@@ -157,11 +246,36 @@ priv fn pubsub_punsubscribe(mut pubsub: PubSub, mut session: Session, pattern: [
     }
 }
 
+priv fn pubsub_ssubscribe(mut pubsub: PubSub, mut session: Session, channel: [u8]) {
+    if pubsub_add_to_list(mut pubsub.shard_channels, channel, session.id) {
+        session.sub_count += 1
+        session_refresh_plain(mut session)
+    }
+}
+
+priv fn pubsub_sunsubscribe(mut pubsub: PubSub, mut session: Session, channel: [u8]) {
+    if pubsub_remove_from_list(mut pubsub.shard_channels, channel, session.id) {
+        if session.sub_count > 0 { session.sub_count -= 1 }
+        session_refresh_plain(mut session)
+    }
+}
+
 fn pubsub_unsubscribe_all(mut pubsub: PubSub, client_id: u64) {
-    if pubsub.channels.is_empty() && pubsub.patterns.is_empty() { return }
-    let dummy: Vec<Vec<u8>> = []
-    pubsub_remove_all_from_list(mut pubsub.channels, client_id, false, mut dummy)
-    pubsub_remove_all_from_list(mut pubsub.patterns, client_id, false, mut dummy)
+    if !pubsub.channels.is_empty() || !pubsub.patterns.is_empty() || !pubsub.shard_channels.is_empty() {
+        let dummy: Vec<Vec<u8>> = []
+        pubsub_remove_all_from_list(mut pubsub.channels, client_id, false, mut dummy)
+        pubsub_remove_all_from_list(mut pubsub.patterns, client_id, false, mut dummy)
+        pubsub_remove_all_from_list(mut pubsub.shard_channels, client_id, false, mut dummy)
+    }
+    if !pubsub.monitors.is_empty() {
+        pubsub_remove_monitor(mut pubsub, client_id)
+    }
+    if !pubsub.raw_pushes.is_empty() {
+        pubsub_drop_pending_for(mut pubsub, client_id)
+    }
+    if pubsub.tracking_active > 0 {
+        pubsub_remove_tracking(mut pubsub, client_id)
+    }
 }
 
 priv fn pubsub_publish(mut pubsub: PubSub, channel: [u8], message: [u8]) -> u64 {
@@ -170,7 +284,7 @@ priv fn pubsub_publish(mut pubsub: PubSub, channel: [u8], message: [u8]) -> u64 
         let count = pubsub.channels[idx].clients.len()
         if count > 0 {
             pubsub.pending.push(PubEvent {
-                is_pattern: false,
+                kind: 0u8,
                 pattern: [],
                 channel: channel.to_vec(),
                 message: message.to_vec(),
@@ -182,13 +296,31 @@ priv fn pubsub_publish(mut pubsub: PubSub, channel: [u8], message: [u8]) -> u64 
     for entry in pubsub.patterns {
         if glob_match(entry.name, channel) && !entry.clients.is_empty() {
             pubsub.pending.push(PubEvent {
-                is_pattern: true,
+                kind: 1u8,
                 pattern: entry.name.clone(),
                 channel: channel.to_vec(),
                 message: message.to_vec(),
                 targets: entry.clients.clone(),
             })
             delivered += entry.clients.len()
+        }
+    }
+    delivered
+}
+
+priv fn pubsub_spublish(mut pubsub: PubSub, channel: [u8], message: [u8]) -> u64 {
+    let delivered: u64 = 0
+    if pubsub_find_entry(pubsub.shard_channels, channel) is .Some(idx) {
+        let count = pubsub.shard_channels[idx].clients.len()
+        if count > 0 {
+            pubsub.pending.push(PubEvent {
+                kind: 2u8,
+                pattern: [],
+                channel: channel.to_vec(),
+                message: message.to_vec(),
+                targets: pubsub.shard_channels[idx].clients.clone(),
+            })
+            delivered += count
         }
     }
     delivered
@@ -205,9 +337,11 @@ priv fn pubsub_write_ack(mut out: std.bytes.Bytes, proto: Proto, kind: str, name
 fn pubsub_format_delivery_len(d: PubEvent) -> u64 {
     let clen = d.channel.len()
     let mlen = d.message.len()
-    if d.is_pattern {
+    if d.kind == 1u8 {
         let plen = d.pattern.len()
         4 + 14 + (1 + u64_digits(plen) + 2 + plen + 2) + (1 + u64_digits(clen) + 2 + clen + 2) + (1 + u64_digits(mlen) + 2 + mlen + 2)
+    } else if d.kind == 2u8 {
+        4 + 14 + (1 + u64_digits(clen) + 2 + clen + 2) + (1 + u64_digits(mlen) + 2 + mlen + 2)
     } else {
         4 + 13 + (1 + u64_digits(clen) + 2 + clen + 2) + (1 + u64_digits(mlen) + 2 + mlen + 2)
     }
@@ -215,9 +349,13 @@ fn pubsub_format_delivery_len(d: PubEvent) -> u64 {
 
 fn pubsub_format_delivery(d: PubEvent, proto: Proto, mut out: std.bytes.Bytes) {
     let prefix = if proto is .Resp3 { ">" } else { "*" }
-    if d.is_pattern {
+    if d.kind == 1u8 {
         out.push_str("${prefix}4\r\n$8\r\npmessage\r\n")
         bulk(mut out, d.pattern)
+        bulk(mut out, d.channel)
+        bulk(mut out, d.message)
+    } else if d.kind == 2u8 {
+        out.push_str("${prefix}3\r\n$8\r\nsmessage\r\n")
         bulk(mut out, d.channel)
         bulk(mut out, d.message)
     } else {
@@ -326,21 +464,72 @@ priv fn exec_pubsub_cmd(
                 }
             }
         },
+        .Ssubscribe => {
+            if count < 2 { return wrong_arity(mut out, "ssubscribe") }
+            let est: u64 = 0
+            let sim_cnt = session.sub_count
+            for i in 1..count {
+                let ch = arg(bytes, spans, i)
+                sim_cnt += 1
+                let add = 1 + u64_digits(3) + 2 + bulk_resp_len(10) + bulk_resp_len(ch.len()) + 1 + u64_digits(sim_cnt) + 2
+                if add > limits.reply_limit || est > limits.reply_limit - add {
+                    out.push_str("-ERR reply exceeds limit\r\n")
+                    return
+                }
+                est += add
+            }
+            for i in 1..count {
+                let ch = arg(bytes, spans, i)
+                pubsub_ssubscribe(mut pubsub, mut session, ch)
+                pubsub_write_ack(mut out, session.proto, "ssubscribe", ch, session.sub_count)
+            }
+        },
+        .Sunsubscribe => {
+            if count == 1 {
+                let removed: Vec<Vec<u8>> = []
+                pubsub_remove_all_from_list(mut pubsub.shard_channels, session.id, true, mut removed)
+                if removed.is_empty() {
+                    let prefix = if session.proto is .Resp3 { ">" } else { "*" }
+                    out.push_str("${prefix}3\r\n$12\r\nsunsubscribe\r\n")
+                    write_null(mut out, session.proto)
+                    number(mut out, session.sub_count.to_i64())
+                } else {
+                    for ch in removed {
+                        if session.sub_count > 0 { session.sub_count -= 1 }
+                        session_refresh_plain(mut session)
+                        pubsub_write_ack(mut out, session.proto, "sunsubscribe", ch, session.sub_count)
+                    }
+                }
+            } else {
+                for i in 1..count {
+                    let ch = arg(bytes, spans, i)
+                    pubsub_sunsubscribe(mut pubsub, mut session, ch)
+                    pubsub_write_ack(mut out, session.proto, "sunsubscribe", ch, session.sub_count)
+                }
+            }
+        },
         .Publish => {
             if count != 3 { return wrong_arity(mut out, "publish") }
             let n = pubsub_publish(mut pubsub, arg(bytes, spans, 1), arg(bytes, spans, 2))
             number(mut out, n.to_i64())
         },
+        .Spublish => {
+            if count != 3 { return wrong_arity(mut out, "spublish") }
+            let n = pubsub_spublish(mut pubsub, arg(bytes, spans, 1), arg(bytes, spans, 2))
+            number(mut out, n.to_i64())
+        },
         .Pubsub => {
             if count < 2 { return wrong_arity(mut out, "pubsub") }
             let sub = arg(bytes, spans, 1)
-            if eq_letters(sub, "channels") {
-                if count > 3 { return wrong_arity(mut out, "pubsub|channels") }
+            if eq_letters(sub, "channels") || eq_letters(sub, "shardchannels") {
+                let is_shard = eq_letters(sub, "shardchannels")
+                if count > 3 { return wrong_arity(mut out, if is_shard { "pubsub|shardchannels" } else { "pubsub|channels" }) }
                 let has_pat = count == 3
                 let pat: [u8] = if has_pat { arg(bytes, spans, 2) } else { "" }
                 let items = std.bytes.Bytes.new()
                 let n: u64 = 0
-                for entry in pubsub.channels {
+                let list = if is_shard { pubsub.shard_channels } else { pubsub.channels }
+                for entry in list {
                     if !has_pat || glob_match(pat, entry.name) {
                         bulk(mut items, entry.name)
                         n += 1
@@ -352,15 +541,17 @@ priv fn exec_pubsub_cmd(
                 }
                 out.push_str("*$n\r\n")
                 out.push_bytes(items)
-            } else if eq_letters(sub, "numsub") {
+            } else if eq_letters(sub, "numsub") || eq_letters(sub, "shardnumsub") {
+                let is_shard = eq_letters(sub, "shardnumsub")
+                let list = if is_shard { pubsub.shard_channels } else { pubsub.channels }
                 let out_start = out.len()
                 let pairs = count - 2
                 out.push_str("*${pairs * 2}\r\n")
                 for i in 2..count {
                     let ch = arg(bytes, spans, i)
                     bulk(mut out, ch)
-                    let cnt: i64 = match pubsub_find_entry(pubsub.channels, ch) {
-                        .Some(idx) => pubsub.channels[idx].clients.len().to_i64(),
+                    let cnt: i64 = match pubsub_find_entry(list, ch) {
+                        .Some(idx) => list[idx].clients.len().to_i64(),
                         .None => 0,
                     }
                     number(mut out, cnt)

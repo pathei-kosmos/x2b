@@ -247,6 +247,155 @@ priv fn geo_write_invalid_coords(mut out: std.bytes.Bytes, lon: f64, lat: f64) {
     out.push_str("-ERR invalid longitude,latitude pair $slon,$slat\r\n")
 }
 
+priv fn geo_exec_search(
+    mut store: Store,
+    mut aof: Aof,
+    src: [u8],
+    is_store: bool,
+    dst: [u8],
+    storedist: bool,
+    from_is_member: bool,
+    from_member: [u8],
+    init_clon: f64,
+    init_clat: f64,
+    is_box: bool,
+    radius_m: f64,
+    half_w: f64,
+    half_h: f64,
+    unit_scale: f64,
+    has_sort: bool,
+    desc: bool,
+    has_count: bool,
+    max_count: u64,
+    any_flag: bool,
+    withcoord: bool,
+    withdist: bool,
+    withhash: bool,
+    now_ms: i64,
+    reply_limit: u64,
+    mut out: std.bytes.Bytes,
+) fails { OutOfMemory, WrongType } {
+    let clon = init_clon
+    let clat = init_clat
+    let src_opt = lookup(mut store, src, now_ms)
+    let matches: Vec<GeoMatch> = []
+    if src_opt is .Some(sidx) {
+        if !(entry_kind(store, sidx) is .ZSet) { fail WrongType {} }
+        let z = store.zsets[store.entries[sidx].val_word]
+        if from_is_member {
+            let .Some(ms) = zset_val_score(z, store.sip_key, from_member) else {
+                out.push_str("-ERR could not decode requested zset member\r\n")
+                return
+            }
+            let (mlon, mlat) = geo_decode_52(ms.to_u64())
+            clon = mlon
+            clat = mlat
+        }
+        let bound_r = if is_box { std.f64.sqrt(half_w * half_w + half_h * half_h) } else { radius_m }
+        let ranges = geo_neighbor_ranges(clon, clat, bound_r)
+        let ids: Vec<u32> = []
+        let max_scan = zset_val_len(z) + 1
+        for rng in ranges {
+            ids.clear()
+            let lo_b = ScoreBound { val: rng.lo.to_f64(), exclusive: false }
+            let hi_b = ScoreBound { val: rng.hi.to_f64(), exclusive: false }
+            zset_val_range_by_score(z, lo_b, hi_b, false, 0, max_scan.to_i64(), max_scan, mut ids)
+            for mid in ids {
+                let sc = z.members[mid.to_u64()].score
+                let h = sc.to_u64()
+                let (mlon, mlat) = geo_decode_52(h)
+                let d = geo_haversine_m(clon, clat, mlon, mlat)
+                let ok = if is_box {
+                    geo_in_box(mlon, mlat, clon, clat, half_w, half_h)
+                } else {
+                    d <= radius_m
+                }
+                if ok {
+                    matches.push(GeoMatch { id: mid, hash: h, lon: mlon, lat: mlat, dist_m: d })
+                    if any_flag && has_count && matches.len() >= max_count { break }
+                }
+            }
+            if any_flag && has_count && matches.len() >= max_count { break }
+        }
+        if has_sort || (has_count && !any_flag) {
+            geo_sort_matches(mut matches, desc)
+        }
+        if has_count && matches.len() > max_count {
+            matches.truncate(max_count)
+        }
+        if is_store {
+            let result = ZSetVal {}
+            for gm in matches {
+                let m = zmember_bytes(z, gm.id.to_u64())
+                let sc = if storedist { gm.dist_m / unit_scale } else { gm.hash.to_f64() }
+                let _ = zset_val_add(mut result, store.sip_key, m, sc, ZAddFlags {})?
+            }
+            let rlen = zset_val_len(result)
+            if store.max_memory > 0 && rlen > 0 {
+                let dst_opt = lookup(mut store, dst, now_ms)
+                let old_dst_bytes: u64 = match dst_opt {
+                    .Some(didx) => entry_bytes_in_store(store, didx),
+                    .None => 0,
+                }
+                let new_dst_bytes = ENTRY_OVERHEAD + dst.len() + result.byte_cost
+                if new_dst_bytes > old_dst_bytes {
+                    ensure_memory(mut store, mut aof, new_dst_bytes - old_dst_bytes, now_ms, dst_opt is .Some(_), dst)?
+                }
+            }
+            let _ = remove_key(mut store, dst)
+            let wrap_tx = !aof.in_tx && aof_enabled(aof)
+            if wrap_tx { aof_tx_begin(mut aof) }
+            defer if wrap_tx { aof_tx_commit(mut aof) }
+            aof_del(mut aof, dst)
+            if rlen > 0 {
+                for j in 0..rlen {
+                    aof_zadd(mut aof, dst, zmember_bytes(result, j), result.members[j].score)
+                }
+                let cost = result.byte_cost
+                let zid = alloc_zset_slot(mut store, move result)
+                let _ = insert_raw_entry(mut store, dst, .ZSet, zid.to_u64(), cost, NO_EXPIRY, now_ms)
+            }
+            note_key_mutated(mut store, dst)
+            number(mut out, rlen.to_i64())
+            return
+        }
+        let out_start = out.len()
+        let mlen = matches.len()
+        out.push_str("*$mlen\r\n")
+        let sub_count: u64 = 1 + (if withdist { 1 } else { 0 }) + (if withhash { 1 } else { 0 }) + (if withcoord { 1 } else { 0 })
+        for gm in matches {
+            let m = zmember_bytes(z, gm.id.to_u64())
+            if sub_count > 1 {
+                out.push_str("*$sub_count\r\n")
+            }
+            bulk(mut out, m)
+            if withdist {
+                bulk(mut out, std.text.fmt_f64_fixed(gm.dist_m / unit_scale, 4))
+            }
+            if withhash {
+                number(mut out, gm.hash.to_i64())
+            }
+            if withcoord {
+                let slon = format_redis_f64(gm.lon)
+                let slat = format_redis_f64(gm.lat)
+                out.push_str("*2\r\n")
+                bulk(mut out, slon)
+                bulk(mut out, slat)
+            }
+            if check_reply_limit(mut out, out_start, reply_limit) { return }
+        }
+        return
+    }
+    if is_store {
+        let _ = remove_key(mut store, dst)
+        aof_del(mut aof, dst)
+        note_key_mutated(mut store, dst)
+        number(mut out, 0)
+    } else {
+        out.push_str("*0\r\n")
+    }
+}
+
 @cold
 fn exec_geo_cmd(
     mut store: Store,
@@ -551,123 +700,104 @@ fn exec_geo_cmd(
                 }
             }
             if !has_from || !has_shape { fail SyntaxError {} }
-            let src_opt = lookup(mut store, src, now_ms)
-            let matches: Vec<GeoMatch> = []
-            if src_opt is .Some(sidx) {
-                if !(entry_kind(store, sidx) is .ZSet) { fail WrongType {} }
-                let z = store.zsets[store.entries[sidx].val_word]
-                if from_is_member {
-                    let .Some(ms) = zset_val_score(z, store.sip_key, from_member) else {
-                        out.push_str("-ERR could not decode requested zset member\r\n")
-                        return
-                    }
-                    let (mlon, mlat) = geo_decode_52(ms.to_u64())
-                    clon = mlon
-                    clat = mlat
+            geo_exec_search(
+                mut store, mut aof, src, is_store, dst, storedist,
+                from_is_member, from_member, clon, clat,
+                is_box, radius_m, half_w, half_h, unit_scale,
+                has_sort, desc, has_count, max_count, any_flag,
+                withcoord, withdist, withhash, now_ms, reply_limit, mut out,
+            )?
+        },
+        .GeoRadius | .GeoRadiusRo | .GeoRadiusByMember | .GeoRadiusByMemberRo => {
+            let from_is_member = cmd is .GeoRadiusByMember || cmd is .GeoRadiusByMemberRo
+            let allow_store = cmd is .GeoRadius || cmd is .GeoRadiusByMember
+            let min_arity: u64 = if from_is_member { 5 } else { 6 }
+            if count < min_arity { return wrong_arity(mut out, cmd_name(cmd)) }
+            let src = arg(bytes, spans, 1)
+            let from_member: [u8] = ""
+            let clon: f64 = 0.0
+            let clat: f64 = 0.0
+            let pos: u64 = 0
+            if from_is_member {
+                from_member = arg(bytes, spans, 2)
+                pos = 3
+            } else {
+                let lo = try { parse_redis_f64(arg(bytes, spans, 2))? } catch {
+                    InvalidFloat {} => { out.push_str("-ERR value is not a valid float\r\n"); return },
                 }
-                let bound_r = if is_box { std.f64.sqrt(half_w * half_w + half_h * half_h) } else { radius_m }
-                let ranges = geo_neighbor_ranges(clon, clat, bound_r)
-                let ids: Vec<u32> = []
-                let max_scan = zset_val_len(z) + 1
-                for rng in ranges {
-                    ids.clear()
-                    let lo_b = ScoreBound { val: rng.lo.to_f64(), exclusive: false }
-                    let hi_b = ScoreBound { val: rng.hi.to_f64(), exclusive: false }
-                    zset_val_range_by_score(z, lo_b, hi_b, false, 0, max_scan.to_i64(), max_scan, mut ids)
-                    for mid in ids {
-                        let sc = z.members[mid.to_u64()].score
-                        let h = sc.to_u64()
-                        let (mlon, mlat) = geo_decode_52(h)
-                        let d = geo_haversine_m(clon, clat, mlon, mlat)
-                        let ok = if is_box {
-                            geo_in_box(mlon, mlat, clon, clat, half_w, half_h)
-                        } else {
-                            d <= radius_m
-                        }
-                        if ok {
-                            matches.push(GeoMatch { id: mid, hash: h, lon: mlon, lat: mlat, dist_m: d })
-                            if any_flag && has_count && matches.len() >= max_count { break }
-                        }
-                    }
-                    if any_flag && has_count && matches.len() >= max_count { break }
+                let la = try { parse_redis_f64(arg(bytes, spans, 3))? } catch {
+                    InvalidFloat {} => { out.push_str("-ERR value is not a valid float\r\n"); return },
                 }
-                if has_sort || (has_count && !any_flag) {
-                    geo_sort_matches(mut matches, desc)
+                if !geo_valid_coords(lo, la) { geo_write_invalid_coords(mut out, lo, la); return }
+                clon = lo
+                clat = la
+                pos = 4
+            }
+            let rv = try { parse_redis_f64(arg(bytes, spans, pos))? } catch {
+                InvalidFloat {} => { out.push_str("-ERR value is not a valid float\r\n"); return },
+            }
+            let .Some(unit_scale) = geo_unit_scale(arg(bytes, spans, pos + 1)) else {
+                out.push_str("-ERR unsupported unit provided. please use M, KM, FT, MI\r\n"); return
+            }
+            if !std.f64.is_finite(rv) || rv < 0.0 { out.push_str("-ERR radius cannot be negative\r\n"); return }
+            let radius_m = rv * unit_scale
+            pos += 2
+            let desc = false
+            let has_sort = false
+            let has_count = false
+            let max_count: u64 = 0
+            let any_flag = false
+            let withcoord = false
+            let withdist = false
+            let withhash = false
+            let is_store = false
+            let storedist = false
+            let dst: [u8] = ""
+            while pos < count {
+                let opt = arg(bytes, spans, pos)
+                if eq_letters(opt, "withcoord") { withcoord = true; pos += 1 }
+                else if eq_letters(opt, "withdist") { withdist = true; pos += 1 }
+                else if eq_letters(opt, "withhash") { withhash = true; pos += 1 }
+                else if eq_letters(opt, "asc") { has_sort = true; desc = false; pos += 1 }
+                else if eq_letters(opt, "desc") { has_sort = true; desc = true; pos += 1 }
+                else if eq_letters(opt, "count") {
+                    if pos + 1 >= count { fail SyntaxError {} }
+                    let ci = integer(arg(bytes, spans, pos + 1))?
+                    if ci <= 0 { out.push_str("-ERR COUNT must be > 0\r\n"); return }
+                    has_count = true
+                    max_count = ci.to_u64()
+                    pos += 2
+                    if pos < count && eq_letters(arg(bytes, spans, pos), "any") {
+                        any_flag = true
+                        pos += 1
+                    }
+                } else if allow_store && eq_letters(opt, "store") {
+                    if pos + 1 >= count { fail SyntaxError {} }
+                    is_store = true
+                    storedist = false
+                    dst = arg(bytes, spans, pos + 1)
+                    pos += 2
+                } else if allow_store && eq_letters(opt, "storedist") {
+                    if pos + 1 >= count { fail SyntaxError {} }
+                    is_store = true
+                    storedist = true
+                    dst = arg(bytes, spans, pos + 1)
+                    pos += 2
+                } else {
+                    fail SyntaxError {}
                 }
-                if has_count && matches.len() > max_count {
-                    matches.truncate(max_count)
-                }
-                if is_store {
-                    let result = ZSetVal {}
-                    for gm in matches {
-                        let m = zmember_bytes(z, gm.id.to_u64())
-                        let sc = if storedist { gm.dist_m / unit_scale } else { gm.hash.to_f64() }
-                        let _ = zset_val_add(mut result, store.sip_key, m, sc, ZAddFlags {})?
-                    }
-                    let rlen = zset_val_len(result)
-                    if store.max_memory > 0 && rlen > 0 {
-                        let dst_opt = lookup(mut store, dst, now_ms)
-                        let old_dst_bytes: u64 = match dst_opt {
-                            .Some(didx) => entry_bytes_in_store(store, didx),
-                            .None => 0,
-                        }
-                        let new_dst_bytes = ENTRY_OVERHEAD + dst.len() + result.byte_cost
-                        if new_dst_bytes > old_dst_bytes {
-                            ensure_memory(mut store, mut aof, new_dst_bytes - old_dst_bytes, now_ms, dst_opt is .Some(_), dst)?
-                        }
-                    }
-                    let _ = remove_key(mut store, dst)
-                    let wrap_tx = !aof.in_tx && aof_enabled(aof)
-                    if wrap_tx { aof_tx_begin(mut aof) }
-                    defer if wrap_tx { aof_tx_commit(mut aof) }
-                    aof_del(mut aof, dst)
-                    if rlen > 0 {
-                        for j in 0..rlen {
-                            aof_zadd(mut aof, dst, zmember_bytes(result, j), result.members[j].score)
-                        }
-                        let cost = result.byte_cost
-                        let zid = alloc_zset_slot(mut store, move result)
-                        let _ = insert_raw_entry(mut store, dst, .ZSet, zid.to_u64(), cost, NO_EXPIRY, now_ms)
-                    }
-                    note_key_mutated(mut store, dst)
-                    number(mut out, rlen.to_i64())
-                    return
-                }
-                let out_start = out.len()
-                let mlen = matches.len()
-                out.push_str("*$mlen\r\n")
-                let sub_count: u64 = 1 + (if withdist { 1 } else { 0 }) + (if withhash { 1 } else { 0 }) + (if withcoord { 1 } else { 0 })
-                for gm in matches {
-                    let m = zmember_bytes(z, gm.id.to_u64())
-                    if sub_count > 1 {
-                        out.push_str("*$sub_count\r\n")
-                    }
-                    bulk(mut out, m)
-                    if withdist {
-                        bulk(mut out, std.text.fmt_f64_fixed(gm.dist_m / unit_scale, 4))
-                    }
-                    if withhash {
-                        number(mut out, gm.hash.to_i64())
-                    }
-                    if withcoord {
-                        let slon = format_redis_f64(gm.lon)
-                        let slat = format_redis_f64(gm.lat)
-                        out.push_str("*2\r\n")
-                        bulk(mut out, slon)
-                        bulk(mut out, slat)
-                    }
-                    if check_reply_limit(mut out, out_start, reply_limit) { return }
-                }
+            }
+            if is_store && (withcoord || withdist || withhash) {
+                out.push_str("-ERR STORE option in GEORADIUS is not compatible with WITHDIST, WITHHASH and WITHCOORD options\r\n")
                 return
             }
-            if is_store {
-                let _ = remove_key(mut store, dst)
-                aof_del(mut aof, dst)
-                note_key_mutated(mut store, dst)
-                number(mut out, 0)
-            } else {
-                out.push_str("*0\r\n")
-            }
+            geo_exec_search(
+                mut store, mut aof, src, is_store, dst, storedist,
+                from_is_member, from_member, clon, clat,
+                false, radius_m, 0.0, 0.0, unit_scale,
+                has_sort, desc, has_count, max_count, any_flag,
+                withcoord, withdist, withhash, now_ms, reply_limit, mut out,
+            )?
         },
         _ => out.push_str("-ERR unknown command\r\n"),
     }

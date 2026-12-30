@@ -1,0 +1,1517 @@
+namespace x2b
+
+priv const VQUANT_Q8: u8 = 0u8
+priv const VQUANT_NOQUANT: u8 = 1u8
+priv const VQUANT_BIN: u8 = 2u8
+priv const VSET_DEFAULT_M: u16 = 16u16
+priv const VSET_DEFAULT_EF_BUILD: u16 = 200u16
+priv const VSET_DEFAULT_EF_SEARCH: u64 = 50
+priv const VSET_MAX_DIM: u32 = 4096u32
+priv const VSET_MAX_LEVEL: u8 = 15u8
+
+priv struct VNode {
+    name_off: u32,
+    name_len: u32,
+    attr_off: u32,
+    attr_len: u32,
+    vec_off: u32,
+    level: u8,
+    deleted: bool,
+    links: Vec<Vec<u32>> = [],
+}
+
+struct VSetVal {
+    dim: u32 = 0u32,
+    quant: u8 = 0u8,
+    m: u16 = VSET_DEFAULT_M,
+    ef_construction: u16 = VSET_DEFAULT_EF_BUILD,
+    entry_point: i32 = -1,
+    max_level: u8 = 0u8,
+    live_count: u64 = 0,
+    attr_count: u64 = 0,
+    rng: u64 = 0x517cc1b727220a95u64,
+    byte_cost: u64 = 0,
+    f32_arena: Vec<f32> = [],
+    q8_arena: Vec<i8> = [],
+    q8_scales: Vec<f32> = [],
+    bin_arena: Vec<u8> = [],
+    names: Vec<u8> = [],
+    attrs: Vec<u8> = [],
+    nodes: Vec<VNode> = [],
+    name_to_node: Map<u64, Vec<u32>> = Map.new(),
+}
+
+@inline
+priv fn v_bin_stride(dim: u32) -> u64 {
+    (dim.to_u64() + 7) / 8
+}
+
+priv fn vset_reset(mut vs: VSetVal) {
+    vs.dim = 0u32
+    vs.quant = 0u8
+    vs.m = VSET_DEFAULT_M
+    vs.ef_construction = VSET_DEFAULT_EF_BUILD
+    vs.entry_point = -1
+    vs.max_level = 0u8
+    vs.live_count = 0
+    vs.attr_count = 0
+    vs.byte_cost = 0
+    vs.f32_arena = []
+    vs.q8_arena = []
+    vs.q8_scales = []
+    vs.bin_arena = []
+    vs.names = []
+    vs.attrs = []
+    vs.nodes = []
+    vs.name_to_node.clear()
+}
+
+priv fn vset_recompute_cost(mut vs: VSetVal) {
+    let cost: u64 = 96 + vs.f32_arena.len() * 4 + vs.q8_arena.len() + vs.q8_scales.len() * 4 + vs.bin_arena.len() + vs.names.len() + vs.attrs.len() + vs.nodes.len() * 48
+    for n in vs.nodes {
+        for lvl in n.links {
+            cost += lvl.len() * 4 + 16
+        }
+    }
+    vs.byte_cost = cost
+}
+
+fn vset_allocated_bytes(vs: VSetVal) -> u64 {
+    let total: u64 = vs.f32_arena.cap() * 4 + vs.q8_arena.cap() + vs.q8_scales.cap() * 4 + vs.bin_arena.cap() + vs.names.cap() + vs.attrs.cap() + vs.nodes.cap() * 48
+    for n in vs.nodes {
+        for lvl in n.links {
+            total += lvl.cap() * 4 + 16
+        }
+    }
+    total
+}
+
+priv fn vset_clone(src: VSetVal) -> VSetVal {
+    let nodes: Vec<VNode> = Vec.with_capacity(src.nodes.len())
+    for n in src.nodes {
+        let links: Vec<Vec<u32>> = Vec.with_capacity(n.links.len())
+        for lvl in n.links {
+            links.push(lvl.clone())
+        }
+        nodes.push(VNode {
+            name_off: n.name_off,
+            name_len: n.name_len,
+            attr_off: n.attr_off,
+            attr_len: n.attr_len,
+            vec_off: n.vec_off,
+            level: n.level,
+            deleted: n.deleted,
+            links: move links,
+        })
+    }
+    let idx_map: Map<u64, Vec<u32>> = Map.new()
+    let ks: Vec<u64> = []
+    for k in src.name_to_node.keys_view() { ks.push(k) }
+    let vs_view = src.name_to_node.values_view()
+    for i in 0..ks.len() {
+        idx_map.insert(ks[i], vs_view[i].clone())
+    }
+    VSetVal {
+        dim: src.dim,
+        quant: src.quant,
+        m: src.m,
+        ef_construction: src.ef_construction,
+        entry_point: src.entry_point,
+        max_level: src.max_level,
+        live_count: src.live_count,
+        attr_count: src.attr_count,
+        rng: src.rng,
+        byte_cost: src.byte_cost,
+        f32_arena: src.f32_arena.clone(),
+        q8_arena: src.q8_arena.clone(),
+        q8_scales: src.q8_scales.clone(),
+        bin_arena: src.bin_arena.clone(),
+        names: src.names.clone(),
+        attrs: src.attrs.clone(),
+        nodes: move nodes,
+        name_to_node: move idx_map,
+    }
+}
+
+@inline
+priv fn v_node_name(vs: VSetVal, idx: u64) -> [u8] from { vs } {
+    let n = vs.nodes[idx]
+    vs.names[n.name_off.to_u64()..n.name_off.to_u64() + n.name_len.to_u64()]
+}
+
+@inline
+priv fn v_node_attr(vs: VSetVal, idx: u64) -> [u8] from { vs } {
+    let n = vs.nodes[idx]
+    if n.attr_len == 0u32 { "" }
+    else { vs.attrs[n.attr_off.to_u64()..n.attr_off.to_u64() + n.attr_len.to_u64()] }
+}
+
+priv fn v_clamp_sim(x: f32) -> f32 {
+    if !std.f32.is_finite(x) { 0.0f32 }
+    else if x < 0.0f32 { 0.0f32 }
+    else if x > 1.0f32 { 1.0f32 }
+    else { x }
+}
+
+priv fn v_sim_f32_simd(a: [f32], b: [f32]) -> f32 {
+    let n = a.len()
+    let i: u64 = 0
+    let acc0 = std.simd.f32x8.splat(0.0f32)
+    let acc1 = std.simd.f32x8.splat(0.0f32)
+    while i + 16 <= n {
+        let va0 = std.simd.f32x8.load_slice(a, i)
+        let vb0 = std.simd.f32x8.load_slice(b, i)
+        let va1 = std.simd.f32x8.load_slice(a, i + 8)
+        let vb1 = std.simd.f32x8.load_slice(b, i + 8)
+        acc0 = std.simd.f32x8.fma(va0, vb0, acc0)
+        acc1 = std.simd.f32x8.fma(va1, vb1, acc1)
+        i += 16
+    }
+    while i + 8 <= n {
+        let va = std.simd.f32x8.load_slice(a, i)
+        let vb = std.simd.f32x8.load_slice(b, i)
+        acc0 = std.simd.f32x8.fma(va, vb, acc0)
+        i += 8
+    }
+    let dot = std.simd.f32x8.reduce_add(acc0 + acc1)
+    while i < n {
+        dot += a[i] * b[i]
+        i += 1
+    }
+    v_clamp_sim((dot + 1.0f32) * 0.5f32)
+}
+
+priv fn v_sim_q8_simd(a: [i8], sa: f32, b: [i8], sb: f32) -> f32 {
+    let n = a.len()
+    let i: u64 = 0
+    let acc0 = std.simd.i32x4.splat(0i32)
+    let acc1 = std.simd.i32x4.splat(0i32)
+    while i + 32 <= n {
+        let va0 = std.simd.i8x16.load_slice(a, i)
+        let vb0 = std.simd.i8x16.load_slice(b, i)
+        let va1 = std.simd.i8x16.load_slice(a, i + 16)
+        let vb1 = std.simd.i8x16.load_slice(b, i + 16)
+        acc0 = std.simd.i8x16.sdot(acc0, va0, vb0)
+        acc1 = std.simd.i8x16.sdot(acc1, va1, vb1)
+        i += 32
+    }
+    while i + 16 <= n {
+        let va = std.simd.i8x16.load_slice(a, i)
+        let vb = std.simd.i8x16.load_slice(b, i)
+        acc0 = std.simd.i8x16.sdot(acc0, va, vb)
+        i += 16
+    }
+    let idot = std.simd.i32x4.reduce_add(acc0 + acc1)
+    while i < n {
+        idot += a[i].to_i32() * b[i].to_i32()
+        i += 1
+    }
+    let dot = idot.to_f32() * sa * sb
+    v_clamp_sim((dot + 1.0f32) * 0.5f32)
+}
+
+@overflow(wrap)
+priv fn v_sim_bin_simd(a: [u8], b: [u8], dim: u32) -> f32 {
+    if dim == 0u32 { return 0.0f32 }
+    let n = a.len()
+    let i: u64 = 0
+    let hamming: u64 = 0
+    let zero = std.simd.u8x32.splat(0u8)
+    while i + 32 <= n {
+        let acc = zero
+        let chunks: u64 = 0
+        while chunks < 31 && i + 32 <= n {
+            let va = std.simd.u8x32.load_slice(a, i)
+            let vb = std.simd.u8x32.load_slice(b, i)
+            let pc = std.simd.u8x32.popcount(va ^ vb)
+            acc = std.simd.u8x32.wrapping_add(acc, pc)
+            i += 32
+            chunks += 1
+        }
+        let lanes = std.simd.u8x32.to_array(acc)
+        for lane in 0..32 {
+            hamming += lanes[lane].to_u64()
+        }
+    }
+    while i < n {
+        hamming += u8_popcount(a[i] ^ b[i])
+        i += 1
+    }
+    v_clamp_sim(1.0f32 - (hamming.to_f32() / dim.to_f32()))
+}
+
+priv fn v_l2_normalize(mut vec: Vec<f32>) {
+    let sum: f64 = 0.0
+    for x in vec {
+        let d = x.to_f64()
+        sum += d * d
+    }
+    let norm = std.f64.sqrt(sum)
+    if norm > 0.0 {
+        let inv = (1.0 / norm).to_f32()
+        for i in 0..vec.len() {
+            vec[i] = vec[i] * inv
+        }
+    }
+}
+
+priv fn v_quantize_q8(vec: [f32]) -> (Vec<i8>, f32) {
+    let max_abs: f32 = 0.0f32
+    for x in vec {
+        let ax = std.f32.abs(x)
+        if ax > max_abs { max_abs = ax }
+    }
+    let scale: f32 = if max_abs > 0.0f32 { max_abs / 127.0f32 } else { 1.0f32 }
+    let inv: f32 = if max_abs > 0.0f32 { 127.0f32 / max_abs } else { 0.0f32 }
+    let out: Vec<i8> = Vec.with_capacity(vec.len())
+    for x in vec {
+        let q = x * inv
+        let qi: i32 = if q >= 127.0f32 { 127i32 }
+            else if q <= -127.0f32 { -127i32 }
+            else if q >= 0.0f32 { (q + 0.5f32).to_i32() }
+            else { (q - 0.5f32).to_i32() }
+        out.push(qi.to_i8())
+    }
+    (move out, scale)
+}
+
+priv fn v_quantize_bin(vec: [f32]) -> Vec<u8> {
+    let stride = (vec.len() + 7) / 8
+    let out: Vec<u8> = Vec.filled(stride, 0u8)
+    for i in 0..vec.len() {
+        if vec[i] >= 0.0f32 {
+            let bi = i / 8
+            out[bi] = out[bi] | bitmap_mask_bit(i % 8)
+        }
+    }
+    out
+}
+
+priv fn v_sim_to_node(vs: VSetVal, idx: u64, qf: [f32], qq: [i8], qs: f32, qb: [u8]) -> f32 {
+    let dim = vs.dim.to_u64()
+    let off = vs.nodes[idx].vec_off.to_u64()
+    if vs.quant == VQUANT_NOQUANT {
+        v_sim_f32_simd(vs.f32_arena[off..off + dim], qf)
+    } else if vs.quant == VQUANT_Q8 {
+        let sc = vs.q8_scales[off / dim]
+        v_sim_q8_simd(vs.q8_arena[off..off + dim], sc, qq, qs)
+    } else {
+        let stride = v_bin_stride(vs.dim)
+        v_sim_bin_simd(vs.bin_arena[off..off + stride], qb, vs.dim)
+    }
+}
+
+priv fn v_sim_nodes(vs: VSetVal, a: u64, b: u64) -> f32 {
+    let dim = vs.dim.to_u64()
+    let oa = vs.nodes[a].vec_off.to_u64()
+    let ob = vs.nodes[b].vec_off.to_u64()
+    if vs.quant == VQUANT_NOQUANT {
+        v_sim_f32_simd(vs.f32_arena[oa..oa + dim], vs.f32_arena[ob..ob + dim])
+    } else if vs.quant == VQUANT_Q8 {
+        let sa = vs.q8_scales[oa / dim]
+        let sb = vs.q8_scales[ob / dim]
+        v_sim_q8_simd(vs.q8_arena[oa..oa + dim], sa, vs.q8_arena[ob..ob + dim], sb)
+    } else {
+        let stride = v_bin_stride(vs.dim)
+        v_sim_bin_simd(vs.bin_arena[oa..oa + stride], vs.bin_arena[ob..ob + stride], vs.dim)
+    }
+}
+
+priv fn v_find_node(vs: VSetVal, sip_key: std.crypto.SipKey, name: [u8]) -> Option<u32> {
+    let kh = hash_key(sip_key, name)
+    let idx_opt: Option<u64> = try { .Some(vs.name_to_node.index_of(kh)?) } catch { std.NotFound {} => .None }
+    let .Some(bidx) = idx_opt else { return .None }
+    for nid in vs.name_to_node.values_view()[bidx] {
+        if !vs.nodes[nid.to_u64()].deleted && std.bytes.eq(v_node_name(vs, nid.to_u64()), name) {
+            return .Some(nid)
+        }
+    }
+    .None
+}
+
+priv fn v_sample_level(mut vs: VSetVal) -> u8 {
+    let lvl: u8 = 0u8
+    while lvl < VSET_MAX_LEVEL {
+        vs.rng = xorshift64(vs.rng)
+        // Probability ~1/16 per level matches M=16 HNSW decay.
+        if (vs.rng & 0xfu64) != 0u64 { break }
+        lvl += 1u8
+    }
+    lvl
+}
+
+@derive(Copy)
+priv struct VCand {
+    id: u32,
+    sim: f32,
+}
+
+priv fn v_sort_cands_desc(mut cands: Vec<VCand>) {
+    let n = cands.len()
+    for i in 1..n {
+        let cur = cands[i]
+        let j = i
+        while j > 0 && cands[j - 1].sim < cur.sim {
+            cands[j] = cands[j - 1]
+            j -= 1
+        }
+        cands[j] = cur
+    }
+}
+
+priv fn v_heap_push(mut heap: Vec<VCand>, cand: VCand) {
+    let idx = heap.len()
+    heap.push(cand)
+    while idx > 0 {
+        let parent = (idx - 1) / 2
+        if heap[parent].sim >= heap[idx].sim { break }
+        let tmp = heap[parent]
+        heap[parent] = heap[idx]
+        heap[idx] = tmp
+        idx = parent
+    }
+}
+
+priv fn v_heap_pop(mut heap: Vec<VCand>) -> VCand {
+    let top = heap[0]
+    let last = heap.len() - 1
+    if last == 0 {
+        heap.truncate(0)
+        return top
+    }
+    heap[0] = heap[last]
+    heap.truncate(last)
+    let idx: u64 = 0
+    while true {
+        let l = idx * 2 + 1
+        if l >= last { break }
+        let r = l + 1
+        let best = if r < last && heap[r].sim > heap[l].sim { r } else { l }
+        if heap[idx].sim >= heap[best].sim { break }
+        let tmp = heap[idx]
+        heap[idx] = heap[best]
+        heap[best] = tmp
+        idx = best
+    }
+    top
+}
+
+priv fn v_insert_cand_desc(mut results: Vec<VCand>, cand: VCand, max_ef: u64) {
+    let n = results.len()
+    if n >= max_ef && cand.sim <= results[n - 1].sim { return }
+    let lo: u64 = 0
+    let hi = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if results[mid].sim >= cand.sim { lo = mid + 1 } else { hi = mid }
+    }
+    if n < max_ef {
+        results.push(cand)
+        let j = n
+        while j > lo {
+            results[j] = results[j - 1]
+            j -= 1
+        }
+        results[lo] = cand
+    } else {
+        let j = n - 1
+        while j > lo {
+            results[j] = results[j - 1]
+            j -= 1
+        }
+        results[lo] = cand
+    }
+}
+
+priv fn v_search_layer(
+    vs: VSetVal,
+    qf: [f32],
+    qq: [i8],
+    qs: f32,
+    qb: [u8],
+    entry: u32,
+    ef: u64,
+    level: u64,
+) -> Vec<VCand> {
+    let n_nodes = vs.nodes.len()
+    let visited: Vec<u8> = Vec.filled(n_nodes, 0u8)
+    visited[entry.to_u64()] = 1u8
+    let e_sim = v_sim_to_node(vs, entry.to_u64(), qf, qq, qs, qb)
+    let cands: Vec<VCand> = []
+    v_heap_push(mut cands, VCand { id: entry, sim: e_sim })
+    let results: Vec<VCand> = []
+    if !vs.nodes[entry.to_u64()].deleted {
+        results.push(VCand { id: entry, sim: e_sim })
+    }
+    let max_ef = if ef == 0 { 1 } else { ef }
+    while !cands.is_empty() {
+        let cur = v_heap_pop(mut cands)
+        if results.len() >= max_ef && cur.sim < results[results.len() - 1].sim { break }
+        if level >= vs.nodes[cur.id.to_u64()].links.len() { continue }
+        for nb in vs.nodes[cur.id.to_u64()].links[level] {
+            let nbu = nb.to_u64()
+            if nbu >= n_nodes || visited[nbu] != 0u8 { continue }
+            visited[nbu] = 1u8
+            let n_sim = v_sim_to_node(vs, nbu, qf, qq, qs, qb)
+            if results.len() < max_ef || n_sim > results[results.len() - 1].sim {
+                v_heap_push(mut cands, VCand { id: nb, sim: n_sim })
+                if !vs.nodes[nbu].deleted {
+                    v_insert_cand_desc(mut results, VCand { id: nb, sim: n_sim }, max_ef)
+                }
+            }
+        }
+    }
+    results
+}
+
+priv fn v_prune_links(vs: VSetVal, owner: u64, mut links: Vec<u32>, max_deg: u64) {
+    if links.len() <= max_deg { return }
+    let scored: Vec<VCand> = Vec.with_capacity(links.len())
+    for nb in links {
+        scored.push(VCand { id: nb, sim: v_sim_nodes(vs, owner, nb.to_u64()) })
+    }
+    v_sort_cands_desc(mut scored)
+    links.clear()
+    for i in 0..max_deg {
+        links.push(scored[i].id)
+    }
+}
+
+priv fn v_remove_name_index(mut vs: VSetVal, sip_key: std.crypto.SipKey, name: [u8], nid: u32) {
+    let kh = hash_key(sip_key, name)
+    let idx_opt: Option<u64> = try { .Some(vs.name_to_node.index_of(kh)?) } catch { std.NotFound {} => .None }
+    let .Some(bidx) = idx_opt else { return }
+    let empty = false
+    {
+        let vals = vs.name_to_node.values_view_mut()
+        let keep: u64 = 0
+        for i in 0..vals[bidx].len() {
+            if vals[bidx][i] != nid {
+                if keep != i { vals[bidx][keep] = vals[bidx][i] }
+                keep += 1
+            }
+        }
+        vals[bidx].truncate(keep)
+        empty = vals[bidx].is_empty()
+    }
+    if empty {
+        let _ = vs.name_to_node.remove(kh)
+    }
+}
+
+priv fn vset_compact(mut vs: VSetVal, sip_key: std.crypto.SipKey) {
+    let fresh = VSetVal { dim: vs.dim, quant: vs.quant, m: vs.m, ef_construction: vs.ef_construction }
+    fresh.rng = vs.rng
+    for i in 0..vs.nodes.len() {
+        if vs.nodes[i].deleted { continue }
+        let name = v_node_name(vs, i)
+        let attr = v_node_attr(vs, i)
+        let fv = v_decode_node_f32(vs, i)
+        let _ = try { v_insert_elem(mut fresh, sip_key, name, fv, attr)? } catch {
+            OutOfMemory {} => return,
+        }
+    }
+    let _ = std.mem.replace(mut vs, move fresh)
+}
+
+priv fn v_rem_elem(mut vs: VSetVal, sip_key: std.crypto.SipKey, name: [u8]) -> bool {
+    let .Some(nid) = v_find_node(vs, sip_key, name) else { return false }
+    let nu = nid.to_u64()
+    if vs.nodes[nu].deleted { return false }
+    vs.nodes[nu].deleted = true
+    if vs.live_count > 0 { vs.live_count -= 1 }
+    if vs.nodes[nu].attr_len > 0u32 && vs.attr_count > 0 {
+        vs.attr_count -= 1
+    }
+    v_remove_name_index(mut vs, sip_key, name, nid)
+    if vs.entry_point == nid.to_i32() {
+        let new_ep: i32 = -1
+        let new_lvl: u8 = 0u8
+        for i in 0..vs.nodes.len() {
+            if !vs.nodes[i].deleted && (new_ep < 0 || vs.nodes[i].level > new_lvl) {
+                new_ep = i.to_i32()
+                new_lvl = vs.nodes[i].level
+            }
+        }
+        vs.entry_point = new_ep
+        vs.max_level = new_lvl
+    }
+    if vs.nodes.len() >= 128 && vs.live_count > 0 && vs.live_count * 2 <= vs.nodes.len() {
+        vset_compact(mut vs, sip_key)
+    } else {
+        vset_recompute_cost(mut vs)
+    }
+    true
+}
+
+priv fn v_insert_elem(
+    mut vs: VSetVal,
+    sip_key: std.crypto.SipKey,
+    name: [u8],
+    raw_f32: [f32],
+    attr_json: [u8],
+) -> bool fails { OutOfMemory } {
+    if vs.names.len() > 2147483647u64 - name.len() { fail OutOfMemory {} }
+    if !attr_json.is_empty() && vs.attrs.len() > 2147483647u64 - attr_json.len() { fail OutOfMemory {} }
+    let dim_u = vs.dim.to_u64()
+    if vs.quant == VQUANT_NOQUANT && (vs.f32_arena.len() > std.u32.MAX.to_u64() / 4 || dim_u > std.u32.MAX.to_u64() / 4 - vs.f32_arena.len()) {
+        fail OutOfMemory {}
+    } else if vs.quant == VQUANT_Q8 && vs.q8_arena.len() > 2147483647u64 - dim_u {
+        fail OutOfMemory {}
+    } else if vs.quant == VQUANT_BIN && vs.bin_arena.len() > 2147483647u64 - v_bin_stride(vs.dim) {
+        fail OutOfMemory {}
+    }
+    // Normalize vector copy once.
+    let norm_v: Vec<f32> = raw_f32.to_vec()
+    v_l2_normalize(mut norm_v)
+    let added = true
+    if v_find_node(vs, sip_key, name) is .Some(_) {
+        let _ = v_rem_elem(mut vs, sip_key, name)
+        added = false
+    }
+    let name_off = vs.names.len().to_u32()
+    vs.names.push_bytes(name)
+    let attr_off: u32 = 0u32
+    let attr_len: u32 = 0u32
+    if !attr_json.is_empty() {
+        attr_off = vs.attrs.len().to_u32()
+        attr_len = attr_json.len().to_u32()
+        vs.attrs.push_bytes(attr_json)
+        vs.attr_count += 1
+    }
+    let qq: Vec<i8> = []
+    let qs: f32 = 1.0f32
+    let qb: Vec<u8> = []
+    let vec_off: u32 = 0u32
+    if vs.quant == VQUANT_NOQUANT {
+        vec_off = vs.f32_arena.len().to_u32()
+        for x in norm_v { vs.f32_arena.push(x) }
+    } else if vs.quant == VQUANT_Q8 {
+        vec_off = vs.q8_arena.len().to_u32()
+        let (qv, sc) = v_quantize_q8(norm_v)
+        for q in qv { vs.q8_arena.push(q) }
+        vs.q8_scales.push(sc)
+        qq = move qv
+        qs = sc
+    } else {
+        vec_off = vs.bin_arena.len().to_u32()
+        let bv = v_quantize_bin(norm_v)
+        vs.bin_arena.push_bytes(bv)
+        qb = move bv
+    }
+    let level = v_sample_level(mut vs)
+    let links: Vec<Vec<u32>> = []
+    for _ in 0..(level.to_u64() + 1) { links.push([]) }
+    let nid = vs.nodes.len().to_u32()
+    vs.nodes.push(VNode {
+        name_off,
+        name_len: name.len().to_u32(),
+        attr_off,
+        attr_len,
+        vec_off,
+        level,
+        deleted: false,
+        links: move links,
+    })
+    let kh = hash_key(sip_key, name)
+    let idx_opt: Option<u64> = try { .Some(vs.name_to_node.index_of(kh)?) } catch { std.NotFound {} => .None }
+    match idx_opt {
+        .Some(bidx) => {
+            let vals = vs.name_to_node.values_view_mut()
+            vals[bidx].push(nid)
+        },
+        .None => {
+            vs.name_to_node.insert(kh, [nid])
+        },
+    }
+    vs.live_count += 1
+    if vs.entry_point < 0 {
+        vs.entry_point = nid.to_i32()
+        vs.max_level = level
+        vset_recompute_cost(mut vs)
+        return added
+    }
+    let ep = vs.entry_point.to_u32()
+    let ep_lvl = vs.max_level.to_u64()
+    let cur_sim = v_sim_to_node(vs, ep.to_u64(), norm_v, qq, qs, qb)
+    // Greedy descent on upper layers above `level`.
+    if ep_lvl > level.to_u64() {
+        let l = ep_lvl
+        while l > level.to_u64() {
+            let improved = true
+            while improved {
+                improved = false
+                if l < vs.nodes[ep.to_u64()].links.len() {
+                    for nb in vs.nodes[ep.to_u64()].links[l] {
+                        let ns = v_sim_to_node(vs, nb.to_u64(), norm_v, qq, qs, qb)
+                        if ns > cur_sim {
+                            cur_sim = ns
+                            ep = nb
+                            improved = true
+                        }
+                    }
+                }
+            }
+            l -= 1
+        }
+    }
+    let top_connect = if level.to_u64() < ep_lvl { level.to_u64() } else { ep_lvl }
+    let m_base = vs.m.to_u64()
+    let ef_b = vs.ef_construction.to_u64()
+    let l = top_connect + 1
+    while l > 0 {
+        l -= 1
+        let max_deg = if l == 0 { m_base * 2 } else { m_base }
+        let neighbors = v_search_layer(vs, norm_v, qq, qs, qb, ep, ef_b, l)
+        if !neighbors.is_empty() { ep = neighbors[0].id }
+        let take = if neighbors.len() < max_deg { neighbors.len() } else { max_deg }
+        for i in 0..take {
+            let nb = neighbors[i].id
+            if nb == nid { continue }
+            vs.nodes[nid.to_u64()].links[l].push(nb)
+            let dup = for ex in vs.nodes[nb.to_u64()].links[l] { if ex == nid { break true } } else { false }
+            if !dup {
+                vs.nodes[nb.to_u64()].links[l].push(nid)
+                if vs.nodes[nb.to_u64()].links[l].len() > max_deg {
+                    let nb_links = vs.nodes[nb.to_u64()].links[l].clone()
+                    v_prune_links(vs, nb.to_u64(), mut nb_links, max_deg)
+                    vs.nodes[nb.to_u64()].links[l] = move nb_links
+                }
+            }
+        }
+    }
+    if level > vs.max_level {
+        vs.entry_point = nid.to_i32()
+        vs.max_level = level
+    }
+    vset_recompute_cost(mut vs)
+    added
+}
+
+priv fn v_decode_node_f32(vs: VSetVal, idx: u64) -> Vec<f32> {
+    let dim = vs.dim.to_u64()
+    let off = vs.nodes[idx].vec_off.to_u64()
+    let out: Vec<f32> = Vec.with_capacity(dim)
+    if vs.quant == VQUANT_NOQUANT {
+        for i in 0..dim { out.push(vs.f32_arena[off + i]) }
+    } else if vs.quant == VQUANT_Q8 {
+        let sc = vs.q8_scales[off / dim]
+        for i in 0..dim { out.push(vs.q8_arena[off + i].to_f32() * sc) }
+    } else {
+        for i in 0..dim {
+            let bi = off + i / 8
+            let bit = (vs.bin_arena[bi] & bitmap_mask_bit(i % 8)) != 0u8
+            out.push(if bit { 1.0f32 } else { -1.0f32 })
+        }
+    }
+    out
+}
+
+// Compact JSON attribute filter evaluator.
+@derive(Copy)
+priv enum FValKind { Null, Bool, Num, Str }
+
+priv struct FVal {
+    kind: FValKind,
+    b: bool = false,
+    n: f64 = 0.0,
+    s: Vec<u8> = [],
+}
+
+priv fn f_skip_ws(src: [u8], mut p: u64) {
+    while p < src.len() && (src[p] == ' ' || src[p] == '\t' || src[p] == '\r' || src[p] == '\n') {
+        p += 1
+    }
+}
+
+priv fn f_parse_json_str(src: [u8], mut p: u64) -> Option<Vec<u8>> {
+    if p >= src.len() || src[p] != '"' { return .None }
+    p += 1
+    let out: Vec<u8> = []
+    while p < src.len() {
+        let c = src[p]
+        if c == '"' {
+            p += 1
+            return .Some(move out)
+        }
+        if c == '\\' && p + 1 < src.len() {
+            p += 1
+            out.push(src[p])
+            p += 1
+        } else {
+            out.push(c)
+            p += 1
+        }
+    }
+    .None
+}
+
+priv fn json_lookup_field(json: [u8], field: [u8]) -> FVal {
+    let p: u64 = 0
+    f_skip_ws(json, mut p)
+    if p >= json.len() || json[p] != '{' { return FVal { kind: .Null } }
+    p += 1
+    while p < json.len() {
+        f_skip_ws(json, mut p)
+        if p >= json.len() || json[p] == '}' { return FVal { kind: .Null } }
+        let .Some(key) = f_parse_json_str(json, mut p) else { return FVal { kind: .Null } }
+        f_skip_ws(json, mut p)
+        if p >= json.len() || json[p] != ':' { return FVal { kind: .Null } }
+        p += 1
+        f_skip_ws(json, mut p)
+        if p >= json.len() { return FVal { kind: .Null } }
+        let matched = std.bytes.eq(key, field)
+        let c = json[p]
+        if c == '"' {
+            let .Some(sv) = f_parse_json_str(json, mut p) else { return FVal { kind: .Null } }
+            if matched { return FVal { kind: .Str, s: move sv } }
+        } else if c == 't' && p + 4 <= json.len() && std.bytes.eq(json[p..p + 4], "true") {
+            p += 4
+            if matched { return FVal { kind: .Bool, b: true } }
+        } else if c == 'f' && p + 5 <= json.len() && std.bytes.eq(json[p..p + 5], "false") {
+            p += 5
+            if matched { return FVal { kind: .Bool, b: false } }
+        } else if c == 'n' && p + 4 <= json.len() && std.bytes.eq(json[p..p + 4], "null") {
+            p += 4
+            if matched { return FVal { kind: .Null } }
+        } else if c == '{' || c == '[' {
+            let open_c = c
+            let close_c: u8 = if c == '{' { '}' } else { ']' }
+            let depth: u64 = 1
+            p += 1
+            while p < json.len() && depth > 0 {
+                if json[p] == '"' {
+                    let _ = f_parse_json_str(json, mut p)
+                } else {
+                    if json[p] == open_c { depth += 1 }
+                    else if json[p] == close_c { depth -= 1 }
+                    p += 1
+                }
+            }
+        } else {
+            let st = p
+            while p < json.len() && json[p] != ',' && json[p] != '}' && json[p] != ' ' && json[p] != '\t' && json[p] != '\r' && json[p] != '\n' {
+                p += 1
+            }
+            if matched {
+                let num = try { parse_redis_f64(json[st..p])? } catch { InvalidFloat {} => return FVal { kind: .Null } }
+                return FVal { kind: .Num, n: num }
+            }
+        }
+        f_skip_ws(json, mut p)
+        if p < json.len() && json[p] == ',' { p += 1 }
+    }
+    FVal { kind: .Null }
+}
+
+priv fn f_parse_primary_val(expr: [u8], mut p: u64, attr: [u8]) -> FVal {
+    f_skip_ws(expr, mut p)
+    if p >= expr.len() { return FVal { kind: .Null } }
+    let c = expr[p]
+    if c == '.' {
+        p += 1
+        let st = p
+        while p < expr.len() {
+            let ch = expr[p]
+            if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-' {
+                p += 1
+            } else { break }
+        }
+        return json_lookup_field(attr, expr[st..p])
+    }
+    if c == '"' || c == '\'' {
+        let q = c
+        p += 1
+        let out: Vec<u8> = []
+        while p < expr.len() && expr[p] != q {
+            if expr[p] == '\\' && p + 1 < expr.len() { p += 1 }
+            out.push(expr[p])
+            p += 1
+        }
+        if p < expr.len() { p += 1 }
+        return FVal { kind: .Str, s: move out }
+    }
+    if p + 4 <= expr.len() && eq_letters(expr[p..p + 4], "true") {
+        p += 4
+        return FVal { kind: .Bool, b: true }
+    }
+    if p + 5 <= expr.len() && eq_letters(expr[p..p + 5], "false") {
+        p += 5
+        return FVal { kind: .Bool, b: false }
+    }
+    if p + 4 <= expr.len() && eq_letters(expr[p..p + 4], "null") {
+        p += 4
+        return FVal { kind: .Null }
+    }
+    let st = p
+    while p < expr.len() {
+        let ch = expr[p]
+        if (ch >= '0' && ch <= '9') || ch == '-' || ch == '+' || ch == '.' || ch == 'e' || ch == 'E' {
+            p += 1
+        } else { break }
+    }
+    if p > st {
+        let num = try { parse_redis_f64(expr[st..p])? } catch { InvalidFloat {} => return FVal { kind: .Null } }
+        return FVal { kind: .Num, n: num }
+    }
+    FVal { kind: .Null }
+}
+
+priv fn f_val_eq(a: FVal, b: FVal) -> bool {
+    match a.kind {
+        .Null => b.kind is .Null,
+        .Bool => b.kind is .Bool && a.b == b.b,
+        .Num => b.kind is .Num && a.n == b.n,
+        .Str => b.kind is .Str && std.bytes.eq(a.s, b.s),
+    }
+}
+
+priv fn f_eval_or(expr: [u8], mut p: u64, attr: [u8], depth: u64) -> bool {
+    if depth > 64 { return false }
+    let lhs = f_eval_and(expr, mut p, attr, depth + 1)
+    while true {
+        f_skip_ws(expr, mut p)
+        if p + 2 <= expr.len() && eq_letters(expr[p..p + 2], "or") && (p + 2 == expr.len() || expr[p + 2] == ' ' || expr[p + 2] == '(') {
+            p += 2
+            let rhs = f_eval_and(expr, mut p, attr, depth + 1)
+            lhs = lhs || rhs
+        } else { break }
+    }
+    lhs
+}
+
+priv fn f_eval_and(expr: [u8], mut p: u64, attr: [u8], depth: u64) -> bool {
+    if depth > 64 { return false }
+    let lhs = f_eval_not(expr, mut p, attr, depth + 1)
+    while true {
+        f_skip_ws(expr, mut p)
+        if p + 3 <= expr.len() && eq_letters(expr[p..p + 3], "and") && (p + 3 == expr.len() || expr[p + 3] == ' ' || expr[p + 3] == '(') {
+            p += 3
+            let rhs = f_eval_not(expr, mut p, attr, depth + 1)
+            lhs = lhs && rhs
+        } else { break }
+    }
+    lhs
+}
+
+priv fn f_eval_not(expr: [u8], mut p: u64, attr: [u8], depth: u64) -> bool {
+    if depth > 64 { return false }
+    f_skip_ws(expr, mut p)
+    if p + 3 <= expr.len() && eq_letters(expr[p..p + 3], "not") && (p + 3 == expr.len() || expr[p + 3] == ' ' || expr[p + 3] == '(') {
+        p += 3
+        return !f_eval_not(expr, mut p, attr, depth + 1)
+    }
+    if p < expr.len() && expr[p] == '(' {
+        p += 1
+        let inner = f_eval_or(expr, mut p, attr, depth + 1)
+        f_skip_ws(expr, mut p)
+        if p < expr.len() && expr[p] == ')' { p += 1 }
+        return inner
+    }
+    let lhs = f_parse_primary_val(expr, mut p, attr)
+    f_skip_ws(expr, mut p)
+    if p + 2 <= expr.len() && std.bytes.eq(expr[p..p + 2], "==") {
+        p += 2
+        let rhs = f_parse_primary_val(expr, mut p, attr)
+        return f_val_eq(lhs, rhs)
+    }
+    if p + 2 <= expr.len() && std.bytes.eq(expr[p..p + 2], "!=") {
+        p += 2
+        let rhs = f_parse_primary_val(expr, mut p, attr)
+        return !f_val_eq(lhs, rhs)
+    }
+    if p + 2 <= expr.len() && std.bytes.eq(expr[p..p + 2], "<=") {
+        p += 2
+        let rhs = f_parse_primary_val(expr, mut p, attr)
+        return lhs.kind is .Num && rhs.kind is .Num && lhs.n <= rhs.n
+    }
+    if p + 2 <= expr.len() && std.bytes.eq(expr[p..p + 2], ">=") {
+        p += 2
+        let rhs = f_parse_primary_val(expr, mut p, attr)
+        return lhs.kind is .Num && rhs.kind is .Num && lhs.n >= rhs.n
+    }
+    if p < expr.len() && expr[p] == '<' {
+        p += 1
+        let rhs = f_parse_primary_val(expr, mut p, attr)
+        return lhs.kind is .Num && rhs.kind is .Num && lhs.n < rhs.n
+    }
+    if p < expr.len() && expr[p] == '>' {
+        p += 1
+        let rhs = f_parse_primary_val(expr, mut p, attr)
+        return lhs.kind is .Num && rhs.kind is .Num && lhs.n > rhs.n
+    }
+    if p + 2 <= expr.len() && eq_letters(expr[p..p + 2], "in") && (p + 2 == expr.len() || expr[p + 2] == ' ' || expr[p + 2] == '[') {
+        p += 2
+        f_skip_ws(expr, mut p)
+        if p >= expr.len() || expr[p] != '[' { return false }
+        p += 1
+        let hit = false
+        while p < expr.len() {
+            f_skip_ws(expr, mut p)
+            if p >= expr.len() || expr[p] == ']' {
+                if p < expr.len() { p += 1 }
+                break
+            }
+            let item = f_parse_primary_val(expr, mut p, attr)
+            if f_val_eq(lhs, item) { hit = true }
+            f_skip_ws(expr, mut p)
+            if p < expr.len() && expr[p] == ',' { p += 1 }
+        }
+        return hit
+    }
+    match lhs.kind {
+        .Bool => lhs.b,
+        .Num => lhs.n != 0.0,
+        .Str => !lhs.s.is_empty(),
+        .Null => false,
+    }
+}
+
+priv fn v_eval_filter(expr: [u8], attr: [u8]) -> bool {
+    if expr.is_empty() { return true }
+    let p: u64 = 0
+    f_eval_or(expr, mut p, attr, 0)
+}
+
+priv fn v_parse_vec_input(bytes: [u8], spans: [Span], mut pos: u64) -> Option<Vec<f32>> fails { SyntaxError, InvalidInteger } {
+    let count = spans.len()
+    if pos + 1 >= count { fail SyntaxError {} }
+    let mode = arg(bytes, spans, pos)
+    if eq_ascii_ci(mode, "fp32") {
+        let blob = arg(bytes, spans, pos + 1)
+        if blob.len() == 0 || blob.len() % 4 != 0 { return .None }
+        let dim = blob.len() / 4
+        if dim > VSET_MAX_DIM.to_u64() { return .None }
+        let out: Vec<f32> = Vec.with_capacity(dim)
+        for i in 0..dim {
+            let bits = std.bytes.load_u32_le(blob, i * 4)
+            let fv = std.f32.from_bits(bits)
+            if !std.f32.is_finite(fv) { return .None }
+            out.push(fv)
+        }
+        pos += 2
+        .Some(move out)
+    } else if eq_letters(mode, "values") {
+        let d_i = integer(arg(bytes, spans, pos + 1))?
+        if d_i <= 0 || d_i.to_u64() > VSET_MAX_DIM.to_u64() { return .None }
+        let dim = d_i.to_u64()
+        if pos + 2 + dim > count { fail SyntaxError {} }
+        let out: Vec<f32> = Vec.with_capacity(dim)
+        for i in 0..dim {
+            let fv = try { parse_redis_f64(arg(bytes, spans, pos + 2 + i))?.to_f32() } catch { InvalidFloat {} => return .None }
+            if !std.f32.is_finite(fv) { return .None }
+            out.push(fv)
+        }
+        pos += 2 + dim
+        .Some(move out)
+    } else {
+        fail SyntaxError {}
+    }
+}
+
+priv fn v_f32_to_le_bytes(vec: [f32]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(vec.len() * 4)
+    for x in vec {
+        out.push_u32_le(std.f32.to_bits(x))
+    }
+    out
+}
+
+@cold
+priv fn exec_vset_cmd(
+    mut store: Store,
+    session: Session,
+    mut aof: Aof,
+    cmd: Cmd,
+    bytes: [u8],
+    spans: [Span],
+    now_ms: i64,
+    limits: Limits,
+    mut out: std.bytes.Bytes,
+) fails { SyntaxError, InvalidInteger, OutOfMemory, WrongType } {
+    let count = spans.len()
+    let reply_limit = limits.reply_limit
+    match cmd {
+        .Vadd => {
+            if count < 5 { return wrong_arity(mut out, "vadd") }
+            let key = arg(bytes, spans, 1)
+            let pos: u64 = 2
+            let reduce_dim: u32 = 0u32
+            if pos < count && eq_letters(arg(bytes, spans, pos), "reduce") {
+                if pos + 1 >= count { fail SyntaxError {} }
+                let rd = integer(arg(bytes, spans, pos + 1))?
+                if rd <= 0 || rd.to_u64() > VSET_MAX_DIM.to_u64() {
+                    out.push_str("-ERR invalid REDUCE dimension\r\n"); return
+                }
+                reduce_dim = rd.to_u32()
+                pos += 2
+            }
+            let .Some(vec_raw) = v_parse_vec_input(bytes, spans, mut pos)? else {
+                out.push_str("-ERR invalid vector values\r\n"); return
+            }
+            if reduce_dim > 0u32 && reduce_dim.to_u64() < vec_raw.len() {
+                vec_raw.truncate(reduce_dim.to_u64())
+            }
+            if pos >= count { fail SyntaxError {} }
+            let elem = arg(bytes, spans, pos)
+            pos += 1
+            let quant = VQUANT_Q8
+            let ef_build = VSET_DEFAULT_EF_BUILD
+            let m_links = VSET_DEFAULT_M
+            let attr_json: [u8] = ""
+            while pos < count {
+                let opt = arg(bytes, spans, pos)
+                if eq_letters(opt, "cas") { pos += 1 }
+                else if eq_letters(opt, "noquant") { quant = VQUANT_NOQUANT; pos += 1 }
+                else if eq_ascii_ci(opt, "q8") { quant = VQUANT_Q8; pos += 1 }
+                else if eq_letters(opt, "bin") { quant = VQUANT_BIN; pos += 1 }
+                else if eq_letters(opt, "ef") {
+                    if pos + 1 >= count { fail SyntaxError {} }
+                    let v = integer(arg(bytes, spans, pos + 1))?
+                    if v <= 0 || v > 65535 { fail InvalidInteger {} }
+                    ef_build = v.to_u16()
+                    pos += 2
+                } else if eq_letters(opt, "m") {
+                    if pos + 1 >= count { fail SyntaxError {} }
+                    let v = integer(arg(bytes, spans, pos + 1))?
+                    if v <= 0 || v > 256 { fail InvalidInteger {} }
+                    m_links = v.to_u16()
+                    pos += 2
+                } else if eq_letters(opt, "setattr") {
+                    if pos + 1 >= count { fail SyntaxError {} }
+                    attr_json = arg(bytes, spans, pos + 1)
+                    pos += 2
+                } else { fail SyntaxError {} }
+            }
+            let dim = vec_raw.len().to_u32()
+            let existing = lookup(mut store, key, now_ms)
+            if existing is .Some(idx) {
+                if !(entry_kind(store, idx) is .VectorSet) { fail WrongType {} }
+                if store.vsets[store.entries[idx].val_word].dim != dim {
+                    out.push_str("-ERR vector dimension mismatch\r\n"); return
+                }
+            }
+            if store.max_memory > 0 {
+                let link_m: u64 = match existing {
+                    .Some(idx) => store.vsets[store.entries[idx].val_word].m.to_u64(),
+                    .None => m_links.to_u64(),
+                }
+                let base_ov: u64 = if existing is .Some(_) { 0 } else { ENTRY_OVERHEAD + key.len() }
+                let delta = base_ov + elem.len() + attr_json.len() + dim.to_u64() * 4 + link_m * 8 + 64
+                ensure_memory(mut store, mut aof, delta, now_ms, existing is .Some(_), key)?
+                existing = lookup(mut store, key, now_ms)
+            }
+            let is_new = existing is .None
+            let wrap_tx = !aof.in_tx && aof_enabled(aof) && is_new
+            if wrap_tx { aof_tx_begin(mut aof) }
+            defer if wrap_tx { aof_tx_commit(mut aof) }
+            let added = true
+            let final_quant = quant
+            let final_m = m_links
+            let final_ef = ef_build
+            match existing {
+                .Some(idx) => {
+                    let vid = store.entries[idx].val_word
+                    let old_cost = store.vsets[vid].byte_cost
+                    final_quant = store.vsets[vid].quant
+                    final_m = store.vsets[vid].m
+                    final_ef = store.vsets[vid].ef_construction
+                    added = v_insert_elem(mut store.vsets[vid], store.sip_key, elem, vec_raw, attr_json)?
+                    adjust_used_bytes(mut store, old_cost, store.vsets[vid].byte_cost)
+                    touch_entry(mut store, idx, now_ms)
+                },
+                .None => {
+                    let vs = VSetVal { dim, quant, m: m_links, ef_construction: ef_build }
+                    added = v_insert_elem(mut vs, store.sip_key, elem, vec_raw, attr_json)?
+                    let cost = vs.byte_cost
+                    let vid = alloc_vset_slot(mut store, move vs)
+                    let _ = insert_raw_entry(mut store, key, .VectorSet, vid.to_u64(), cost, NO_EXPIRY, now_ms)
+                },
+            }
+            let raw_bytes = v_f32_to_le_bytes(vec_raw)
+            if is_new { aof_del(mut aof, key) }
+            aof_vadd(mut aof, key, elem, attr_json, final_quant, final_m, final_ef, dim, raw_bytes)
+            note_key_mutated(mut store, key)
+            number(mut out, if added { 1 } else { 0 })
+        },
+        .Vsim => {
+            if count < 4 { return wrong_arity(mut out, "vsim") }
+            let key = arg(bytes, spans, 1)
+            let pos: u64 = 2
+            let query_is_ele = false
+            let query_ele: [u8] = ""
+            let query_vec: Vec<f32> = []
+            if eq_letters(arg(bytes, spans, pos), "ele") {
+                if pos + 1 >= count { fail SyntaxError {} }
+                query_is_ele = true
+                query_ele = arg(bytes, spans, pos + 1)
+                pos += 2
+            } else {
+                let .Some(qv) = v_parse_vec_input(bytes, spans, mut pos)? else {
+                    out.push_str("-ERR invalid vector values\r\n"); return
+                }
+                query_vec = move qv
+            }
+            let withscores = false
+            let withattribs = false
+            let want_count: u64 = 10
+            let epsilon: f32 = -1.0f32
+            let ef_search: u64 = VSET_DEFAULT_EF_SEARCH
+            let has_filter = false
+            let filter_expr: [u8] = ""
+            let filter_ef: u64 = 0
+            let truth = false
+            while pos < count {
+                let opt = arg(bytes, spans, pos)
+                if eq_letters(opt, "withscores") { withscores = true; pos += 1 }
+                else if eq_letters(opt, "withattribs") { withattribs = true; pos += 1 }
+                else if eq_letters(opt, "truth") { truth = true; pos += 1 }
+                else if eq_letters(opt, "nothread") { pos += 1 }
+                else if eq_letters(opt, "count") {
+                    if pos + 1 >= count { fail SyntaxError {} }
+                    let v = integer(arg(bytes, spans, pos + 1))?
+                    if v < 0 { fail InvalidInteger {} }
+                    want_count = v.to_u64()
+                    pos += 2
+                } else if eq_letters(opt, "epsilon") {
+                    if pos + 1 >= count { fail SyntaxError {} }
+                    let ev = try { parse_redis_f64(arg(bytes, spans, pos + 1))?.to_f32() } catch { InvalidFloat {} => { out.push_str("-ERR invalid epsilon\r\n"); return } }
+                    epsilon = ev
+                    pos += 2
+                } else if eq_letters(opt, "ef") {
+                    if pos + 1 >= count { fail SyntaxError {} }
+                    let v = integer(arg(bytes, spans, pos + 1))?
+                    if v <= 0 { fail InvalidInteger {} }
+                    ef_search = v.to_u64()
+                    pos += 2
+                } else if eq_letters(opt, "filter") {
+                    if pos + 1 >= count { fail SyntaxError {} }
+                    has_filter = true
+                    filter_expr = arg(bytes, spans, pos + 1)
+                    pos += 2
+                } else if eq_ascii_ci(opt, "filter-ef") {
+                    if pos + 1 >= count { fail SyntaxError {} }
+                    let v = integer(arg(bytes, spans, pos + 1))?
+                    if v < 0 { fail InvalidInteger {} }
+                    filter_ef = v.to_u64()
+                    pos += 2
+                } else { fail SyntaxError {} }
+            }
+            let .Some(idx) = lookup(mut store, key, now_ms) else {
+                out.push_str("*0\r\n"); return
+            }
+            if !(entry_kind(store, idx) is .VectorSet) { fail WrongType {} }
+            let vs = store.vsets[store.entries[idx].val_word]
+            if query_is_ele {
+                let .Some(qnid) = v_find_node(vs, store.sip_key, query_ele) else {
+                    out.push_str("-ERR element not found in set\r\n"); return
+                }
+                query_vec = v_decode_node_f32(vs, qnid.to_u64())
+            } else if query_vec.len() != vs.dim.to_u64() {
+                out.push_str("-ERR vector dimension mismatch\r\n"); return
+            }
+            v_l2_normalize(mut query_vec)
+            let qq: Vec<i8> = []
+            let qs: f32 = 1.0f32
+            let qb: Vec<u8> = []
+            if vs.quant == VQUANT_Q8 {
+                let (qv, sc) = v_quantize_q8(query_vec)
+                qq = move qv
+                qs = sc
+            } else if vs.quant == VQUANT_BIN {
+                qb = v_quantize_bin(query_vec)
+            }
+            let min_sim: f32 = if epsilon >= 0.0f32 { 1.0f32 - epsilon } else { -1.0f32 }
+            let cands: Vec<VCand> = []
+            if truth || vs.entry_point < 0 || vs.live_count <= 64 {
+                for ni in 0..vs.nodes.len() {
+                    if vs.nodes[ni].deleted { continue }
+                    if has_filter && !v_eval_filter(filter_expr, v_node_attr(vs, ni)) { continue }
+                    let sc = v_sim_to_node(vs, ni, query_vec, qq, qs, qb)
+                    if sc >= min_sim {
+                        cands.push(VCand { id: ni.to_u32(), sim: sc })
+                    }
+                }
+                v_sort_cands_desc(mut cands)
+            } else {
+                let ep = vs.entry_point.to_u32()
+                let cur_sim = v_sim_to_node(vs, ep.to_u64(), query_vec, qq, qs, qb)
+                let l = vs.max_level.to_u64()
+                while l > 0 {
+                    let improved = true
+                    while improved {
+                        improved = false
+                        if l < vs.nodes[ep.to_u64()].links.len() {
+                            for nb in vs.nodes[ep.to_u64()].links[l] {
+                                let ns = v_sim_to_node(vs, nb.to_u64(), query_vec, qq, qs, qb)
+                                if ns > cur_sim { cur_sim = ns; ep = nb; improved = true }
+                            }
+                        }
+                    }
+                    l -= 1
+                }
+                let eff_ef = if filter_ef > ef_search { filter_ef } else { ef_search }
+                let search_ef = if want_count > eff_ef { want_count } else { eff_ef }
+                let raw_cands = v_search_layer(vs, query_vec, qq, qs, qb, ep, search_ef, 0)
+                for rc in raw_cands {
+                    if vs.nodes[rc.id.to_u64()].deleted { continue }
+                    if rc.sim < min_sim { continue }
+                    if has_filter && !v_eval_filter(filter_expr, v_node_attr(vs, rc.id.to_u64())) { continue }
+                    cands.push(rc)
+                }
+            }
+            if cands.len() > want_count { cands.truncate(want_count) }
+            let out_start = out.len()
+            let mult: u64 = 1 + (if withscores { 1 } else { 0 }) + (if withattribs { 1 } else { 0 })
+            out.push_str("*${cands.len() * mult}\r\n")
+            for c in cands {
+                bulk(mut out, v_node_name(vs, c.id.to_u64()))
+                if withscores {
+                    write_resp3_double(mut out, format_zscore(c.sim.to_f64()), session.proto)
+                }
+                if withattribs {
+                    let at = v_node_attr(vs, c.id.to_u64())
+                    if at.is_empty() { write_null(mut out, session.proto) } else { bulk(mut out, at) }
+                }
+                if check_reply_limit(mut out, out_start, reply_limit) { return }
+            }
+        },
+        .Vrem => {
+            if count != 3 { return wrong_arity(mut out, "vrem") }
+            let key = arg(bytes, spans, 1)
+            let elem = arg(bytes, spans, 2)
+            let .Some(idx) = lookup(mut store, key, now_ms) else { number(mut out, 0); return }
+            if !(entry_kind(store, idx) is .VectorSet) { fail WrongType {} }
+            let vid = store.entries[idx].val_word
+            let old_cost = store.vsets[vid].byte_cost
+            if v_rem_elem(mut store.vsets[vid], store.sip_key, elem) {
+                adjust_used_bytes(mut store, old_cost, store.vsets[vid].byte_cost)
+                if store.vsets[vid].live_count == 0 {
+                    let _ = remove_key(mut store, key)
+                }
+                aof_vrem(mut aof, key, elem)
+                note_key_mutated(mut store, key)
+                number(mut out, 1)
+            } else {
+                number(mut out, 0)
+            }
+        },
+        .Vcard => {
+            if count != 2 { return wrong_arity(mut out, "vcard") }
+            let .Some(idx) = lookup(mut store, arg(bytes, spans, 1), now_ms) else { number(mut out, 0); return }
+            if !(entry_kind(store, idx) is .VectorSet) { fail WrongType {} }
+            number(mut out, store.vsets[store.entries[idx].val_word].live_count.to_i64())
+        },
+        .Vdim => {
+            if count != 2 { return wrong_arity(mut out, "vdim") }
+            let .Some(idx) = lookup(mut store, arg(bytes, spans, 1), now_ms) else { number(mut out, 0); return }
+            if !(entry_kind(store, idx) is .VectorSet) { fail WrongType {} }
+            number(mut out, store.vsets[store.entries[idx].val_word].dim.to_i64())
+        },
+        .VisMember => {
+            if count != 3 { return wrong_arity(mut out, "vismember") }
+            let .Some(idx) = lookup(mut store, arg(bytes, spans, 1), now_ms) else { number(mut out, 0); return }
+            if !(entry_kind(store, idx) is .VectorSet) { fail WrongType {} }
+            let found = v_find_node(store.vsets[store.entries[idx].val_word], store.sip_key, arg(bytes, spans, 2)) is .Some(_)
+            number(mut out, if found { 1 } else { 0 })
+        },
+        .Vemb => {
+            if count != 3 && count != 4 { return wrong_arity(mut out, "vemb") }
+            let raw_mode = false
+            if count == 4 {
+                if eq_letters(arg(bytes, spans, 3), "raw") { raw_mode = true } else { fail SyntaxError {} }
+            }
+            let .Some(idx) = lookup(mut store, arg(bytes, spans, 1), now_ms) else { write_null(mut out, session.proto); return }
+            if !(entry_kind(store, idx) is .VectorSet) { fail WrongType {} }
+            let vs = store.vsets[store.entries[idx].val_word]
+            let .Some(nid) = v_find_node(vs, store.sip_key, arg(bytes, spans, 2)) else { write_null(mut out, session.proto); return }
+            let out_start = out.len()
+            if raw_mode {
+                let qname = if vs.quant == VQUANT_NOQUANT { "fp32" } else if vs.quant == VQUANT_Q8 { "int8" } else { "bin" }
+                let dim = vs.dim.to_u64()
+                let off = vs.nodes[nid.to_u64()].vec_off.to_u64()
+                let raw = std.bytes.Bytes.new()
+                let norm: f64 = 1.0
+                if vs.quant == VQUANT_NOQUANT {
+                    for i in 0..dim { raw.push_u32_le(std.f32.to_bits(vs.f32_arena[off + i])) }
+                } else if vs.quant == VQUANT_Q8 {
+                    for i in 0..dim { raw.push_byte(vs.q8_arena[off + i].to_u8()) }
+                    norm = vs.q8_scales[off / dim].to_f64()
+                } else {
+                    raw.push_bytes(vs.bin_arena[off..off + v_bin_stride(vs.dim)])
+                }
+                out.push_str("*3\r\n")
+                bulk(mut out, qname)
+                bulk(mut out, raw)
+                write_resp3_double(mut out, format_zscore(norm), session.proto)
+                let _ = check_reply_limit(mut out, out_start, reply_limit)
+            } else {
+                let vec = v_decode_node_f32(vs, nid.to_u64())
+                out.push_str("*${vec.len()}\r\n")
+                for x in vec {
+                    write_resp3_double(mut out, format_zscore(x.to_f64()), session.proto)
+                    if check_reply_limit(mut out, out_start, reply_limit) { return }
+                }
+            }
+        },
+        .Vinfo => {
+            if count != 2 { return wrong_arity(mut out, "vinfo") }
+            let .Some(idx) = lookup(mut store, arg(bytes, spans, 1), now_ms) else { write_null(mut out, session.proto); return }
+            if !(entry_kind(store, idx) is .VectorSet) { fail WrongType {} }
+            let vs = store.vsets[store.entries[idx].val_word]
+            let qname = if vs.quant == VQUANT_NOQUANT { "noquant" } else if vs.quant == VQUANT_Q8 { "int8" } else { "bin" }
+            write_map_header(mut out, 6, session.proto)
+            out.push_str("$9\r\nquant-type\r\n")
+            bulk(mut out, qname)
+            out.push_str("$10\r\nvector-dim\r\n")
+            number(mut out, vs.dim.to_i64())
+            out.push_str("$4\r\nsize\r\n")
+            number(mut out, vs.live_count.to_i64())
+            out.push_str("$9\r\nmax-level\r\n")
+            number(mut out, vs.max_level.to_i64())
+            out.push_str("$11\r\nhnsw-max-m\r\n")
+            number(mut out, vs.m.to_i64())
+            out.push_str("$16\r\nattributes-count\r\n")
+            number(mut out, vs.attr_count.to_i64())
+        },
+        .Vlinks => {
+            if count != 3 && count != 4 { return wrong_arity(mut out, "vlinks") }
+            let withscores = false
+            if count == 4 {
+                if eq_letters(arg(bytes, spans, 3), "withscores") { withscores = true } else { fail SyntaxError {} }
+            }
+            let .Some(idx) = lookup(mut store, arg(bytes, spans, 1), now_ms) else { write_null(mut out, session.proto); return }
+            if !(entry_kind(store, idx) is .VectorSet) { fail WrongType {} }
+            let vs = store.vsets[store.entries[idx].val_word]
+            let .Some(nid) = v_find_node(vs, store.sip_key, arg(bytes, spans, 2)) else { write_null(mut out, session.proto); return }
+            let nu = nid.to_u64()
+            let out_start = out.len()
+            let lvls = vs.nodes[nu].links.len()
+            out.push_str("*$lvls\r\n")
+            for l in 0..lvls {
+                let nbs = vs.nodes[nu].links[l]
+                let live_nbs: Vec<u32> = []
+                for nb in nbs { if !vs.nodes[nb.to_u64()].deleted { live_nbs.push(nb) } }
+                if withscores {
+                    write_map_header(mut out, live_nbs.len(), session.proto)
+                    for nb in live_nbs {
+                        bulk(mut out, v_node_name(vs, nb.to_u64()))
+                        write_resp3_double(mut out, format_zscore(v_sim_nodes(vs, nu, nb.to_u64()).to_f64()), session.proto)
+                        if check_reply_limit(mut out, out_start, reply_limit) { return }
+                    }
+                } else {
+                    out.push_str("*${live_nbs.len()}\r\n")
+                    for nb in live_nbs {
+                        bulk(mut out, v_node_name(vs, nb.to_u64()))
+                        if check_reply_limit(mut out, out_start, reply_limit) { return }
+                    }
+                }
+                if check_reply_limit(mut out, out_start, reply_limit) { return }
+            }
+        },
+        .VrandMember => {
+            if count != 2 && count != 3 { return wrong_arity(mut out, "vrandmember") }
+            let with_count = count == 3
+            let req: i64 = if with_count { integer(arg(bytes, spans, 2))? } else { 1 }
+            let .Some(idx) = lookup(mut store, arg(bytes, spans, 1), now_ms) else {
+                if with_count { out.push_str("*0\r\n") } else { write_null(mut out, session.proto) }
+                return
+            }
+            if !(entry_kind(store, idx) is .VectorSet) { fail WrongType {} }
+            let vid = store.entries[idx].val_word
+            let live_ids: Vec<u32> = []
+            for ni in 0..store.vsets[vid].nodes.len() {
+                if !store.vsets[vid].nodes[ni].deleted { live_ids.push(ni.to_u32()) }
+            }
+            if live_ids.is_empty() || (with_count && req == 0) {
+                if with_count { out.push_str("*0\r\n") } else { write_null(mut out, session.proto) }
+                return
+            }
+            if !with_count {
+                store.vsets[vid].rng = xorshift64(store.vsets[vid].rng)
+                let pick = live_ids[store.vsets[vid].rng % live_ids.len()]
+                bulk(mut out, v_node_name(store.vsets[vid], pick.to_u64()))
+            } else if req < 0 {
+                if req == std.i64.MIN {
+                    out.push_str("-ERR reply exceeds limit\r\n")
+                    return
+                }
+                let n = (0i64 - req).to_u64()
+                if n > reply_limit / 4 + 1 {
+                    out.push_str("-ERR reply exceeds limit\r\n")
+                    return
+                }
+                let out_start = out.len()
+                out.push_str("*$n\r\n")
+                for _ in 0..n {
+                    store.vsets[vid].rng = xorshift64(store.vsets[vid].rng)
+                    let pick = live_ids[store.vsets[vid].rng % live_ids.len()]
+                    bulk(mut out, v_node_name(store.vsets[vid], pick.to_u64()))
+                    if check_reply_limit(mut out, out_start, reply_limit) { return }
+                }
+            } else {
+                let take = if req.to_u64() < live_ids.len() { req.to_u64() } else { live_ids.len() }
+                for i in 0..take {
+                    store.vsets[vid].rng = xorshift64(store.vsets[vid].rng)
+                    let j = i + (store.vsets[vid].rng % (live_ids.len() - i))
+                    let tmp = live_ids[i]; live_ids[i] = live_ids[j]; live_ids[j] = tmp
+                }
+                let out_start = out.len()
+                out.push_str("*$take\r\n")
+                for i in 0..take {
+                    bulk(mut out, v_node_name(store.vsets[vid], live_ids[i].to_u64()))
+                    if check_reply_limit(mut out, out_start, reply_limit) { return }
+                }
+            }
+        },
+        .VgetAttr => {
+            if count != 3 { return wrong_arity(mut out, "vgetattr") }
+            let .Some(idx) = lookup(mut store, arg(bytes, spans, 1), now_ms) else { write_null(mut out, session.proto); return }
+            if !(entry_kind(store, idx) is .VectorSet) { fail WrongType {} }
+            let vs = store.vsets[store.entries[idx].val_word]
+            let .Some(nid) = v_find_node(vs, store.sip_key, arg(bytes, spans, 2)) else { write_null(mut out, session.proto); return }
+            let at = v_node_attr(vs, nid.to_u64())
+            if at.is_empty() { write_null(mut out, session.proto) } else { bulk(mut out, at) }
+        },
+        .VsetAttr => {
+            if count != 4 { return wrong_arity(mut out, "vsetattr") }
+            let key = arg(bytes, spans, 1)
+            let elem = arg(bytes, spans, 2)
+            let attr = arg(bytes, spans, 3)
+            let .Some(idx) = lookup(mut store, key, now_ms) else { number(mut out, 0); return }
+            if !(entry_kind(store, idx) is .VectorSet) { fail WrongType {} }
+            let vid = store.entries[idx].val_word
+            let .Some(nid) = v_find_node(store.vsets[vid], store.sip_key, elem) else { number(mut out, 0); return }
+            let nu = nid.to_u64()
+            let had_attr = store.vsets[vid].nodes[nu].attr_len > 0u32
+            let old_cost = store.vsets[vid].byte_cost
+            if !attr.is_empty() && store.max_memory > 0 {
+                ensure_memory(mut store, mut aof, attr.len(), now_ms, true, key)?
+                let .Some(idx2) = lookup(mut store, key, now_ms) else { number(mut out, 0); return }
+                if !(entry_kind(store, idx2) is .VectorSet) { fail WrongType {} }
+                vid = store.entries[idx2].val_word
+                let .Some(nid2) = v_find_node(store.vsets[vid], store.sip_key, elem) else { number(mut out, 0); return }
+                nu = nid2.to_u64()
+                had_attr = store.vsets[vid].nodes[nu].attr_len > 0u32
+                old_cost = store.vsets[vid].byte_cost
+            }
+            if attr.is_empty() {
+                store.vsets[vid].nodes[nu].attr_len = 0u32
+                if had_attr && store.vsets[vid].attr_count > 0 { store.vsets[vid].attr_count -= 1 }
+            } else {
+                if store.vsets[vid].attrs.len() > 2147483647u64 - attr.len() { fail OutOfMemory {} }
+                let off = store.vsets[vid].attrs.len().to_u32()
+                store.vsets[vid].attrs.push_bytes(attr)
+                store.vsets[vid].nodes[nu].attr_off = off
+                store.vsets[vid].nodes[nu].attr_len = attr.len().to_u32()
+                if !had_attr { store.vsets[vid].attr_count += 1 }
+            }
+            vset_recompute_cost(mut store.vsets[vid])
+            adjust_used_bytes(mut store, old_cost, store.vsets[vid].byte_cost)
+            aof_vsetattr(mut aof, key, elem, attr)
+            note_key_mutated(mut store, key)
+            number(mut out, 1)
+        },
+        _ => out.push_str("-ERR unknown command\r\n"),
+    }
+}

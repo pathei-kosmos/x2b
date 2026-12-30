@@ -6,6 +6,7 @@ priv const UD_CANCEL: u64 = 2u64
 priv const UD_KIND_RECV: u64 = 3u64
 priv const UD_KIND_SEND: u64 = 4u64
 priv const UD_SIGNAL: u64 = 5u64
+priv const UD_TLS_ACCEPT: u64 = 6u64
 priv const TIMEOUT_NS: u64 = 10000000u64
 
 @inline
@@ -65,6 +66,7 @@ priv struct UringClient {
     inflight_bytes: u64 = 0,
     next: Next = .Read,
     last_active_ms: i64 = 0,
+    tls_idx: Option<u64> = .None,
 }
 
 @inline
@@ -206,11 +208,15 @@ priv fn close_uring_clients(slots: Vec<UringClient>) needs { std.sys.Net } {
 priv fn finish_slot_close(
     mut store: Store,
     mut pubsub: PubSub,
+    mut ctrl: ServerControl,
     mut slots: Vec<UringClient>,
     mut free_slots: Vec<u64>,
     mut id_to_slot: Map<u64, u64>,
+    mut tls_slots: Vec<ClientTls>,
+    mut tls_free: Vec<u64>,
     idx: u64,
     mut active_clients: u64,
+    mut tls_active: u64,
 ) needs { std.sys.Net } requires idx < slots.len() {
     if !slots[idx].can_finish_close() { return }
     let raw = slots[idx].raw
@@ -219,8 +225,12 @@ priv fn finish_slot_close(
     }
     let cid = slots[idx].session.id
     let _ = id_to_slot.remove(cid)
-    session_cleanup(mut store, mut slots[idx].session)
+    if client_tls_drop(mut tls_slots, mut tls_free, slots[idx].tls_idx) && tls_active > 0 { tls_active -= 1 }
+    slots[idx].tls_idx = .None
+    session_cleanup(mut store, mut ctrl, mut slots[idx].session)
     pubsub_unsubscribe_all(mut pubsub, cid)
+    block_remove_client(mut ctrl.blocked, cid)
+    client_meta_remove(mut ctrl, cid)
     slots[idx].raw = -1
     slots[idx].conn = .Free
     slots[idx].recv = .Idle
@@ -249,11 +259,15 @@ priv fn begin_slot_close(
     mut ring: std.sys.Uring,
     mut store: Store,
     mut pubsub: PubSub,
+    mut ctrl: ServerControl,
     mut slots: Vec<UringClient>,
     mut free_slots: Vec<u64>,
     mut id_to_slot: Map<u64, u64>,
+    mut tls_slots: Vec<ClientTls>,
+    mut tls_free: Vec<u64>,
     idx: u64,
     mut active_clients: u64,
+    mut tls_active: u64,
 ) needs { std.sys.Net } requires idx < slots.len() {
     if !slots[idx].is_active() { return }
     if !slots[idx].is_closing() {
@@ -273,7 +287,7 @@ priv fn begin_slot_close(
             let _ = std.sys.Uring.push_cancel_send(mut ring, ud_pack(UD_KIND_SEND, idx, gen), UD_CANCEL)
         }
     }
-    finish_slot_close(mut store, mut pubsub, mut slots, mut free_slots, mut id_to_slot, idx, mut active_clients)
+    finish_slot_close(mut store, mut pubsub, mut ctrl, mut slots, mut free_slots, mut id_to_slot, mut tls_slots, mut tls_free, idx, mut active_clients, mut tls_active)
 }
 
 priv fn enqueue_send(mut slots: Vec<UringClient>, mut send_queue: Vec<u64>, idx: u64) requires idx < slots.len() {
@@ -299,11 +313,15 @@ priv fn flush_send_queue(
     mut ring: std.sys.Uring,
     mut store: Store,
     mut pubsub: PubSub,
+    mut ctrl: ServerControl,
     mut slots: Vec<UringClient>,
     mut free_slots: Vec<u64>,
     mut id_to_slot: Map<u64, u64>,
+    mut tls_slots: Vec<ClientTls>,
+    mut tls_free: Vec<u64>,
     mut send_queue: Vec<u64>,
     mut active_clients: u64,
+    mut tls_active: u64,
 ) needs { std.sys.Net } {
     let keep = 0
     for i in 0..send_queue.len() {
@@ -331,7 +349,7 @@ priv fn flush_send_queue(
             },
             .NotNative { buf } => {
                 slots[idx].output = move buf
-                begin_slot_close(mut ring, mut store, mut pubsub, mut slots, mut free_slots, mut id_to_slot, idx, mut active_clients)
+                begin_slot_close(mut ring, mut store, mut pubsub, mut ctrl, mut slots, mut free_slots, mut id_to_slot, mut tls_slots, mut tls_free, idx, mut active_clients, mut tls_active)
             },
             .Full { buf } => {
                 slots[idx].output = move buf
@@ -351,7 +369,7 @@ priv fn flush_send_queue(
                     },
                     .NotNative { buf } => {
                         slots[idx].output = move buf
-                        begin_slot_close(mut ring, mut store, mut pubsub, mut slots, mut free_slots, mut id_to_slot, idx, mut active_clients)
+                        begin_slot_close(mut ring, mut store, mut pubsub, mut ctrl, mut slots, mut free_slots, mut id_to_slot, mut tls_slots, mut tls_free, idx, mut active_clients, mut tls_active)
                     },
                     .Full { buf } => {
                         slots[idx].output = move buf
@@ -370,30 +388,155 @@ priv fn drain_pubsub_uring(
     mut ring: std.sys.Uring,
     mut pubsub: PubSub,
     mut store: Store,
+    mut ctrl: ServerControl,
     mut slots: Vec<UringClient>,
     mut free_slots: Vec<u64>,
     mut id_to_slot: Map<u64, u64>,
+    mut tls_slots: Vec<ClientTls>,
+    mut tls_free: Vec<u64>,
     mut send_queue: Vec<u64>,
     mut active_clients: u64,
+    mut tls_active: u64,
     pubsub_limit: u64,
 ) needs { std.sys.Net } {
-    if pubsub.pending.is_empty() { return }
+    if pubsub.pending.is_empty() && pubsub.raw_pushes.is_empty() { return }
+    let to_close: Vec<u64> = []
+    let plain_tmp = std.bytes.Bytes.new()
     for d in pubsub.pending {
         let msg_len = pubsub_format_delivery_len(d)
         for cid in d.targets {
             let idx_opt: Option<u64> = try { .Some(id_to_slot.get(cid)?) } catch { std.NotFound {} => .None }
             let .Some(idx) = idx_opt else { continue }
             if idx >= slots.len() || !slots[idx].is_active() || slots[idx].is_closing() { continue }
-            if slots[idx].inflight_bytes + slots[idx].output.len() + msg_len > pubsub_limit {
-                begin_slot_close(mut ring, mut store, mut pubsub, mut slots, mut free_slots, mut id_to_slot, idx, mut active_clients)
-            } else {
-                let proto = slots[idx].session.proto
-                pubsub_format_delivery(d, proto, mut slots[idx].output)
-                enqueue_send(mut slots, mut send_queue, idx)
+            match slots[idx].tls_idx {
+                .None => {
+                    if slots[idx].inflight_bytes + slots[idx].output.len() + msg_len > pubsub_limit {
+                        to_close.push(idx)
+                    } else {
+                        let proto = slots[idx].session.proto
+                        pubsub_format_delivery(d, proto, mut slots[idx].output)
+                        enqueue_send(mut slots, mut send_queue, idx)
+                    }
+                },
+                .Some(tidx) => {
+                    if !tls_is_established(tls_slots, tidx) { continue }
+                    if slots[idx].inflight_bytes + slots[idx].output.len() + tls.sealed_len(msg_len) > pubsub_limit {
+                        to_close.push(idx)
+                    } else {
+                        plain_tmp.clear()
+                        let proto = slots[idx].session.proto
+                        pubsub_format_delivery(d, proto, mut plain_tmp)
+                        if !tls_seal_plain(mut tls_slots, tidx, mut plain_tmp, mut slots[idx].output) {
+                            to_close.push(idx)
+                        } else {
+                            enqueue_send(mut slots, mut send_queue, idx)
+                        }
+                    }
+                },
             }
         }
     }
     pubsub.pending.clear()
+    for rp in pubsub.raw_pushes {
+        let idx_opt: Option<u64> = try { .Some(id_to_slot.get(rp.target)?) } catch { std.NotFound {} => .None }
+        let .Some(idx) = idx_opt else { continue }
+        if idx >= slots.len() || !slots[idx].is_active() || slots[idx].is_closing() { continue }
+        match slots[idx].tls_idx {
+            .None => {
+                if slots[idx].inflight_bytes + slots[idx].output.len() + rp.payload.len() > pubsub_limit {
+                    to_close.push(idx)
+                } else {
+                    slots[idx].output.push_bytes(rp.payload)
+                    enqueue_send(mut slots, mut send_queue, idx)
+                }
+            },
+            .Some(tidx) => {
+                if !tls_is_established(tls_slots, tidx) { continue }
+                if slots[idx].inflight_bytes + slots[idx].output.len() + tls.sealed_len(rp.payload.len()) > pubsub_limit {
+                    to_close.push(idx)
+                } else {
+                    plain_tmp.clear()
+                    plain_tmp.push_bytes(rp.payload)
+                    if !tls_seal_plain(mut tls_slots, tidx, mut plain_tmp, mut slots[idx].output) {
+                        to_close.push(idx)
+                    } else {
+                        enqueue_send(mut slots, mut send_queue, idx)
+                    }
+                }
+            },
+        }
+    }
+    pubsub.raw_pushes.clear()
+    for idx in to_close {
+        if idx < slots.len() && slots[idx].is_active() && !slots[idx].is_closing() {
+            begin_slot_close(mut ring, mut store, mut pubsub, mut ctrl, mut slots, mut free_slots, mut id_to_slot, mut tls_slots, mut tls_free, idx, mut active_clients, mut tls_active)
+        }
+    }
+}
+
+@cold
+priv fn drain_unblocked_uring(
+    mut ring: std.sys.Uring,
+    mut store: Store,
+    mut aof: Aof,
+    mut pubsub: PubSub,
+    mut spans: Vec<Span>,
+    mut batch: BatchFrames,
+    mut slots: Vec<UringClient>,
+    mut free_slots: Vec<u64>,
+    mut id_to_slot: Map<u64, u64>,
+    mut tls_slots: Vec<ClientTls>,
+    mut tls_free: Vec<u64>,
+    mut send_queue: Vec<u64>,
+    mut rearm_queue: Vec<u64>,
+    now: i64,
+    wall_offset_ms: i64,
+    stats: ServerStats,
+    mut ctrl: ServerControl,
+    mut active_clients: u64,
+    mut tls_active: u64,
+) needs { std.sys.Clock, std.sys.Net } {
+    if ctrl.blocked.unblocked_ids.is_empty() { return }
+    let ids = std.mem.replace(mut ctrl.blocked.unblocked_ids, [])
+    for cid in ids {
+        let idx_opt: Option<u64> = try { .Some(id_to_slot.get(cid)?) } catch { std.NotFound {} => .None }
+        let .Some(idx) = idx_opt else { continue }
+        if idx >= slots.len() || !slots[idx].is_active() || slots[idx].is_closing() { continue }
+        slots[idx].session.blocked = false
+        session_refresh_plain(mut slots[idx].session)
+        if slots[idx].input.len() > 0 {
+            pump_client(
+                mut ring, mut store, mut aof, mut pubsub, mut spans, mut batch,
+                mut slots, mut free_slots, mut id_to_slot, mut tls_slots, mut tls_free, mut send_queue, mut rearm_queue,
+                idx, now, wall_offset_ms, stats, mut ctrl, mut active_clients, mut tls_active,
+            )
+        }
+    }
+}
+
+@cold
+priv fn drain_kills_uring(
+    mut ring: std.sys.Uring,
+    mut ctrl: ServerControl,
+    mut store: Store,
+    mut pubsub: PubSub,
+    mut slots: Vec<UringClient>,
+    mut free_slots: Vec<u64>,
+    mut id_to_slot: Map<u64, u64>,
+    mut tls_slots: Vec<ClientTls>,
+    mut tls_free: Vec<u64>,
+    mut active_clients: u64,
+    mut tls_active: u64,
+) needs { std.sys.Net } {
+    if ctrl.kill_ids.is_empty() { return }
+    let ids = std.mem.replace(mut ctrl.kill_ids, [])
+    for cid in ids {
+        let idx_opt: Option<u64> = try { .Some(id_to_slot.get(cid)?) } catch { std.NotFound {} => .None }
+        let .Some(idx) = idx_opt else { continue }
+        if idx < slots.len() {
+            begin_slot_close(mut ring, mut store, mut pubsub, mut ctrl, mut slots, mut free_slots, mut id_to_slot, mut tls_slots, mut tls_free, idx, mut active_clients, mut tls_active)
+        }
+    }
 }
 
 priv fn flush_rearm_queue(
@@ -438,6 +581,8 @@ priv fn pump_client(
     mut slots: Vec<UringClient>,
     mut free_slots: Vec<u64>,
     mut id_to_slot: Map<u64, u64>,
+    mut tls_slots: Vec<ClientTls>,
+    mut tls_free: Vec<u64>,
     mut send_queue: Vec<u64>,
     mut rearm_queue: Vec<u64>,
     idx: u64,
@@ -446,25 +591,58 @@ priv fn pump_client(
     stats: ServerStats,
     mut ctrl: ServerControl,
     mut active_clients: u64,
-) needs { std.sys.Net } requires idx < slots.len() {
+    mut tls_active: u64,
+) needs { std.sys.Clock, std.sys.Net } requires idx < slots.len() {
     if !slots[idx].is_active() || slots[idx].is_closing() { return }
     let lim = if slots[idx].session.authenticated { ctrl.limits } else { PRE_AUTH_LIMITS }
     if !slots[idx].is_send_inflight() && (slots[idx].output.len() == 0 || slots[idx].output.len() + lim.bulk_limit + 64 <= lim.reply_limit) {
         if slots[idx].next is .Resume || slots[idx].input.len() > 0 {
-            slots[idx].next = reply(
-                mut store,
-                mut slots[idx].session,
-                mut aof,
-                mut pubsub,
-                mut spans,
-                mut batch,
-                mut slots[idx].input,
-                now,
-                wall_offset_ms,
-                stats,
-                mut ctrl,
-                mut slots[idx].output,
-            )
+            match slots[idx].tls_idx {
+                .None => {
+                    slots[idx].next = reply(
+                        mut store,
+                        mut slots[idx].session,
+                        mut aof,
+                        mut pubsub,
+                        mut spans,
+                        mut batch,
+                        mut slots[idx].input,
+                        now,
+                        wall_offset_ms,
+                        stats,
+                        mut ctrl,
+                        mut slots[idx].output,
+                    )
+                },
+                .Some(tidx) => {
+                    if tls_has_pending_rx(tls_slots, tidx) && slots[idx].input.len() < lim.req_limit {
+                        let st = tls_step_rx(mut tls_slots, tidx, mut slots[idx].input, mut slots[idx].output, lim.req_limit)
+                        if st is .Error || st is .PeerClosed {
+                            slots[idx].next = .Close
+                        }
+                    }
+                    if !(slots[idx].next is .Close) && tls_is_established(tls_slots, tidx) {
+                        let plain_out = std.bytes.Bytes.new()
+                        slots[idx].next = reply(
+                            mut store,
+                            mut slots[idx].session,
+                            mut aof,
+                            mut pubsub,
+                            mut spans,
+                            mut batch,
+                            mut slots[idx].input,
+                            now,
+                            wall_offset_ms,
+                            stats,
+                            mut ctrl,
+                            mut plain_out,
+                        )
+                        if !tls_seal_plain(mut tls_slots, tidx, mut plain_out, mut slots[idx].output) {
+                            slots[idx].next = .Close
+                        }
+                    }
+                },
+            }
         }
         if slots[idx].is_peer_closed() && slots[idx].next is .Read {
             slots[idx].next = .Close
@@ -475,12 +653,12 @@ priv fn pump_client(
         if slots[idx].output.len() > 0 {
             enqueue_send(mut slots, mut send_queue, idx)
         } else if slots[idx].next is .Close {
-            begin_slot_close(mut ring, mut store, mut pubsub, mut slots, mut free_slots, mut id_to_slot, idx, mut active_clients)
+            begin_slot_close(mut ring, mut store, mut pubsub, mut ctrl, mut slots, mut free_slots, mut id_to_slot, mut tls_slots, mut tls_free, idx, mut active_clients, mut tls_active)
             return
         }
     }
     if slots[idx].input.len() >= lim.req_limit && slots[idx].output.len() == 0 && !slots[idx].is_send_inflight() {
-        begin_slot_close(mut ring, mut store, mut pubsub, mut slots, mut free_slots, mut id_to_slot, idx, mut active_clients)
+        begin_slot_close(mut ring, mut store, mut pubsub, mut ctrl, mut slots, mut free_slots, mut id_to_slot, mut tls_slots, mut tls_free, idx, mut active_clients, mut tls_active)
         return
     }
     let pause_limit = recv_pause_limit(slots[idx].is_send_inflight(), lim.req_limit)
@@ -492,24 +670,52 @@ priv fn pump_client(
 @cold
 priv fn uring_accept(
     ring: std.sys.Uring,
+    mut ctrl: ServerControl,
     mut slots: Vec<UringClient>,
     mut free_slots: Vec<u64>,
     mut id_to_slot: Map<u64, u64>,
+    mut tls_slots: Vec<ClientTls>,
+    mut tls_free: Vec<u64>,
     mut rearm_queue: Vec<u64>,
     res: i32,
+    is_tls: bool,
+    tls_srv_opt: Option<tls.TlsServer>,
     max_clients: u64,
     now: i64,
     requirepass: str,
     mut next_id: u64,
     mut active_clients: u64,
+    mut tls_active: u64,
     mut retry_at_ms: i64,
-) needs { std.sys.Net } {
+) needs { std.sys.Net, std.sys.Random } {
     if res >= 0 {
         let client_raw = res
         if active_clients >= max_clients {
             std.sys.Net.close_quiet(std.os.from_raw(client_raw))
             retry_at_ms = now + RETRY_MS
         } else {
+            let tidx_opt: Option<u64> = if is_tls {
+                match tls_srv_opt {
+                    .Some(srv) => {
+                        let seed_res: Result<[u8; 32], std.os.Errno> = try { .Ok(tls_random_seed()?) } catch { e => .Err(e) }
+                        match seed_res {
+                            .Ok(seed) => {
+                                let hs = tls.TlsServer.handshake(srv, seed)
+                                tls_active += 1
+                                .Some(tls_slot_alloc(mut tls_slots, mut tls_free, move hs, now))
+                            },
+                            .Err(_) => {
+                                std.sys.Net.close_quiet(std.os.from_raw(client_raw))
+                                retry_at_ms = now + RETRY_MS
+                                return
+                            },
+                        }
+                    },
+                    .None => .None,
+                }
+            } else {
+                .None
+            }
             uring_tune_tcp(ring, client_raw)
             let id = next_id
             next_id += 1
@@ -526,13 +732,15 @@ priv fn uring_accept(
                 slots[reused].inflight_bytes = 0
                 slots[reused].next = .Read
                 slots[reused].last_active_ms = now
+                slots[reused].tls_idx = tidx_opt
                 reused
             } else {
                 let fresh_idx = slots.len()
-                slots.push(UringClient { raw: client_raw, conn: .Open, session: Session { id, authenticated: authed, plain: authed }, last_active_ms: now })
+                slots.push(UringClient { raw: client_raw, conn: .Open, session: Session { id, authenticated: authed, plain: authed }, last_active_ms: now, tls_idx: tidx_opt })
                 fresh_idx
             }
             id_to_slot.insert(id, idx)
+            client_meta_add(mut ctrl, id, now)
             active_clients += 1
             if idx < slots.len() {
                 enqueue_rearm(mut slots, mut rearm_queue, idx)
@@ -550,39 +758,73 @@ priv fn uring_accept(
 priv fn uring_housekeeping(
     mut ring: std.sys.Uring,
     listen_nfd: std.sys.NativeSocketFd,
+    tls_listen_raw: i32,
     mut store: Store,
     mut aof: Aof,
     mut pubsub: PubSub,
+    mut ctrl: ServerControl,
     mut slots: Vec<UringClient>,
     mut free_slots: Vec<u64>,
     mut id_to_slot: Map<u64, u64>,
+    mut tls_slots: Vec<ClientTls>,
+    mut tls_free: Vec<u64>,
     signals: std.sys.SignalWatcher,
     now: i64,
     wall_offset_ms: i64,
     max_clients: u64,
     mut active_clients: u64,
+    mut tls_active: u64,
     idle_timeout_ms: i64,
     mut accept_armed: bool,
+    mut tls_accept_armed: bool,
     mut retry_at_ms: i64,
     mut next_tick_ms: i64,
 ) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Signals } fails { AofError } {
     reclaim(mut store, now)
-    if idle_timeout_ms > 0 {
+    for i in 0..ctrl.extra_dbs.len() {
+        if store_len(ctrl.extra_dbs[i]) > 0 {
+            reclaim(mut ctrl.extra_dbs[i], now)
+        }
+    }
+    if ctrl.pause_until_ms != 0 && now >= ctrl.pause_until_ms {
+        ctrl.pause_until_ms = 0
+        ctrl.pause_write_only = false
+    }
+    if !ctrl.lazy_free.is_empty() {
+        lazy_free_tick(mut ctrl)
+    }
+    if ctrl.blocked.min_deadline_ms > 0 && now >= ctrl.blocked.min_deadline_ms {
+        block_expire_timeouts(mut ctrl.blocked, mut pubsub, now)
+    }
+    if idle_timeout_ms > 0 || tls_active > 0 {
         for idx in 0..slots.len() {
-            if slots[idx].is_active() && !slots[idx].is_closing() && slots[idx].session.sub_count == 0 && now - slots[idx].last_active_ms >= idle_timeout_ms {
-                begin_slot_close(mut ring, mut store, mut pubsub, mut slots, mut free_slots, mut id_to_slot, idx, mut active_clients)
+            if !slots[idx].is_active() || slots[idx].is_closing() { continue }
+            let hs_expired = match slots[idx].tls_idx {
+                .Some(tidx) => tls_is_handshake_expired(tls_slots, tidx, now),
+                .None => false,
+            }
+            let idle_expired = idle_timeout_ms > 0 && slots[idx].session.sub_count == 0 && now - slots[idx].last_active_ms >= idle_timeout_ms
+            if hs_expired || idle_expired {
+                begin_slot_close(mut ring, mut store, mut pubsub, mut ctrl, mut slots, mut free_slots, mut id_to_slot, mut tls_slots, mut tls_free, idx, mut active_clients, mut tls_active)
             }
         }
     }
     if !aof.async_mode {
         aof_tick(mut aof, now)?
-        aof_maybe_compact(mut aof, mut store, now, now + wall_offset_ms)?
+        aof_maybe_compact_dbs(mut aof, mut store, ctrl.extra_dbs, now, now + wall_offset_ms)?
     }
     if retry_at_ms != 0 && now >= retry_at_ms {
         retry_at_ms = 0
     }
     if !accept_armed && active_clients < max_clients && retry_at_ms == 0 {
         accept_armed = std.sys.Uring.push_accept(mut ring, listen_nfd, UD_ACCEPT)
+    }
+    if tls_listen_raw >= 0 && !tls_accept_armed && active_clients < max_clients && retry_at_ms == 0 {
+        let tfd = std.os.from_raw(tls_listen_raw)
+        if std.sys.Net.native_fd(tfd) is .Some(tnfd) {
+            tls_accept_armed = std.sys.Uring.push_accept(mut ring, tnfd, UD_TLS_ACCEPT)
+        }
+        let _ = std.os.into_raw(move tfd)
     }
     let sig = try { std.sys.Signals.try_recv(signals)? } catch { std.sys.IoError { .. } => .None }
     next_tick_ms = now + RECLAIM_MS
@@ -591,8 +833,11 @@ priv fn uring_housekeeping(
 
 fn serve_uring(
     listener: std.os.Fd,
+    tls_listen_raw: i32,
+    tls_server: Option<tls.TlsServer>,
     move ring: std.sys.Uring,
     move store: Store,
+    move extra_dbs: Vec<Store>,
     mut aof: Aof,
     mut bg: Option<AsyncAof>,
     max_clients: u64,
@@ -600,9 +845,15 @@ fn serve_uring(
     requirepass: str,
     limits: Limits,
     idle_timeout_ms: i64,
-) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Signals } fails { AofError } {
+    rdb_dir: str,
+    rdb_filename: str,
+    move rdb_save_rules: Vec<SaveRule>,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Signals } fails { AofError } {
     let slots: Vec<UringClient> = Vec.with_capacity(64)
+    let tls_slots: Vec<ClientTls> = []
+    let tls_free: Vec<u64> = []
     // Register client cleanup before ring close so LIFO drains kernel ops before closing raw FDs.
+    defer tls_slots_close_all(move tls_slots)
     defer close_uring_clients(slots)
     defer std.sys.Uring.close(move ring)
 
@@ -614,7 +865,11 @@ fn serve_uring(
     let spans: Vec<Span> = Vec.with_capacity(64)
     let batch = batch_frames_new()
     let pubsub = PubSub {}
-    let ctrl = ServerControl { requirepass: requirepass.clone(), limits, idle_timeout_ms }
+    let ctrl = ServerControl { requirepass: requirepass.clone(), limits, idle_timeout_ms, max_clients, extra_dbs: move extra_dbs, rdb_dir: rdb_dir.clone(), rdb_filename: rdb_filename.clone(), rdb_save_rules: move rdb_save_rules, last_save_sec: wall_ms() / 1000 }
+    if !acl_seed_rng(mut ctrl.acl) {
+        fail AofError { message: "failed to seed ACL CSPRNG from OS randomness" }
+    }
+    if !aof.funcs.is_empty() { scripts_restore_from_aof(mut ctrl.scripts, store.sip_key, aof.funcs) }
     let hard_input_limit = limits.req_limit * 2
     let started_at_ms = now_ms()
     let wall_offset_ms = (std.sys.Clock.wall().ns - std.sys.Clock.now().to_i64()) / 1000000
@@ -622,7 +877,16 @@ fn serve_uring(
     let retry_at_ms: i64 = 0
     let next_id: u64 = 1
     let active_clients: u64 = 0
+    let tls_active: u64 = 0
     let accept_armed = std.sys.Uring.push_accept(mut ring, listen_nfd, UD_ACCEPT)
+    let tls_accept_armed = false
+    if tls_listen_raw >= 0 {
+        let tfd = std.os.from_raw(tls_listen_raw)
+        if std.sys.Net.native_fd(tfd) is .Some(tnfd) {
+            tls_accept_armed = std.sys.Uring.push_accept(mut ring, tnfd, UD_TLS_ACCEPT)
+        }
+        let _ = std.os.into_raw(move tfd)
+    }
     let sig_raw: i32 = match std.sys.Signals.poll_fd(signals) {
         .Some(b) => b.raw_fd(),
         .None => -1,
@@ -632,17 +896,29 @@ fn serve_uring(
     let timeout_armed = false
 
     while true {
-        if !accept_armed && active_clients < max_clients && retry_at_ms == 0 {
+        if !accept_armed && active_clients < ctrl.max_clients && retry_at_ms == 0 {
             accept_armed = std.sys.Uring.push_accept(mut ring, listen_nfd, UD_ACCEPT)
+        }
+        if tls_listen_raw >= 0 && !tls_accept_armed && active_clients < ctrl.max_clients && retry_at_ms == 0 {
+            let tfd = std.os.from_raw(tls_listen_raw)
+            if std.sys.Net.native_fd(tfd) is .Some(tnfd) {
+                tls_accept_armed = std.sys.Uring.push_accept(mut ring, tnfd, UD_TLS_ACCEPT)
+            }
+            let _ = std.os.into_raw(move tfd)
         }
         if has_signal_fd && !signal_armed {
             signal_armed = uring_push_signal_poll(mut ring, sig_raw)
         }
         let first_cqe = std.sys.Uring.pop_cqe(mut ring)
         if !first_cqe.ok {
-            let need_timeout = store.expiring_count > 0 || store.expiring_hashes > 0 || aof.dirty || aof.bg_sync_inflight || aof.bg_compact_inflight || retry_at_ms != 0 || !has_signal_fd || (idle_timeout_ms > 0 && active_clients > 0)
+            let need_timeout = store.expiring_count > 0 || store.expiring_hashes > 0 || aof.dirty || aof.bg_sync_inflight || aof.bg_compact_inflight || retry_at_ms != 0 || !has_signal_fd || (idle_timeout_ms > 0 && active_clients > 0) || ctrl.blocked.min_deadline_ms > 0 || tls_active > 0 || !ctrl.lazy_free.is_empty()
             if need_timeout && !timeout_armed {
-                let wait_ns: u64 = if store.expiring_count > 0 && store.expiring_hashes == 0 && !aof.dirty && !aof.bg_sync_inflight && !aof.bg_compact_inflight && retry_at_ms == 0 && has_signal_fd {
+                let wait_ns: u64 = if ctrl.blocked.min_deadline_ms > 0 {
+                    let cur = now_ms()
+                    let rem = ctrl.blocked.min_deadline_ms - cur
+                    let clamped: i64 = if rem < 1 { 1 } else if rem > 100 { 100 } else { rem }
+                    clamped.to_u64() * 1000000u64
+                } else if store.expiring_count > 0 && store.expiring_hashes == 0 && !aof.dirty && !aof.bg_sync_inflight && !aof.bg_compact_inflight && retry_at_ms == 0 && has_signal_fd {
                     match next_expiry_ms(store) {
                         .Some(dl) => {
                             let cur = now_ms()
@@ -689,20 +965,27 @@ fn serve_uring(
                 if sig is .Some(_) {
                     return
                 }
-            } else if ud == UD_ACCEPT {
-                accept_armed = false
+            } else if ud == UD_ACCEPT || ud == UD_TLS_ACCEPT {
+                let is_tls = ud == UD_TLS_ACCEPT
+                if is_tls { tls_accept_armed = false } else { accept_armed = false }
                 uring_accept(
                     ring,
+                    mut ctrl,
                     mut slots,
                     mut free_slots,
                     mut id_to_slot,
+                    mut tls_slots,
+                    mut tls_free,
                     mut rearm_queue,
                     cqe.res,
-                    max_clients,
+                    is_tls,
+                    tls_server,
+                    ctrl.max_clients,
                     now,
                     ctrl.requirepass,
                     mut next_id,
                     mut active_clients,
+                    mut tls_active,
                     mut retry_at_ms,
                 )
             } else if kind == UD_KIND_RECV {
@@ -719,11 +1002,35 @@ fn serve_uring(
                     let max_in = if slots[idx].session.authenticated { hard_input_limit } else { PRE_AUTH_LIMITS.req_limit }
                     if slots[idx].input.len() + cqe.res.to_u64() > max_in {
                         std.sys.Uring.recycle_buf(mut ring, bid)
-                        begin_slot_close(mut ring, mut store, mut pubsub, mut slots, mut free_slots, mut id_to_slot, idx, mut active_clients)
+                        begin_slot_close(mut ring, mut store, mut pubsub, mut ctrl, mut slots, mut free_slots, mut id_to_slot, mut tls_slots, mut tls_free, idx, mut active_clients, mut tls_active)
                     } else {
                         slots[idx].last_active_ms = now
-                        std.sys.Uring.copy_buf_into(ring, bid, cqe.res.to_u32(), mut slots[idx].input)
-                        std.sys.Uring.recycle_buf(mut ring, bid)
+                        let tls_bad = false
+                        match slots[idx].tls_idx {
+                            .None => {
+                                std.sys.Uring.copy_buf_into(ring, bid, cqe.res.to_u32(), mut slots[idx].input)
+                                std.sys.Uring.recycle_buf(mut ring, bid)
+                            },
+                            .Some(tidx) => {
+                                let wire_in = std.bytes.Bytes.new()
+                                std.sys.Uring.copy_buf_into(ring, bid, cqe.res.to_u32(), mut wire_in)
+                                std.sys.Uring.recycle_buf(mut ring, bid)
+                                if !tls_feed_rx(mut tls_slots, tidx, wire_in, max_in) {
+                                    tls_bad = true
+                                } else {
+                                    let st = tls_step_rx(mut tls_slots, tidx, mut slots[idx].input, mut slots[idx].output, max_in)
+                                    if slots[idx].output.len() > 0 {
+                                        enqueue_send(mut slots, mut send_queue, idx)
+                                    }
+                                    if st is .Error || st is .PeerClosed {
+                                        slots[idx].next = .Close
+                                    }
+                                }
+                            },
+                        }
+                        if tls_bad {
+                            begin_slot_close(mut ring, mut store, mut pubsub, mut ctrl, mut slots, mut free_slots, mut id_to_slot, mut tls_slots, mut tls_free, idx, mut active_clients, mut tls_active)
+                        } else {
                         pump_client(
                             mut ring,
                             mut store,
@@ -734,6 +1041,8 @@ fn serve_uring(
                             mut slots,
                             mut free_slots,
                             mut id_to_slot,
+                            mut tls_slots,
+                            mut tls_free,
                             mut send_queue,
                             mut rearm_queue,
                             idx,
@@ -742,6 +1051,7 @@ fn serve_uring(
                             stats,
                             mut ctrl,
                             mut active_clients,
+                            mut tls_active,
                         )
                         let active_lim = if slots[idx].session.authenticated { limits } else { PRE_AUTH_LIMITS }
                         let pause_limit = recv_pause_limit(slots[idx].is_send_inflight(), active_lim.req_limit)
@@ -757,6 +1067,7 @@ fn serve_uring(
                                 slots[idx].recv = .Paused
                             }
                         }
+                        }
                     }
                 } else {
                     if has_buf {
@@ -764,7 +1075,7 @@ fn serve_uring(
                     }
                     if is_live {
                         if slots[idx].is_closing() {
-                            finish_slot_close(mut store, mut pubsub, mut slots, mut free_slots, mut id_to_slot, idx, mut active_clients)
+                            finish_slot_close(mut store, mut pubsub, mut ctrl, mut slots, mut free_slots, mut id_to_slot, mut tls_slots, mut tls_free, idx, mut active_clients, mut tls_active)
                         } else if cqe.res == 0 {
                             slots[idx].recv = .Idle
                             slots[idx].conn = .HalfClosed
@@ -778,6 +1089,8 @@ fn serve_uring(
                                 mut slots,
                                 mut free_slots,
                                 mut id_to_slot,
+                                mut tls_slots,
+                                mut tls_free,
                                 mut send_queue,
                                 mut rearm_queue,
                                 idx,
@@ -786,6 +1099,7 @@ fn serve_uring(
                                 stats,
                                 mut ctrl,
                                 mut active_clients,
+                                mut tls_active,
                             )
                         } else {
                             let err = 0 - cqe.res
@@ -799,7 +1113,7 @@ fn serve_uring(
                                     enqueue_rearm(mut slots, mut rearm_queue, idx)
                                 }
                             } else {
-                                begin_slot_close(mut ring, mut store, mut pubsub, mut slots, mut free_slots, mut id_to_slot, idx, mut active_clients)
+                                begin_slot_close(mut ring, mut store, mut pubsub, mut ctrl, mut slots, mut free_slots, mut id_to_slot, mut tls_slots, mut tls_free, idx, mut active_clients, mut tls_active)
                             }
                         }
                     }
@@ -816,9 +1130,9 @@ fn serve_uring(
                         slots[idx].output = move buf
                     }
                     if slots[idx].is_closing() {
-                        finish_slot_close(mut store, mut pubsub, mut slots, mut free_slots, mut id_to_slot, idx, mut active_clients)
+                        finish_slot_close(mut store, mut pubsub, mut ctrl, mut slots, mut free_slots, mut id_to_slot, mut tls_slots, mut tls_free, idx, mut active_clients, mut tls_active)
                     } else if cqe.res == 0 {
-                        begin_slot_close(mut ring, mut store, mut pubsub, mut slots, mut free_slots, mut id_to_slot, idx, mut active_clients)
+                        begin_slot_close(mut ring, mut store, mut pubsub, mut ctrl, mut slots, mut free_slots, mut id_to_slot, mut tls_slots, mut tls_free, idx, mut active_clients, mut tls_active)
                     } else if cqe.res < 0 {
                         let err = 0 - cqe.res
                         if err == std.os.EAGAIN || err == std.os.EINTR {
@@ -827,7 +1141,7 @@ fn serve_uring(
                             }
                             enqueue_send(mut slots, mut send_queue, idx)
                         } else {
-                            begin_slot_close(mut ring, mut store, mut pubsub, mut slots, mut free_slots, mut id_to_slot, idx, mut active_clients)
+                            begin_slot_close(mut ring, mut store, mut pubsub, mut ctrl, mut slots, mut free_slots, mut id_to_slot, mut tls_slots, mut tls_free, idx, mut active_clients, mut tls_active)
                         }
                     } else {
                         slots[idx].sent += cqe.res.to_u64()
@@ -850,7 +1164,7 @@ fn serve_uring(
                             if !slots[idx].output.is_empty() {
                                 enqueue_send(mut slots, mut send_queue, idx)
                             } else if slots[idx].next is .Close {
-                                begin_slot_close(mut ring, mut store, mut pubsub, mut slots, mut free_slots, mut id_to_slot, idx, mut active_clients)
+                                begin_slot_close(mut ring, mut store, mut pubsub, mut ctrl, mut slots, mut free_slots, mut id_to_slot, mut tls_slots, mut tls_free, idx, mut active_clients, mut tls_active)
                             } else {
                                 pump_client(
                                     mut ring,
@@ -862,6 +1176,8 @@ fn serve_uring(
                                     mut slots,
                                     mut free_slots,
                                     mut id_to_slot,
+                                    mut tls_slots,
+                                    mut tls_free,
                                     mut send_queue,
                                     mut rearm_queue,
                                     idx,
@@ -870,6 +1186,7 @@ fn serve_uring(
                                     stats,
                                     mut ctrl,
                                     mut active_clients,
+                                    mut tls_active,
                                 )
                             }
                         }
@@ -881,12 +1198,12 @@ fn serve_uring(
 
         // Flush durable AOF writes once per CQE batch before posting any replies.
         aof_flush(mut aof, now)?
-        if aof.async_mode {
+        if aof.async_mode || bg is .Some(_) {
             let cur_bg = std.mem.replace(mut bg, .None)
             match move cur_bg {
                 .Some(w) => {
                     let tick_err: Option<AofError> = try {
-                        async_aof_tick(mut w, mut aof, mut store, now, wall_offset_ms)?
+                        async_aof_tick(mut w, mut aof, mut store, mut ctrl, now, wall_offset_ms)?
                         .None
                     } catch {
                         err => .Some(err),
@@ -901,44 +1218,78 @@ fn serve_uring(
                 .None => (),
             }
         } else if aof.compact_requested {
-            aof_compact(mut aof, mut store, now, now + wall_offset_ms)?
+            aof_compact_dbs(mut aof, mut store, ctrl.extra_dbs, now, now + wall_offset_ms)?
+        }
+        if ctrl.rdb_save_pending {
+            ctrl.rdb_save_pending = false
+            rdb_sync_save_now(mut ctrl, store, now, wall_offset_ms)
+        }
+        if ctrl.bgsave_requested && bg is .None {
+            ctrl.bgsave_requested = false
+            rdb_sync_save_now(mut ctrl, store, now, wall_offset_ms)
         }
 
         // Deliver any Pub/Sub fanout messages before queueing sends.
-        if !pubsub.pending.is_empty() {
-            drain_pubsub_uring(mut ring, mut pubsub, mut store, mut slots, mut free_slots, mut id_to_slot, mut send_queue, mut active_clients, limits.pubsub_limit)
+        if !pubsub.pending.is_empty() || !pubsub.raw_pushes.is_empty() {
+            drain_pubsub_uring(mut ring, mut pubsub, mut store, mut ctrl, mut slots, mut free_slots, mut id_to_slot, mut tls_slots, mut tls_free, mut send_queue, mut active_clients, mut tls_active, limits.pubsub_limit)
+        }
+        if !ctrl.blocked.unblocked_ids.is_empty() {
+            drain_unblocked_uring(
+                mut ring, mut store, mut aof, mut pubsub, mut spans, mut batch,
+                mut slots, mut free_slots, mut id_to_slot, mut tls_slots, mut tls_free, mut send_queue, mut rearm_queue,
+                now, wall_offset_ms, stats, mut ctrl, mut active_clients, mut tls_active,
+            )
+        }
+        if !ctrl.kill_ids.is_empty() {
+            drain_kills_uring(mut ring, mut ctrl, mut store, mut pubsub, mut slots, mut free_slots, mut id_to_slot, mut tls_slots, mut tls_free, mut active_clients, mut tls_active)
         }
 
         // Queue replies and re-arms into the SQ. The top-of-loop submit_and_wait submits them in one syscall.
-        flush_send_queue(mut ring, mut store, mut pubsub, mut slots, mut free_slots, mut id_to_slot, mut send_queue, mut active_clients)
+        flush_send_queue(mut ring, mut store, mut pubsub, mut ctrl, mut slots, mut free_slots, mut id_to_slot, mut tls_slots, mut tls_free, mut send_queue, mut active_clients, mut tls_active)
         flush_rearm_queue(mut ring, mut slots, mut rearm_queue)
 
         if ctrl.shutdown_requested {
             return
         }
 
-        if now >= next_tick_ms || store.expiring_count > 0 || aof.dirty || retry_at_ms != 0 {
-            if now >= next_tick_ms {
+        if now >= next_tick_ms || store.expiring_count > 0 || aof.dirty || retry_at_ms != 0 || (ctrl.blocked.min_deadline_ms > 0 && now >= ctrl.blocked.min_deadline_ms) || !ctrl.lazy_free.is_empty() {
+            if now >= next_tick_ms || (ctrl.blocked.min_deadline_ms > 0 && now >= ctrl.blocked.min_deadline_ms) || !ctrl.lazy_free.is_empty() {
                 if uring_housekeeping(
                     mut ring,
                     listen_nfd,
+                    tls_listen_raw,
                     mut store,
                     mut aof,
                     mut pubsub,
+                    mut ctrl,
                     mut slots,
                     mut free_slots,
                     mut id_to_slot,
+                    mut tls_slots,
+                    mut tls_free,
                     signals,
                     now,
                     wall_offset_ms,
-                    max_clients,
+                    ctrl.max_clients,
                     mut active_clients,
+                    mut tls_active,
                     idle_timeout_ms,
                     mut accept_armed,
+                    mut tls_accept_armed,
                     mut retry_at_ms,
                     mut next_tick_ms,
                 )? {
                     return
+                }
+                if !pubsub.raw_pushes.is_empty() {
+                    drain_pubsub_uring(mut ring, mut pubsub, mut store, mut ctrl, mut slots, mut free_slots, mut id_to_slot, mut tls_slots, mut tls_free, mut send_queue, mut active_clients, mut tls_active, limits.pubsub_limit)
+                }
+                if !ctrl.blocked.unblocked_ids.is_empty() {
+                    drain_unblocked_uring(
+                        mut ring, mut store, mut aof, mut pubsub, mut spans, mut batch,
+                        mut slots, mut free_slots, mut id_to_slot, mut tls_slots, mut tls_free, mut send_queue, mut rearm_queue,
+                        now, wall_offset_ms, stats, mut ctrl, mut active_clients, mut tls_active,
+                    )
                 }
             }
         }

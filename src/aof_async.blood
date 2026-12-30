@@ -3,6 +3,7 @@ namespace x2b
 priv enum BgJob {
     Sync { path: str, seq: u64 },
     Compact { path: str, mode: u32, snapshot: Vec<u8> },
+    RdbSave { path: str, data: Vec<u8>, saved_at_sec: i64, seq: u64 },
     Stop,
 }
 
@@ -10,6 +11,7 @@ priv enum BgResult {
     SyncDone { ok: bool, message: str, seq: u64 },
     CompactReady { tmp_path: str, written: u64 },
     CompactErr { message: str },
+    RdbDone { ok: bool, message: str, saved_at_sec: i64 },
 }
 
 priv linear struct BgWorkerArgs {
@@ -64,6 +66,15 @@ priv fn bg_worker_run(move args: BgWorkerArgs) needs { std.sys.Fs } {
                     write_ok
                 } catch {
                     err => .CompactErr { message: err.kind.message() },
+                }
+                let _ = std.sync.Sink.send(tx, move res)
+            },
+            .RdbSave { path, data, saved_at_sec, seq } => {
+                let res: BgResult = try {
+                    rdb_save_file(path, data, seq)?
+                    .RdbDone { ok: true, message: "", saved_at_sec }
+                } catch {
+                    RdbError { message } => .RdbDone { ok: false, message, saved_at_sec },
                 }
                 let _ = std.sync.Sink.send(tx, move res)
             },
@@ -164,7 +175,7 @@ priv fn finalize_compact_ready(mut aof: Aof, tmp_path: str, written: u64, now_ms
     }
 }
 
-fn async_aof_poll(mut bg: AsyncAof, mut aof: Aof, now_ms: i64) needs { std.sys.Fs } fails { AofError } {
+fn async_aof_poll(mut bg: AsyncAof, mut aof: Aof, mut ctrl: ServerControl, now_ms: i64) needs { std.sys.Fs } fails { AofError } {
     while true {
         match std.sync.Channel.try_recv(bg.rx) {
             .Ok(res) => {
@@ -187,6 +198,18 @@ fn async_aof_poll(mut bg: AsyncAof, mut aof: Aof, now_ms: i64) needs { std.sys.F
                         aof.bg_compact_inflight = false
                         aof.compact_retry_at_ms = now_ms + 5000
                     },
+                    .RdbDone { ok, message: _, saved_at_sec } => {
+                        ctrl.bgsave_inflight = false
+                        ctrl.last_bgsave_ok = ok
+                        if ok {
+                            ctrl.last_save_sec = saved_at_sec
+                            ctrl.dirty_changes = 0
+                        }
+                        if ctrl.bgsave_scheduled {
+                            ctrl.bgsave_scheduled = false
+                            ctrl.bgsave_requested = true
+                        }
+                    },
                 }
             },
             .Err(_) => break,
@@ -194,14 +217,64 @@ fn async_aof_poll(mut bg: AsyncAof, mut aof: Aof, now_ms: i64) needs { std.sys.F
     }
 }
 
+priv fn rdb_rules_due(ctrl: ServerControl, now_sec: i64) -> bool {
+    if ctrl.rdb_filename.is_empty() || ctrl.rdb_save_rules.is_empty() || ctrl.dirty_changes == 0 {
+        return false
+    }
+    let elapsed = if now_sec > ctrl.last_save_sec { (now_sec - ctrl.last_save_sec).to_u64() } else { 0 }
+    for r in ctrl.rdb_save_rules {
+        if ctrl.dirty_changes >= r.changes && elapsed >= r.secs { return true }
+    }
+    false
+}
+
+fn rdb_sync_save_now(mut ctrl: ServerControl, store: Store, now_ms: i64, wall_offset_ms: i64) needs { std.sys.Fs } {
+    let path = rdb_join_path(ctrl.rdb_dir, ctrl.rdb_filename)
+    let snap = rdb_serialize_dbs(store, ctrl.extra_dbs, ctrl.scripts.libs, now_ms, now_ms + wall_offset_ms)
+    ctrl.rdb_save_seq += 1
+    let seq = ctrl.rdb_save_seq
+    try {
+        rdb_save_file(path, snap, seq)?
+        ctrl.last_bgsave_ok = true
+        ctrl.last_save_sec = (now_ms + wall_offset_ms) / 1000
+        ctrl.dirty_changes = 0
+    } catch {
+        RdbError { .. } => {
+            ctrl.last_bgsave_ok = false
+        },
+    }
+}
+
 fn async_aof_tick(
     mut bg: AsyncAof,
     mut aof: Aof,
     mut store: Store,
+    mut ctrl: ServerControl,
     now_ms: i64,
     wall_offset_ms: i64,
 ) needs { std.sys.Fs } fails { AofError } {
-    async_aof_poll(mut bg, mut aof, now_ms)?
+    async_aof_poll(mut bg, mut aof, mut ctrl, now_ms)?
+    let now_sec = (now_ms + wall_offset_ms) / 1000
+    if ctrl.rdb_save_pending {
+        ctrl.rdb_save_pending = false
+        rdb_sync_save_now(mut ctrl, store, now_ms, wall_offset_ms)
+    }
+    if (ctrl.bgsave_requested || rdb_rules_due(ctrl, now_sec)) && !ctrl.bgsave_inflight {
+        ctrl.bgsave_requested = false
+        let path = rdb_join_path(ctrl.rdb_dir, ctrl.rdb_filename)
+        let data = rdb_serialize_dbs(store, ctrl.extra_dbs, ctrl.scripts.libs, now_ms, now_ms + wall_offset_ms)
+        ctrl.rdb_save_seq += 1
+        let seq = ctrl.rdb_save_seq
+        ctrl.bgsave_inflight = true
+        let job = BgJob.RdbSave { path, data: move data, saved_at_sec: now_sec, seq }
+        match std.sync.Sink.try_send(bg.tx, move job) {
+            .Ok(()) => (),
+            .Err(_) => {
+                ctrl.bgsave_inflight = false
+                rdb_sync_save_now(mut ctrl, store, now_ms, wall_offset_ms)
+            },
+        }
+    }
     if !aof_enabled(aof) { return }
     let growth_target = if aof.base_bytes > std.u64.MAX / 2 { std.u64.MAX } else { aof.base_bytes * 2 }
     let auto_due = now_ms >= aof.compact_retry_at_ms && aof.auto_compact_min_bytes > 0 && aof.file_bytes >= aof.auto_compact_min_bytes && aof.file_bytes >= growth_target
@@ -209,7 +282,7 @@ fn async_aof_tick(
     if want_compact && !aof.bg_compact_inflight {
         aof_flush(mut aof, now_ms)?
         let mode = aof_file_mode(aof)
-        let snapshot = serialize_compacted_aof(store, now_ms, now_ms + wall_offset_ms)
+        let snapshot = serialize_compacted_aof_dbs(store, ctrl.extra_dbs, aof.funcs, now_ms, now_ms + wall_offset_ms)
         aof.rewriting = true
         aof.rewrite_buf.clear()
         aof.compact_requested = false
@@ -220,7 +293,7 @@ fn async_aof_tick(
             .Err(_) => {
                 aof.rewriting = false
                 aof.bg_compact_inflight = false
-                aof_compact(mut aof, mut store, now_ms, now_ms + wall_offset_ms)?
+                aof_compact_dbs(mut aof, mut store, ctrl.extra_dbs, now_ms, now_ms + wall_offset_ms)?
             },
         }
     }
@@ -255,7 +328,7 @@ fn async_aof_stop(move bg: AsyncAof, mut aof: Aof) needs { std.sys.Fs } {
                     .CompactReady { tmp_path, .. } => {
                         std.sys.Fs.remove(tmp_path) ?? ()
                     },
-                    .SyncDone { .. } | .CompactErr { .. } => (),
+                    .SyncDone { .. } | .CompactErr { .. } | .RdbDone { .. } => (),
                 }
             },
             .Err(_) => break,
@@ -272,7 +345,7 @@ fn async_aof_stop(move bg: AsyncAof, mut aof: Aof) needs { std.sys.Fs } {
 test "async_aof_poll keeps aof.dirty true when write_seq advances during in-flight Sync" {
     provide { std.sys.MemFs(), std.sys.Threads.Live } {
         let store = Store {}
-        let aof = aof_open("seq.aof", .EverySec, 0, mut store, 0, 1000)?
+        let aof = { let _ex_db: Vec<Store> = []; aof_open_dbs("seq.aof", .EverySec, 0, mut store, mut _ex_db, 0, 1000)? }
         defer aof_close(move aof)
         aof.async_mode = true
         let job_ch = std.sync.Channel.unbounded<BgJob>()
@@ -292,12 +365,13 @@ test "async_aof_poll keeps aof.dirty true when write_seq advances during in-flig
             .Ok(t) => {
                 let bg = AsyncAof { tx: move job_tx, rx: move res_ch, worker: move t }
                 defer async_aof_stop(move bg, mut aof)
-                async_aof_poll(mut bg, mut aof, 100)?
+                let ctrl_t = ServerControl {}
+                async_aof_poll(mut bg, mut aof, mut ctrl_t, 100)?
                 assert aof.sync_seq == 1
                 assert !aof.bg_sync_inflight
                 assert aof.dirty
                 let _ = std.sync.Sink.send(res_tx, .SyncDone { ok: true, message: "", seq: 2 })
-                async_aof_poll(mut bg, mut aof, 200)?
+                async_aof_poll(mut bg, mut aof, mut ctrl_t, 200)?
                 assert aof.sync_seq == 2
                 assert !aof.dirty
             },

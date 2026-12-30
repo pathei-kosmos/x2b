@@ -163,18 +163,25 @@ priv fn bitpos_bits(bytes: [u8], want_one: bool, start_bit: u64, end_bit: u64) -
 
 @overflow(wrap)
 priv fn bitop_apply_simd(mut dst: Vec<u8>, src: [u8], op: u8) {
-    // op: 0=AND, 1=OR, 2=XOR
+    // op: 0=AND, 1=OR, 2=XOR, 4=AND_NOT (dst & ~src)
     let common = if dst.len() < src.len() { dst.len() } else { src.len() }
+    let ones = std.simd.u8x32.splat(0xffu8)
     let i: u64 = 0
     while i + 32 <= common {
         let a = std.simd.u8x32.load_slice(dst, i)
         let b = std.simd.u8x32.load_slice(src, i)
-        let r = if op == 0u8 { a & b } else if op == 1u8 { a | b } else { a ^ b }
+        let r = if op == 0u8 { a & b }
+            else if op == 1u8 { a | b }
+            else if op == 2u8 { a ^ b }
+            else { a & (b ^ ones) }
         std.simd.u8x32.store_slice(r, mut dst, i)
         i += 32
     }
     while i < common {
-        dst[i] = if op == 0u8 { dst[i] & src[i] } else if op == 1u8 { dst[i] | src[i] } else { dst[i] ^ src[i] }
+        dst[i] = if op == 0u8 { dst[i] & src[i] }
+            else if op == 1u8 { dst[i] | src[i] }
+            else if op == 2u8 { dst[i] ^ src[i] }
+            else { dst[i] & (src[i] ^ 0xffu8) }
         i += 1
     }
     if op == 0u8 && common < dst.len() {
@@ -188,6 +195,180 @@ priv fn bitop_apply_simd(mut dst: Vec<u8>, src: [u8], op: u8) {
             dst[j] = 0u8
             j += 1
         }
+    }
+}
+
+@overflow(wrap)
+priv fn bitop_one_simd(mut once: Vec<u8>, mut multi: Vec<u8>, src: [u8]) {
+    let common = if once.len() < src.len() { once.len() } else { src.len() }
+    let ones = std.simd.u8x32.splat(0xffu8)
+    let i: u64 = 0
+    while i + 32 <= common {
+        let o = std.simd.u8x32.load_slice(once, i)
+        let m = std.simd.u8x32.load_slice(multi, i)
+        let s = std.simd.u8x32.load_slice(src, i)
+        let nm = m | (o & s)
+        let no = (o ^ s) & (nm ^ ones)
+        std.simd.u8x32.store_slice(no, mut once, i)
+        std.simd.u8x32.store_slice(nm, mut multi, i)
+        i += 32
+    }
+    while i < common {
+        let o = once[i]
+        let m = multi[i]
+        let s = src[i]
+        let nm = m | (o & s)
+        once[i] = (o ^ s) & (nm ^ 0xffu8)
+        multi[i] = nm
+        i += 1
+    }
+}
+
+@derive(Copy)
+priv struct BitfieldOp {
+    kind: u8,     // 0=GET, 1=SET, 2=INCRBY, 3=OVERFLOW
+    signed: bool,
+    bits: u8,
+    offset: u64,
+    value: i64,
+    overflow: u8, // 0=WRAP, 1=SAT, 2=FAIL
+}
+
+priv fn bf_parse_type(raw: [u8]) -> Option<(bool, u8)> {
+    if raw.len() < 2 { return .None }
+    let signed = if raw[0] == 'i' || raw[0] == 'I' {
+        true
+    } else if raw[0] == 'u' || raw[0] == 'U' {
+        false
+    } else {
+        return .None
+    }
+    let n: u64 = 0
+    for i in 1..raw.len() {
+        let c = raw[i]
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_u64()
+        if n > 64 { return .None }
+    }
+    if n == 0 { return .None }
+    if !signed && n >= 64 { return .None }
+    .Some((signed, n.to_u8()))
+}
+
+priv fn bf_parse_offset(raw: [u8], bits: u8) -> Option<u64> {
+    if raw.len() == 0 { return .None }
+    let scaled = raw[0] == '#'
+    let num_slice = if scaled { raw[1..raw.len()] } else { raw }
+    if num_slice.len() == 0 { return .None }
+    let v = try { integer(num_slice)? } catch { InvalidInteger {} => return .None }
+    if v < 0 { return .None }
+    let u = v.to_u64()
+    if scaled {
+        let bw = bits.to_u64()
+        if u > std.u64.MAX / bw { return .None }
+        .Some(u * bw)
+    } else {
+        .Some(u)
+    }
+}
+
+priv fn bf_get_bits(bytes: [u8], offset: u64, bits: u8) -> u64 {
+    let val: u64 = 0u64
+    let b: u64 = 0
+    let bw = bits.to_u64()
+    while b < bw {
+        let pos = offset + b
+        let byte_idx = pos / 8
+        let bit_val: u64 = if byte_idx < bytes.len() && (bytes[byte_idx] & bitmap_mask_bit(pos % 8)) != 0u8 { 1u64 } else { 0u64 }
+        val = (val << 1) | bit_val
+        b += 1
+    }
+    val
+}
+
+priv fn bf_set_bits(mut buf: Vec<u8>, offset: u64, bits: u8, val: u64) -> bool {
+    let changed = false
+    let b: u64 = 0
+    let bw = bits.to_u64()
+    while b < bw {
+        let pos = offset + b
+        let byte_idx = pos / 8
+        let mask = bitmap_mask_bit(pos % 8)
+        let bit = (val >> (bw - 1 - b)) & 1u64
+        let cur = buf[byte_idx]
+        let next = if bit != 0u64 { cur | mask } else { cur & (mask ^ 0xffu8) }
+        if next != cur {
+            buf[byte_idx] = next
+            changed = true
+        }
+        b += 1
+    }
+    changed
+}
+
+@overflow(wrap)
+priv fn bf_sign_extend(raw: u64, bits: u8) -> i64 {
+    if bits == 64u8 { return raw.to_i64() }
+    let bw = bits.to_u64()
+    let sign_bit = 1u64 << (bw - 1)
+    if (raw & sign_bit) != 0u64 {
+        let ext_mask = 0xffffffffffffffffu64 << bw
+        (raw | ext_mask).to_i64()
+    } else {
+        raw.to_i64()
+    }
+}
+
+@overflow(wrap)
+priv fn bf_mask(bits: u8) -> u64 {
+    if bits == 64u8 { 0xffffffffffffffffu64 } else { (1u64 << bits.to_u64()) - 1u64 }
+}
+
+@overflow(wrap)
+priv fn bf_incr_unsigned(cur: u64, inc: i64, bits: u8, overflow: u8) -> Option<u64> {
+    let max_u = bf_mask(bits)
+    if overflow == 0u8 {
+        return .Some((cur + inc.to_u64()) & max_u)
+    }
+    if inc >= 0 {
+        let add = inc.to_u64()
+        if add > max_u - cur {
+            return if overflow == 1u8 { .Some(max_u) } else { .None }
+        }
+        .Some(cur + add)
+    } else {
+        let sub = 0u64 - inc.to_u64()
+        if sub > cur {
+            return if overflow == 1u8 { .Some(0u64) } else { .None }
+        }
+        .Some(cur - sub)
+    }
+}
+
+@overflow(wrap)
+priv fn bf_incr_signed(raw: u64, inc: i64, bits: u8, overflow: u8) -> Option<i64> {
+    let cur = bf_sign_extend(raw, bits)
+    let mask = bf_mask(bits)
+    if overflow == 0u8 {
+        let wrapped = (cur.to_u64() + inc.to_u64()) & mask
+        return .Some(bf_sign_extend(wrapped, bits))
+    }
+    let min_i: i64 = if bits == 64u8 { -9223372036854775807i64 - 1i64 } else { 0i64 - (1u64 << (bits.to_u64() - 1)).to_i64() }
+    let max_i: i64 = if bits == 64u8 { 9223372036854775807i64 } else { (1u64 << (bits.to_u64() - 1)).to_i64() - 1i64 }
+    if inc >= 0 {
+        let add = inc.to_u64()
+        let headroom = max_i.to_u64() - cur.to_u64()
+        if add > headroom {
+            return if overflow == 1u8 { .Some(max_i) } else { .None }
+        }
+        .Some((cur.to_u64() + add).to_i64())
+    } else {
+        let sub = 0u64 - inc.to_u64()
+        let headroom = cur.to_u64() - min_i.to_u64()
+        if sub > headroom {
+            return if overflow == 1u8 { .Some(min_i) } else { .None }
+        }
+        .Some((cur.to_u64() - sub).to_i64())
     }
 }
 
@@ -211,6 +392,7 @@ priv fn bitop_not_simd(src: [u8]) -> Vec<u8> {
 
 priv fn exec_bitmap_cmd(
     mut store: Store,
+    session: Session,
     mut aof: Aof,
     cmd: Cmd,
     bytes: [u8],
@@ -416,9 +598,18 @@ priv fn exec_bitmap_cmd(
                 else if eq_letters(op_bytes, "or") { 1u8 }
                 else if eq_letters(op_bytes, "xor") { 2u8 }
                 else if is_not { 3u8 }
+                else if eq_letters(op_bytes, "diff") { 4u8 }
+                else if eq_ascii_ci(op_bytes, "diff1") { 5u8 }
+                else if eq_letters(op_bytes, "andor") { 6u8 }
+                else if eq_letters(op_bytes, "one") { 7u8 }
                 else { fail SyntaxError {} }
             if is_not && count != 4 {
                 out.push_str("-ERR BITOP NOT must be called with a single source key.\r\n")
+                return
+            }
+            if (op == 4u8 || op == 5u8 || op == 6u8) && count < 5 {
+                let name = if op == 4u8 { "DIFF" } else if op == 5u8 { "DIFF1" } else { "ANDOR" }
+                out.push_str("-ERR BITOP $name must be called with at least 2 source keys.\r\n")
                 return
             }
             let destkey = arg(bytes, spans, 2)
@@ -448,6 +639,51 @@ priv fn exec_bitmap_cmd(
                 let tmp = std.bytes.Bytes.new()
                 let src = bitmap_read_bytes(store, idx, mut tmp)?
                 result = bitop_not_simd(src)
+            } else if op == 5u8 || op == 6u8 {
+                result = Vec.filled(max_len, 0u8)
+                for i in 4..count {
+                    if lookup(mut store, arg(bytes, spans, i), now_ms) is .Some(idx) {
+                        let tmp = std.bytes.Bytes.new()
+                        let src = bitmap_read_bytes(store, idx, mut tmp)?
+                        bitop_apply_simd(mut result, src, 1u8)
+                    }
+                }
+                let first_opt = lookup(mut store, arg(bytes, spans, 3), now_ms)
+                match first_opt {
+                    .Some(idx) => {
+                        let tmp = std.bytes.Bytes.new()
+                        let k0 = bitmap_read_bytes(store, idx, mut tmp)?
+                        if op == 5u8 {
+                            bitop_apply_simd(mut result, k0, 4u8)
+                        } else {
+                            bitop_apply_simd(mut result, k0, 0u8)
+                        }
+                    },
+                    .None => {
+                        if op == 6u8 {
+                            let empty: [u8] = ""
+                            bitop_apply_simd(mut result, empty, 0u8)
+                        }
+                    },
+                }
+            } else if op == 7u8 {
+                let once: Vec<u8> = Vec.filled(max_len, 0u8)
+                let multi: Vec<u8> = Vec.filled(max_len, 0u8)
+                if lookup(mut store, arg(bytes, spans, 3), now_ms) is .Some(idx) {
+                    let tmp = std.bytes.Bytes.new()
+                    let k0 = bitmap_read_bytes(store, idx, mut tmp)?
+                    if k0.len() > 0 {
+                        std.Vec.copy_from_slice(mut once, 0, k0, 0, k0.len())
+                    }
+                }
+                for i in 4..count {
+                    if lookup(mut store, arg(bytes, spans, i), now_ms) is .Some(idx) {
+                        let tmp = std.bytes.Bytes.new()
+                        let src = bitmap_read_bytes(store, idx, mut tmp)?
+                        bitop_one_simd(mut once, mut multi, src)
+                    }
+                }
+                result = move once
             } else {
                 result = Vec.filled(max_len, 0u8)
                 let first_idx = lookup(mut store, arg(bytes, spans, 3), now_ms)
@@ -485,6 +721,193 @@ priv fn exec_bitmap_cmd(
                 aof_put(mut aof, destkey, result, NO_EXPIRY)
             }
             number(mut out, result.len().to_i64())
+        },
+        .BitField | .BitFieldRo => {
+            let is_ro = cmd is .BitFieldRo
+            if count < 2 { return wrong_arity(mut out, cmd_name(cmd)) }
+            let key = arg(bytes, spans, 1)
+            let ops: Vec<BitfieldOp> = []
+            let n_replies: u64 = 0
+            let max_write_bytes: u64 = 0
+            let has_writes = false
+            let p: u64 = 2
+            while p < count {
+                let sub = arg(bytes, spans, p)
+                if eq_letters(sub, "get") {
+                    if p + 2 >= count { fail SyntaxError {} }
+                    let .Some((signed, bits)) = bf_parse_type(arg(bytes, spans, p + 1)) else {
+                        out.push_str("-ERR Invalid bitfield type. Use something like i16 u8. Note that u64 is not supported but i64 is.\r\n")
+                        return
+                    }
+                    let .Some(offset) = bf_parse_offset(arg(bytes, spans, p + 2), bits) else {
+                        out.push_str("-ERR bit offset is not an integer or out of range\r\n")
+                        return
+                    }
+                    let bw = bits.to_u64()
+                    if offset > std.u64.MAX - bw - 7 {
+                        out.push_str("-ERR value exceeds limit\r\n")
+                        return
+                    }
+                    let end_bytes = (offset + bw + 7) / 8
+                    if end_bytes > limits.bulk_limit {
+                        out.push_str("-ERR value exceeds limit\r\n")
+                        return
+                    }
+                    ops.push(BitfieldOp { kind: 0u8, signed, bits, offset, value: 0, overflow: 0u8 })
+                    n_replies += 1
+                    p += 3
+                } else if eq_letters(sub, "set") || eq_letters(sub, "incrby") {
+                    if is_ro {
+                        out.push_str("-ERR BITFIELD_RO only supports the GET subcommand\r\n")
+                        return
+                    }
+                    if p + 3 >= count { fail SyntaxError {} }
+                    let .Some((signed, bits)) = bf_parse_type(arg(bytes, spans, p + 1)) else {
+                        out.push_str("-ERR Invalid bitfield type. Use something like i16 u8. Note that u64 is not supported but i64 is.\r\n")
+                        return
+                    }
+                    let .Some(offset) = bf_parse_offset(arg(bytes, spans, p + 2), bits) else {
+                        out.push_str("-ERR bit offset is not an integer or out of range\r\n")
+                        return
+                    }
+                    let bw = bits.to_u64()
+                    if offset > std.u64.MAX - bw - 7 {
+                        out.push_str("-ERR value exceeds limit\r\n")
+                        return
+                    }
+                    let end_bytes = (offset + bw + 7) / 8
+                    if end_bytes > limits.bulk_limit {
+                        out.push_str("-ERR value exceeds limit\r\n")
+                        return
+                    }
+                    let val = integer(arg(bytes, spans, p + 3))?
+                    let kind: u8 = if eq_letters(sub, "set") { 1u8 } else { 2u8 }
+                    ops.push(BitfieldOp { kind, signed, bits, offset, value: val, overflow: 0u8 })
+                    if end_bytes > max_write_bytes { max_write_bytes = end_bytes }
+                    has_writes = true
+                    n_replies += 1
+                    p += 4
+                } else if eq_letters(sub, "overflow") {
+                    if is_ro {
+                        out.push_str("-ERR BITFIELD_RO only supports the GET subcommand\r\n")
+                        return
+                    }
+                    if p + 1 >= count { fail SyntaxError {} }
+                    let mode_s = arg(bytes, spans, p + 1)
+                    let ov: u8 = if eq_letters(mode_s, "wrap") { 0u8 }
+                        else if eq_letters(mode_s, "sat") { 1u8 }
+                        else if eq_letters(mode_s, "fail") { 2u8 }
+                        else { fail SyntaxError {} }
+                    ops.push(BitfieldOp { kind: 3u8, signed: false, bits: 0u8, offset: 0, value: 0, overflow: ov })
+                    p += 2
+                } else {
+                    fail SyntaxError {}
+                }
+            }
+            let existing = lookup(mut store, key, now_ms)
+            let old_len: u64 = 0
+            let exp = NO_EXPIRY
+            if existing is .Some(idx) {
+                if !entry_is_string(store, idx) { fail WrongType {} }
+                old_len = entry_value_len(store, idx)
+                exp = entry_expiry(store, idx)
+            }
+            let target_len = if has_writes && max_write_bytes > old_len { max_write_bytes } else { old_len }
+            if has_writes && store.max_memory > 0 {
+                let delta = entry_growth_bytes(store, existing, key, target_len)
+                ensure_memory(mut store, mut aof, delta, now_ms, existing is .Some(_), key)?
+                existing = lookup(mut store, key, now_ms)
+                old_len = if existing is .Some(idx) { entry_value_len(store, idx) } else { 0 }
+                exp = if existing is .Some(idx) { entry_expiry(store, idx) } else { NO_EXPIRY }
+                target_len = if max_write_bytes > old_len { max_write_bytes } else { old_len }
+            }
+            let buf: Vec<u8> = if has_writes { Vec.filled(target_len, 0u8) } else { [] }
+            let tmp_src = std.bytes.Bytes.new()
+            let cur_ro: [u8] = ""
+            if existing is .Some(idx) {
+                let cur = bitmap_read_bytes(store, idx, mut tmp_src)?
+                if has_writes {
+                    if cur.len() > 0 {
+                        std.Vec.copy_from_slice(mut buf, 0, cur, 0, cur.len())
+                    }
+                } else {
+                    cur_ro = cur
+                }
+            }
+            let resp = std.bytes.Bytes.new()
+            resp.push_str("*$n_replies\r\n")
+            let overflow_mode: u8 = 0u8
+            let any_write = false
+            let any_changed = false
+            for op in ops {
+                if op.kind == 3u8 {
+                    overflow_mode = op.overflow
+                    continue
+                }
+                let raw = if has_writes {
+                    bf_get_bits(buf, op.offset, op.bits)
+                } else {
+                    bf_get_bits(cur_ro, op.offset, op.bits)
+                }
+                if op.kind == 0u8 {
+                    if op.signed {
+                        number(mut resp, bf_sign_extend(raw, op.bits))
+                    } else {
+                        number(mut resp, raw.to_i64())
+                    }
+                } else if op.kind == 1u8 {
+                    if op.signed {
+                        number(mut resp, bf_sign_extend(raw, op.bits))
+                    } else {
+                        number(mut resp, raw.to_i64())
+                    }
+                    let masked = op.value.to_u64() & bf_mask(op.bits)
+                    if bf_set_bits(mut buf, op.offset, op.bits, masked) {
+                        any_changed = true
+                    }
+                    any_write = true
+                } else if op.kind == 2u8 {
+                    if op.signed {
+                        match bf_incr_signed(raw, op.value, op.bits, overflow_mode) {
+                            .Some(next) => {
+                                let masked = next.to_u64() & bf_mask(op.bits)
+                                if bf_set_bits(mut buf, op.offset, op.bits, masked) {
+                                    any_changed = true
+                                }
+                                any_write = true
+                                number(mut resp, next)
+                            },
+                            .None => write_null(mut resp, session.proto),
+                        }
+                    } else {
+                        match bf_incr_unsigned(raw, op.value, op.bits, overflow_mode) {
+                            .Some(next) => {
+                                if bf_set_bits(mut buf, op.offset, op.bits, next) {
+                                    any_changed = true
+                                }
+                                any_write = true
+                                number(mut resp, next.to_i64())
+                            },
+                            .None => write_null(mut resp, session.proto),
+                        }
+                    }
+                }
+                if resp.len() > limits.reply_limit {
+                    out.push_str("-ERR reply exceeds limit\r\n")
+                    return
+                }
+            }
+            if any_write && (any_changed || existing is .None || buf.len() > old_len) {
+                if existing is .Some(idx) {
+                    update_entry(mut store, idx, buf, exp, now_ms)
+                } else {
+                    set(mut store, key, buf, exp, now_ms)
+                }
+                if aof_enabled(aof) {
+                    aof_put(mut aof, key, buf, wall_expiry(exp, wall_offset_ms))
+                }
+            }
+            out.push_bytes(resp)
         },
         _ => {},
     }
