@@ -1,7 +1,5 @@
 namespace x2b
 
-priv const PUBSUB_MAX_OUTPUT: u64 = OUTPUT_LIMIT * 4
-
 struct PubEvent {
     is_pattern: bool,
     pattern: Vec<u8>,
@@ -134,24 +132,28 @@ fn pubsub_drop_pending_for(mut pubsub: PubSub, client_id: u64) {
 priv fn pubsub_subscribe(mut pubsub: PubSub, mut session: Session, channel: [u8]) {
     if pubsub_add_to_list(mut pubsub.channels, channel, session.id) {
         session.sub_count += 1
+        session_refresh_plain(mut session)
     }
 }
 
 priv fn pubsub_unsubscribe(mut pubsub: PubSub, mut session: Session, channel: [u8]) {
     if pubsub_remove_from_list(mut pubsub.channels, channel, session.id) {
         if session.sub_count > 0 { session.sub_count -= 1 }
+        session_refresh_plain(mut session)
     }
 }
 
 priv fn pubsub_psubscribe(mut pubsub: PubSub, mut session: Session, pattern: [u8]) {
     if pubsub_add_to_list(mut pubsub.patterns, pattern, session.id) {
         session.sub_count += 1
+        session_refresh_plain(mut session)
     }
 }
 
 priv fn pubsub_punsubscribe(mut pubsub: PubSub, mut session: Session, pattern: [u8]) {
     if pubsub_remove_from_list(mut pubsub.patterns, pattern, session.id) {
         if session.sub_count > 0 { session.sub_count -= 1 }
+        session_refresh_plain(mut session)
     }
 }
 
@@ -231,12 +233,25 @@ priv fn exec_pubsub_cmd(
     cmd: Cmd,
     bytes: [u8],
     spans: [Span],
+    limits: Limits,
     mut out: std.bytes.Bytes,
 ) {
     let count = spans.len()
     match cmd {
         .Subscribe => {
             if count < 2 { return wrong_arity(mut out, "subscribe") }
+            let est: u64 = 0
+            let sim_cnt = session.sub_count
+            for i in 1..count {
+                let ch = arg(bytes, spans, i)
+                sim_cnt += 1
+                let add = 1 + u64_digits(3) + 2 + bulk_resp_len(9) + bulk_resp_len(ch.len()) + 1 + u64_digits(sim_cnt) + 2
+                if add > limits.reply_limit || est > limits.reply_limit - add {
+                    out.push_str("-ERR reply exceeds limit\r\n")
+                    return
+                }
+                est += add
+            }
             for i in 1..count {
                 let ch = arg(bytes, spans, i)
                 pubsub_subscribe(mut pubsub, mut session, ch)
@@ -255,6 +270,7 @@ priv fn exec_pubsub_cmd(
                 } else {
                     for ch in removed {
                         if session.sub_count > 0 { session.sub_count -= 1 }
+                        session_refresh_plain(mut session)
                         pubsub_write_ack(mut out, session.proto, "unsubscribe", ch, session.sub_count)
                     }
                 }
@@ -268,6 +284,18 @@ priv fn exec_pubsub_cmd(
         },
         .Psubscribe => {
             if count < 2 { return wrong_arity(mut out, "psubscribe") }
+            let est: u64 = 0
+            let sim_cnt = session.sub_count
+            for i in 1..count {
+                let pat = arg(bytes, spans, i)
+                sim_cnt += 1
+                let add = 1 + u64_digits(3) + 2 + bulk_resp_len(10) + bulk_resp_len(pat.len()) + 1 + u64_digits(sim_cnt) + 2
+                if add > limits.reply_limit || est > limits.reply_limit - add {
+                    out.push_str("-ERR reply exceeds limit\r\n")
+                    return
+                }
+                est += add
+            }
             for i in 1..count {
                 let pat = arg(bytes, spans, i)
                 pubsub_psubscribe(mut pubsub, mut session, pat)
@@ -286,6 +314,7 @@ priv fn exec_pubsub_cmd(
                 } else {
                     for pat in removed {
                         if session.sub_count > 0 { session.sub_count -= 1 }
+                        session_refresh_plain(mut session)
                         pubsub_write_ack(mut out, session.proto, "punsubscribe", pat, session.sub_count)
                     }
                 }
@@ -315,7 +344,7 @@ priv fn exec_pubsub_cmd(
                     if !has_pat || glob_match(pat, entry.name) {
                         bulk(mut items, entry.name)
                         n += 1
-                        if items.len() + 32 > MAX_REPLY {
+                        if items.len() + 32 > limits.reply_limit {
                             out.push_str("-ERR reply exceeds limit\r\n")
                             return
                         }
@@ -335,7 +364,7 @@ priv fn exec_pubsub_cmd(
                         .None => 0,
                     }
                     number(mut out, cnt)
-                    if check_reply_limit(mut out, out_start) { return }
+                    if check_reply_limit(mut out, out_start, limits.reply_limit) { return }
                 }
             } else if eq_letters(sub, "numpat") {
                 if count != 2 { return wrong_arity(mut out, "pubsub|numpat") }

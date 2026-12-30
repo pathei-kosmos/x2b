@@ -1,0 +1,311 @@
+namespace x2b
+
+priv enum BgJob {
+    Sync { path: str, seq: u64 },
+    Compact { path: str, mode: u32, snapshot: Vec<u8> },
+    Stop,
+}
+
+priv enum BgResult {
+    SyncDone { ok: bool, message: str, seq: u64 },
+    CompactReady { tmp_path: str, written: u64 },
+    CompactErr { message: str },
+}
+
+priv linear struct BgWorkerArgs {
+    rx: std.sync.Channel<BgJob>,
+    tx: std.sync.Sink<BgResult>,
+}
+
+linear struct AsyncAof {
+    tx: std.sync.Sink<BgJob>,
+    rx: std.sync.Channel<BgResult>,
+    worker: std.sys.Thread<()>,
+}
+
+priv fn bg_worker_run(move args: BgWorkerArgs) needs { std.sys.Fs } {
+    let BgWorkerArgs { rx, tx } = move args
+    defer std.sync.Channel.release(move rx)
+    defer std.sync.Sink.release(move tx)
+    while true {
+        let job = try {
+            std.sync.Channel.recv(rx)?
+        } catch {
+            std.sync.ChannelClosed {} => break,
+        }
+        match move job {
+            .Sync { path, seq } => {
+                let res: BgResult = try {
+                    let fd = std.sys.Fs.open(path, .ReadWrite)?
+                    defer std.sys.Fs.close_quiet(move fd)
+                    std.sys.Fs.sync(fd, .Ordered)?
+                    .SyncDone { ok: true, message: "", seq }
+                } catch {
+                    err => .SyncDone { ok: false, message: err.kind.message(), seq },
+                }
+                let _ = std.sync.Sink.send(tx, move res)
+            },
+            .Compact { path, mode, snapshot } => {
+                let res: BgResult = try {
+                    let (tmp_path, tmp_fd) = open_compacted_tmp(path, mode)?
+                    let write_ok: BgResult = try {
+                        std.sys.set_file_mode(tmp_fd, mode) ?? ()
+                        std.sys.Fs.write_all(tmp_fd, snapshot)?
+                        std.sys.Fs.sync(tmp_fd, .Ordered)?
+                        std.sys.Fs.close_quiet(move tmp_fd)
+                        .CompactReady { tmp_path, written: snapshot.len() }
+                    } catch {
+                        err => {
+                            std.sys.Fs.close_quiet(move tmp_fd)
+                            std.sys.Fs.remove(tmp_path) ?? ()
+                            .CompactErr { message: err.kind.message() }
+                        },
+                    }
+                    write_ok
+                } catch {
+                    err => .CompactErr { message: err.kind.message() },
+                }
+                let _ = std.sync.Sink.send(tx, move res)
+            },
+            .Stop => break,
+        }
+    }
+}
+
+fn async_aof_start() -> Option<AsyncAof> needs { std.sys.Fs, std.sys.Threads } {
+    let job_ch = std.sync.Channel.unbounded<BgJob>()
+    let res_ch = std.sync.Channel.unbounded<BgResult>()
+    let job_tx = std.sync.Channel.sink(job_ch)
+    let res_tx = std.sync.Channel.sink(res_ch)
+    let args = BgWorkerArgs { rx: move job_ch, tx: move res_tx }
+    match std.sys.Thread.spawn(move args, std.sys.Thread.Options { name: .Some("x2b-aof") }, bg_worker_run) {
+        .Ok(worker) => .Some(AsyncAof { tx: move job_tx, rx: move res_ch, worker: move worker }),
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move err
+            let BgWorkerArgs { rx, tx } = move arg
+            std.sync.Channel.release(move rx)
+            std.sync.Sink.release(move tx)
+            std.sync.Sink.release(move job_tx)
+            std.sync.Channel.release(move res_ch)
+            .None
+        },
+    }
+}
+
+priv fn finalize_compact_ready(mut aof: Aof, tmp_path: str, written: u64, now_ms: i64) needs { std.sys.Fs } fails { AofError } {
+    try {
+        aof_flush(mut aof, now_ms)?
+    } catch {
+        err => {
+            std.sys.Fs.remove(tmp_path) ?? ()
+            aof.rewrite_buf.clear()
+            aof.rewriting = false
+            aof.bg_compact_inflight = false
+            fail err
+        },
+    }
+    let new_fd = try {
+        std.sys.Fs.open(tmp_path, .Append)?
+    } catch {
+        err => {
+            std.sys.Fs.remove(tmp_path) ?? ()
+            aof.rewrite_buf.clear()
+            aof.rewriting = false
+            aof.bg_compact_inflight = false
+            fail AofError { message: err.kind.message() }
+        },
+    }
+    let total = written
+    if !aof.rewrite_buf.is_empty() {
+        try {
+            std.sys.Fs.write_all(new_fd, aof.rewrite_buf)?
+        } catch {
+            err => {
+                std.sys.Fs.close_quiet(move new_fd)
+                std.sys.Fs.remove(tmp_path) ?? ()
+                aof.rewrite_buf.clear()
+                aof.rewriting = false
+                aof.bg_compact_inflight = false
+                fail AofError { message: err.kind.message() }
+            },
+        }
+        total += aof.rewrite_buf.len()
+    }
+    try {
+        std.sys.Fs.sync(new_fd, .Ordered)?
+        std.sys.Fs.lock(new_fd, .ExclusiveNonBlocking)?
+        std.sys.Fs.rename(tmp_path, aof.path)?
+    } catch {
+        err => {
+            std.sys.Fs.close_quiet(move new_fd)
+            std.sys.Fs.remove(tmp_path) ?? ()
+            aof.rewrite_buf.clear()
+            aof.rewriting = false
+            aof.bg_compact_inflight = false
+            fail AofError { message: err.kind.message() }
+        },
+    }
+    let old_fd = std.mem.replace(mut aof.fd, .Some(move new_fd))
+    match move old_fd {
+        .Some(h) => std.sys.Fs.close_quiet(move h),
+        .None => (),
+    }
+    aof.rewrite_buf.clear()
+    aof.rewriting = false
+    aof.bg_compact_inflight = false
+    aof.file_bytes = total
+    aof.base_bytes = total
+    aof.sync_seq = aof.write_seq
+    aof.dirty = false
+    aof.compact_retry_at_ms = 0
+    aof.last_sync_ms = now_ms
+    try { sync_parent_dir(aof.path)? } catch {
+        err => fail AofError { message: err.kind.message() },
+    }
+}
+
+fn async_aof_poll(mut bg: AsyncAof, mut aof: Aof, now_ms: i64) needs { std.sys.Fs } fails { AofError } {
+    while true {
+        match std.sync.Channel.try_recv(bg.rx) {
+            .Ok(res) => {
+                match move res {
+                    .SyncDone { ok, message, seq } => {
+                        aof.bg_sync_inflight = false
+                        if ok {
+                            aof.sync_seq = seq
+                            aof.dirty = aof.write_seq != aof.sync_seq
+                        } else {
+                            fail AofError { message }
+                        }
+                    },
+                    .CompactReady { tmp_path, written } => {
+                        finalize_compact_ready(mut aof, tmp_path, written, now_ms)?
+                    },
+                    .CompactErr { .. } => {
+                        aof.rewrite_buf.clear()
+                        aof.rewriting = false
+                        aof.bg_compact_inflight = false
+                        aof.compact_retry_at_ms = now_ms + 5000
+                    },
+                }
+            },
+            .Err(_) => break,
+        }
+    }
+}
+
+fn async_aof_tick(
+    mut bg: AsyncAof,
+    mut aof: Aof,
+    mut store: Store,
+    now_ms: i64,
+    wall_offset_ms: i64,
+) needs { std.sys.Fs } fails { AofError } {
+    async_aof_poll(mut bg, mut aof, now_ms)?
+    if !aof_enabled(aof) { return }
+    let growth_target = if aof.base_bytes > std.u64.MAX / 2 { std.u64.MAX } else { aof.base_bytes * 2 }
+    let auto_due = now_ms >= aof.compact_retry_at_ms && aof.auto_compact_min_bytes > 0 && aof.file_bytes >= aof.auto_compact_min_bytes && aof.file_bytes >= growth_target
+    let want_compact = aof.compact_requested || auto_due
+    if want_compact && !aof.bg_compact_inflight {
+        aof_flush(mut aof, now_ms)?
+        let mode = aof_file_mode(aof)
+        let snapshot = serialize_compacted_aof(store, now_ms, now_ms + wall_offset_ms)
+        aof.rewriting = true
+        aof.rewrite_buf.clear()
+        aof.compact_requested = false
+        aof.bg_compact_inflight = true
+        let job = BgJob.Compact { path: aof.path.clone(), mode, snapshot: move snapshot }
+        match std.sync.Sink.try_send(bg.tx, move job) {
+            .Ok(()) => (),
+            .Err(_) => {
+                aof.rewriting = false
+                aof.bg_compact_inflight = false
+                aof_compact(mut aof, mut store, now_ms, now_ms + wall_offset_ms)?
+            },
+        }
+    }
+    if aof.sync is .EverySec && aof.dirty && !aof.bg_sync_inflight && !aof.bg_compact_inflight && now_ms >= aof.last_sync_ms + SYNC_INTERVAL_MS {
+        let job = BgJob.Sync { path: aof.path.clone(), seq: aof.write_seq }
+        match std.sync.Sink.try_send(bg.tx, move job) {
+            .Ok(()) => {
+                aof.bg_sync_inflight = true
+                aof.last_sync_ms = now_ms
+            },
+            .Err(_) => (),
+        }
+    }
+}
+
+fn async_aof_opt_stop(move bg: Option<AsyncAof>, mut aof: Aof) needs { std.sys.Fs } {
+    match move bg {
+        .Some(w) => async_aof_stop(move w, mut aof),
+        .None => (),
+    }
+}
+
+fn async_aof_stop(move bg: AsyncAof, mut aof: Aof) needs { std.sys.Fs } {
+    let AsyncAof { tx, rx, worker } = move bg
+    let _ = std.sync.Sink.send(tx, .Stop)
+    std.sync.Sink.release(move tx)
+    std.sys.Thread.join(move worker)
+    while true {
+        match std.sync.Channel.try_recv(rx) {
+            .Ok(res) => {
+                match move res {
+                    .CompactReady { tmp_path, .. } => {
+                        std.sys.Fs.remove(tmp_path) ?? ()
+                    },
+                    .SyncDone { .. } | .CompactErr { .. } => (),
+                }
+            },
+            .Err(_) => break,
+        }
+    }
+    std.sync.Channel.release(move rx)
+    aof.rewrite_buf.clear()
+    aof.rewriting = false
+    aof.bg_sync_inflight = false
+    aof.bg_compact_inflight = false
+    aof.async_mode = false
+}
+
+test "async_aof_poll keeps aof.dirty true when write_seq advances during in-flight Sync" {
+    provide { std.sys.MemFs(), std.sys.Threads.Live } {
+        let store = Store {}
+        let aof = aof_open("seq.aof", .EverySec, 0, mut store, 0, 1000)?
+        defer aof_close(move aof)
+        aof.async_mode = true
+        let job_ch = std.sync.Channel.unbounded<BgJob>()
+        defer std.sync.Channel.release(move job_ch)
+        let res_ch = std.sync.Channel.unbounded<BgResult>()
+        let job_tx = std.sync.Channel.sink(job_ch)
+        let res_tx = std.sync.Channel.sink(res_ch)
+        defer std.sync.Sink.release(move res_tx)
+        aof.write_seq = 1
+        aof.bg_sync_inflight = true
+        aof.dirty = true
+        // Simulate a newer write completing before SyncDone(seq=1) arrives.
+        aof.write_seq = 2
+        let _ = std.sync.Sink.send(res_tx, .SyncDone { ok: true, message: "", seq: 1 })
+        let worker = std.sys.Thread.spawn((), std.sys.Thread.Options {}, { move _ => () })
+        match move worker {
+            .Ok(t) => {
+                let bg = AsyncAof { tx: move job_tx, rx: move res_ch, worker: move t }
+                defer async_aof_stop(move bg, mut aof)
+                async_aof_poll(mut bg, mut aof, 100)?
+                assert aof.sync_seq == 1
+                assert !aof.bg_sync_inflight
+                assert aof.dirty
+                let _ = std.sync.Sink.send(res_tx, .SyncDone { ok: true, message: "", seq: 2 })
+                async_aof_poll(mut bg, mut aof, 200)?
+                assert aof.sync_seq == 2
+                assert !aof.dirty
+            },
+            .Err(_) => {
+                std.sync.Sink.release(move job_tx)
+                std.sync.Channel.release(move res_ch)
+                assert false
+            },
+        }
+    }
+}

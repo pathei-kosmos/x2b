@@ -4,7 +4,7 @@ Focused bug fixes, compatibility checks, and measured optimizations are welcome.
 
 ## Scope
 
-x2b `0.6.0` is a compact standalone RESP2/RESP3 server with zero external runtime dependencies and zero C FFI. Open an issue before proposing Streams, Geo, replication, clustering, or new persistence formats.
+x2b `0.7.0` is a compact standalone RESP2/RESP3 server with zero external runtime dependencies and zero C FFI. Open an issue before proposing Streams, replication, clustering, or new persistence formats.
 
 ## Local setup
 

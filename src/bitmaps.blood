@@ -1,7 +1,5 @@
 namespace x2b
 
-priv const BITMAP_MAX_BITS: i64 = (BULK_LIMIT * 8).to_i64()
-
 @inline
 priv fn u8_popcount(b: u8) -> u64 {
     let x = b
@@ -219,6 +217,7 @@ priv fn exec_bitmap_cmd(
     spans: [Span],
     now_ms: i64,
     wall_offset_ms: i64,
+    limits: Limits,
     mut out: std.bytes.Bytes,
 ) fails { SyntaxError, InvalidInteger, OutOfMemory, WrongType } {
     let count = spans.len()
@@ -247,7 +246,8 @@ priv fn exec_bitmap_cmd(
         .SetBit => {
             if count != 4 { return wrong_arity(mut out, "setbit") }
             let offset = integer(arg(bytes, spans, 2))?
-            if offset < 0 || offset >= BITMAP_MAX_BITS {
+            let max_bits = (limits.bulk_limit * 8).to_i64()
+            if offset < 0 || offset >= max_bits {
                 out.push_str("-ERR bit offset is not an integer or out of range\r\n")
                 return
             }
@@ -275,7 +275,7 @@ priv fn exec_bitmap_cmd(
                             pool_set_byte(mut store.pool, vref, byte_idx, new_byte)
                             note_key_mutated(mut store, key)
                         }
-                        store.entries[idx].meta = store.entries[idx].meta.touch(now_ms)
+                        touch_entry(mut store, idx, now_ms)
                         if aof_enabled(aof) {
                             aof_put(mut aof, key, entry_bytes_val(store, idx), wall_expiry(entry_expiry(store, idx), wall_offset_ms))
                         }

@@ -1,6 +1,6 @@
 namespace x2b
 
-priv fn run_session(mut store: Store, mut session: Session, now_ms: i64, args: Vec<[u8]>) -> str {
+priv fn run_session_limits(mut store: Store, mut session: Session, now_ms: i64, limits: Limits, args: Vec<[u8]>) -> str {
     let buf = std.bytes.Bytes.new()
     let spans: Vec<Span> = Vec.with_capacity(args.len())
     for item in args {
@@ -13,10 +13,14 @@ priv fn run_session(mut store: Store, mut session: Session, now_ms: i64, args: V
         let aof = aof_disabled()
         let pubsub = PubSub {}
         defer aof_close(move aof)
-        let ctrl = ServerControl {}
+        let ctrl = ServerControl { limits }
         execute(mut store, mut session, mut aof, mut pubsub, buf, spans, now_ms, 0, ServerStats {}, mut ctrl, mut out)
     }
     out.to_str() ?? ""
+}
+
+priv fn run_session(mut store: Store, mut session: Session, now_ms: i64, args: Vec<[u8]>) -> str {
+    run_session_limits(mut store, mut session, now_ms, Limits {}, args)
 }
 
 priv fn run_command(mut store: Store, now_ms: i64, args: Vec<[u8]>) -> str {
@@ -35,14 +39,14 @@ test "handshake and connection commands match RESP2 rules" {
     assert run_session(mut store, mut session, 0, ["SELECT", "1"]) == "-ERR DB index is out of range\r\n"
     assert run_session(mut store, mut session, 0, ["SELECT", "-1"]) == "-ERR DB index is out of range\r\n"
     assert run_session(mut store, mut session, 0, ["SELECT", "abc"]) == "-ERR value is not an integer or out of range\r\n"
-    let expected_hello = "*14\r\n$6\r\nserver\r\n$3\r\nx2b\r\n$7\r\nversion\r\n$5\r\n0.6.0\r\n$5\r\nproto\r\n:2\r\n$2\r\nid\r\n:7\r\n$4\r\nmode\r\n$10\r\nstandalone\r\n$4\r\nrole\r\n$6\r\nmaster\r\n$7\r\nmodules\r\n*0\r\n"
+    let expected_hello = "*14\r\n$6\r\nserver\r\n$3\r\nx2b\r\n$7\r\nversion\r\n$5\r\n0.7.0\r\n$5\r\nproto\r\n:2\r\n$2\r\nid\r\n:7\r\n$4\r\nmode\r\n$10\r\nstandalone\r\n$4\r\nrole\r\n$6\r\nmaster\r\n$7\r\nmodules\r\n*0\r\n"
     assert run_session(mut store, mut session, 0, ["HELLO"]) == expected_hello
     assert run_session(mut store, mut session, 0, ["HELLO", "2"]) == expected_hello
     assert run_session(mut store, mut session, 0, ["HELLO", "2", "SETNAME", "app"]) == expected_hello
     assert run_session(mut store, mut session, 0, ["CLIENT", "GETNAME"]) == "$3\r\napp\r\n"
     assert run_session(mut store, mut session, 0, ["HELLO", "2", "SETNAME", "next", "BAD"]) == "-ERR Syntax error in HELLO option 'BAD'\r\n"
     assert run_session(mut store, mut session, 0, ["CLIENT", "GETNAME"]) == "$3\r\napp\r\n"
-    assert run_session(mut store, mut session, 0, ["HELLO", "3"]) == "%7\r\n$6\r\nserver\r\n$3\r\nx2b\r\n$7\r\nversion\r\n$5\r\n0.6.0\r\n$5\r\nproto\r\n:3\r\n$2\r\nid\r\n:7\r\n$4\r\nmode\r\n$10\r\nstandalone\r\n$4\r\nrole\r\n$6\r\nmaster\r\n$7\r\nmodules\r\n*0\r\n"
+    assert run_session(mut store, mut session, 0, ["HELLO", "3"]) == "%7\r\n$6\r\nserver\r\n$3\r\nx2b\r\n$7\r\nversion\r\n$5\r\n0.7.0\r\n$5\r\nproto\r\n:3\r\n$2\r\nid\r\n:7\r\n$4\r\nmode\r\n$10\r\nstandalone\r\n$4\r\nrole\r\n$6\r\nmaster\r\n$7\r\nmodules\r\n*0\r\n"
     assert run_session(mut store, mut session, 0, ["GET", "missing"]) == "_\r\n"
     assert run_session(mut store, mut session, 0, ["HELLO", "2"]) == expected_hello
     assert run_session(mut store, mut session, 0, ["HELLO", "4"]) == "-NOPROTO unsupported protocol version\r\n"
@@ -129,7 +133,7 @@ test "SET options, millisecond expiry, batch, and admin commands match RESP2 rul
         defer aof_close(move aof)
         let session = Session {}
         let buf = std.bytes.Bytes.new()
-        let spans: Vec<Span> = Vec.with_capacity(ARG_LIMIT)
+        let spans: Vec<Span> = Vec.with_capacity(64)
         let args: Vec<[u8]> = ["SET", "ov", "1", "PX", "9223372036854775500"]
         for item in args {
             let start = buf.len()
@@ -151,7 +155,7 @@ test "SET options, millisecond expiry, batch, and admin commands match RESP2 rul
     assert run_command(mut store, 0, ["DBSIZE"]) == ":1\r\n"
     assert run_command(mut store, 0, ["BGREWRITEAOF"]) == "-ERR AOF is not enabled\r\n"
     let info = run_command(mut store, 0, ["INFO"])
-    assert info.contains("x2b_version:0.6.0\r\n")
+    assert info.contains("x2b_version:0.7.0\r\n")
     assert info.contains("used_memory:")
     assert info.contains("maxmemory_policy:noeviction\r\n")
     assert info.contains("db0:keys=1\r\n")
@@ -159,13 +163,14 @@ test "SET options, millisecond expiry, batch, and admin commands match RESP2 rul
     assert run_command(mut store, 0, ["FLUSHDB"]) == "+OK\r\n"
     assert run_command(mut store, 0, ["DBSIZE"]) == ":0\r\n"
 
-    let big: Vec<u8> = Vec.filled(BULK_LIMIT, 'a')
+    let small_lim = Limits { arg_limit: 64, bulk_limit: 65536, req_limit: 131072, reply_limit: 65600, tx_bytes: 131072, pubsub_limit: 524288 }
+    let big: Vec<u8> = Vec.filled(65536, 'a')
     assert run_command(mut store, 0, ["SET", "big1", big]) == "+OK\r\n"
     assert run_command(mut store, 0, ["SET", "big2", big]) == "+OK\r\n"
-    let single = run_command(mut store, 0, ["MGET", "big1"])
+    let single = run_session_limits(mut store, mut Session {}, 0, small_lim, ["MGET", "big1"])
     assert single.starts_with("*1\r\n$65536\r\n")
     assert single.len() == 65550
-    assert run_command(mut store, 0, ["MGET", "big1", "big2"]) == "-ERR reply exceeds limit\r\n"
+    assert run_session_limits(mut store, mut Session {}, 0, small_lim, ["MGET", "big1", "big2"]) == "-ERR reply exceeds limit\r\n"
 }
 
 @derive(Copy)
@@ -370,10 +375,11 @@ priv fn run_hot_zero_alloc(
     let wire = "*1\r\n$4\r\nPING\r\n*2\r\n$4\r\nECHO\r\n$2\r\nhi\r\n*2\r\n$3\r\nGET\r\n$1\r\nk\r\n*2\r\n$3\r\nGET\r\n$1\r\nz\r\n*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\n5\r\n*2\r\n$4\r\nINCR\r\n$1\r\nk\r\n*2\r\n$4\r\nDECR\r\n$1\r\nk\r\n*2\r\n$3\r\nTTL\r\n$1\r\nk\r\n*2\r\n$4\r\nPTTL\r\n$1\r\nk\r\n*2\r\n$6\r\nEXISTS\r\n$1\r\nk\r\n"
     let at: u64 = 0
     let ctrl = ServerControl {}
+    let lim = ctrl.limits
     out.clear()
     for _ in 0..10 {
         let ok = try {
-            read_frame(wire, mut at, mut spans)?
+            read_frame(wire, mut at, mut spans, lim)?
             execute(mut store, mut session, mut aof, mut pubsub, wire, spans, 0, 0, ServerStats {}, mut ctrl, mut out)
             true
         } catch {
@@ -392,7 +398,7 @@ test "hot path commands perform zero heap allocations" {
         let aof = aof_disabled()
         let pubsub = PubSub {}
         defer aof_close(move aof)
-        let spans: Vec<Span> = Vec.with_capacity(ARG_LIMIT)
+        let spans: Vec<Span> = Vec.with_capacity(64)
         let out = std.bytes.Bytes.with_capacity(256)
         set(mut store, "k", "1234567890", NO_EXPIRY, 0)
         assert run_hot_zero_alloc(mut store, mut session, mut aof, mut pubsub, mut spans, mut out)
@@ -578,9 +584,10 @@ test "GETDEL, GETEX, absolute expiry, string, and conditional batch commands mat
     assert run_command(mut store, 0, ["INCR", "n"]) == ":1\r\n"
     assert run_command(mut store, 0, ["APPEND", "n", "23"]) == ":3\r\n"
     assert run_command(mut store, 0, ["GET", "n"]) == "$3\r\n123\r\n"
-    let full: Vec<u8> = Vec.filled(BULK_LIMIT, 'a')
-    assert run_command(mut store, 0, ["SET", "cap", full]) == "+OK\r\n"
-    assert run_command(mut store, 0, ["APPEND", "cap", "b"]) == "-ERR value exceeds limit\r\n"
+    let small_lim = Limits { arg_limit: 64, bulk_limit: 65536, req_limit: 131072, reply_limit: 65600, tx_bytes: 131072, pubsub_limit: 524288 }
+    let full: Vec<u8> = Vec.filled(65536, 'a')
+    assert run_session_limits(mut store, mut Session {}, 0, small_lim, ["SET", "cap", full]) == "+OK\r\n"
+    assert run_session_limits(mut store, mut Session {}, 0, small_lim, ["APPEND", "cap", "b"]) == "-ERR value exceeds limit\r\n"
 
     assert run_command(mut store, 0, ["SETNX", "u", "1"]) == ":1\r\n"
     assert run_command(mut store, 0, ["SETNX", "u", "2"]) == ":0\r\n"
@@ -628,7 +635,7 @@ test "SCAN paginates with MATCH globs and skips expired keys, INFO filters secti
     assert !matched.contains("user:3")
     assert !matched.contains("item:a")
 
-    let huge_key: Vec<u8> = Vec.filled(BULK_LIMIT, 'k')
+    let huge_key: Vec<u8> = Vec.filled(65536, 'k')
     let s_big = Store {}
     assert run_command(mut s_big, 0, ["SET", huge_key, "v"]) == "+OK\r\n"
     let big_scan = run_command(mut s_big, 0, ["SCAN", "0", "COUNT", "10"])
@@ -668,20 +675,21 @@ test "SCAN paginates with MATCH globs and skips expired keys, INFO filters secti
         assert collected.contains("sk:$i\r\n")
     }
 
-    // Multiple 64 KiB keys paginate cleanly without exceeding MAX_REPLY.
+    // Multiple 64 KiB keys paginate cleanly without exceeding reply_limit.
+    let small_lim = Limits { arg_limit: 64, bulk_limit: 65536, req_limit: 131072, reply_limit: 65600, tx_bytes: 131072, pubsub_limit: 524288 }
     let s_many_big = Store {}
-    let prefix: Vec<u8> = Vec.filled(BULK_LIMIT - 4, 'm')
+    let prefix: Vec<u8> = Vec.filled(65536 - 4, 'm')
     for i in 0..20 {
         let key = std.bytes.Bytes.new()
         key.push_bytes(prefix)
         key.push_u64(i + 1000)
-        assert run_command(mut s_many_big, 0, ["SET", key, "1"]) == "+OK\r\n"
+        assert run_session_limits(mut s_many_big, mut Session {}, 0, small_lim, ["SET", key, "1"]) == "+OK\r\n"
     }
     let big_cur: str = "0"
     let big_seen: u64 = 0
     for _ in 0..64 {
-        let page = run_command(mut s_many_big, 0, ["SCAN", big_cur, "COUNT", "20"])
-        assert page.len() <= MAX_REPLY
+        let page = run_session_limits(mut s_many_big, mut Session {}, 0, small_lim, ["SCAN", big_cur, "COUNT", "20"])
+        assert page.len() <= small_lim.reply_limit
         for i in 0..20 {
             let tag = "mmmm${i + 1000}\r\n"
             if page.contains(tag) { big_seen += 1 }
@@ -1077,12 +1085,126 @@ test "WATCH handles expired keys and the key cap, RESET drops pending pubsub, PU
     }
 
     // EXEC reply cap triggers -ERR reply exceeds limit.
+    let small_lim = Limits { arg_limit: 64, bulk_limit: 65536, req_limit: 131072, reply_limit: 131072, tx_bytes: 131072, pubsub_limit: 524288 }
     let big: Vec<u8> = Vec.filled(65536, 'q')
-    assert run_command(mut store, 0, ["SET", "ebig", big]) == "+OK\r\n"
+    assert run_session_limits(mut store, mut Session {}, 0, small_lim, ["SET", "ebig", big]) == "+OK\r\n"
     let s_ex = Session { id: 60 }
-    assert run_session(mut store, mut s_ex, 0, ["MULTI"]) == "+OK\r\n"
+    assert run_session_limits(mut store, mut s_ex, 0, small_lim, ["MULTI"]) == "+OK\r\n"
     for _ in 0..4 {
-        assert run_session(mut store, mut s_ex, 0, ["GET", "ebig"]) == "+QUEUED\r\n"
+        assert run_session_limits(mut store, mut s_ex, 0, small_lim, ["GET", "ebig"]) == "+QUEUED\r\n"
     }
-    assert run_session(mut store, mut s_ex, 0, ["EXEC"]) == "-ERR reply exceeds limit\r\n"
+    assert run_session_limits(mut store, mut s_ex, 0, small_lim, ["EXEC"]) == "-ERR reply exceeds limit\r\n"
+}
+
+test "1 MiB string SET/GET, dedicated chunk release on DEL, and 200-arg MSET" {
+    let store = Store {}
+    let one_mb: Vec<u8> = Vec.filled(1048576, 'm')
+    assert run_command(mut store, 0, ["SET", "big1m", one_mb]) == "+OK\r\n"
+    let got = run_command(mut store, 0, ["GET", "big1m"])
+    assert got.starts_with("$1048576\r\n") && got.len() == 1048576 + 12
+    let alloc_with_big = store_allocated_bytes(store)
+    assert alloc_with_big >= 1048576
+    assert run_command(mut store, 0, ["DEL", "big1m"]) == ":1\r\n"
+    assert store.pool.used_bytes == 0
+
+    // 200-arg MSET (100 key/value pairs) succeeds under default Limits.
+    let mbuf = std.bytes.Bytes.new()
+    let mspans: Vec<Span> = []
+    mbuf.push_str("MSET")
+    mspans.push(Span { start: 0, end: 4 })
+    for i in 0..100 {
+        let ks = mbuf.len()
+        mbuf.push_str("mk:")
+        mbuf.push_u64(i)
+        mspans.push(Span { start: ks, end: mbuf.len() })
+        let vs = mbuf.len()
+        mbuf.push_str("v")
+        mspans.push(Span { start: vs, end: mbuf.len() })
+    }
+    provide { std.sys.MemFs() } {
+        let aof = aof_disabled()
+        let ps = PubSub {}
+        defer aof_close(move aof)
+        let ctrl = ServerControl {}
+        let sess = Session {}
+        let out = std.bytes.Bytes.new()
+        execute(mut store, mut sess, mut aof, mut ps, mbuf, mspans, 0, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == "+OK\r\n"
+    }
+    assert store_len(store) == 100
+    assert run_command(mut store, 0, ["GET", "mk:99"]) == "$1\r\nv\r\n"
+}
+
+test "OBJECT ENCODING, FREQ, IDLETIME, MEMORY USAGE, INFO memory, and Session.plain transitions" {
+    let store = Store { eviction: .AllKeysLru }
+    assert run_command(mut store, 0, ["SET", "s_emb", "hello"]) == "+OK\r\n"
+    let big60: Vec<u8> = Vec.filled(60, 'x')
+    assert run_command(mut store, 0, ["SET", "s_raw", big60]) == "+OK\r\n"
+    assert run_command(mut store, 0, ["SET", "s_int", "42"]) == "+OK\r\n"
+    assert run_command(mut store, 0, ["INCR", "s_int"]) == ":43\r\n"
+    assert run_command(mut store, 0, ["HSET", "h_small", "f", "v"]) == ":1\r\n"
+    assert run_command(mut store, 0, ["LPUSH", "l_k", "a"]) == ":1\r\n"
+    assert run_command(mut store, 0, ["SADD", "set_int", "1", "2"]) == ":2\r\n"
+    assert run_command(mut store, 0, ["SADD", "set_str", "alpha"]) == ":1\r\n"
+    assert run_command(mut store, 0, ["ZADD", "z_k", "1", "m"]) == ":1\r\n"
+
+    assert run_command(mut store, 0, ["OBJECT", "ENCODING", "s_emb"]) == "$6\r\nembstr\r\n"
+    assert run_command(mut store, 0, ["OBJECT", "ENCODING", "s_raw"]) == "$3\r\nraw\r\n"
+    assert run_command(mut store, 0, ["OBJECT", "ENCODING", "s_int"]) == "$3\r\nint\r\n"
+    assert run_command(mut store, 0, ["OBJECT", "ENCODING", "h_small"]) == "$8\r\nlistpack\r\n"
+    assert run_command(mut store, 0, ["OBJECT", "ENCODING", "l_k"]) == "$8\r\nlistpack\r\n"
+    assert run_command(mut store, 0, ["OBJECT", "ENCODING", "set_int"]) == "$6\r\nintset\r\n"
+    assert run_command(mut store, 0, ["OBJECT", "ENCODING", "set_str"]) == "$9\r\nhashtable\r\n"
+    assert run_command(mut store, 0, ["OBJECT", "ENCODING", "z_k"]) == "$8\r\nskiplist\r\n"
+    assert run_command(mut store, 0, ["OBJECT", "ENCODING", "missing"]) == "$-1\r\n"
+
+    // Promote HashPacked -> Hash while preserving expiry and switching encoding.
+    assert run_command(mut store, 0, ["PEXPIRE", "h_small", "5000"]) == ":1\r\n"
+    for i in 0..40 {
+        assert run_command(mut store, 10, ["HSET", "h_small", "k:$i", "val"]) == ":1\r\n"
+    }
+    assert run_command(mut store, 10, ["OBJECT", "ENCODING", "h_small"]) == "$9\r\nhashtable\r\n"
+    assert run_command(mut store, 10, ["PTTL", "h_small"]) == ":4990\r\n"
+
+    // OBJECT IDLETIME and FREQ respect active policy.
+    assert run_command(mut store, 5000, ["OBJECT", "IDLETIME", "s_emb"]) == ":5\r\n"
+    assert run_command(mut store, 5000, ["OBJECT", "FREQ", "s_emb"]).starts_with("-ERR An LFU maxmemory policy is not selected")
+    assert run_command(mut store, 5000, ["MEMORY", "USAGE", "s_emb"]) == ":${ENTRY_OVERHEAD + 5 + 5}\r\n"
+    assert run_command(mut store, 5000, ["MEMORY", "USAGE", "missing"]) == "$-1\r\n"
+
+    let lfu_store = Store { eviction: .AllKeysLfu }
+    assert run_command(mut lfu_store, 0, ["SET", "lfuk", "v"]) == "+OK\r\n"
+    assert run_command(mut lfu_store, 0, ["OBJECT", "FREQ", "lfuk"]) == ":5\r\n"
+    assert run_command(mut lfu_store, 0, ["OBJECT", "IDLETIME", "lfuk"]).starts_with("-ERR An LFU maxmemory policy is selected")
+
+    // INFO memory reports used_memory_allocated.
+    let info = run_command(mut store, 0, ["INFO", "memory"])
+    assert info.contains("used_memory:") && info.contains("used_memory_allocated:")
+
+    // Session.plain stays synchronized across AUTH, MULTI, DISCARD, SUBSCRIBE, UNSUBSCRIBE, and RESET.
+    provide { std.sys.MemFs() } {
+        let aof = aof_disabled()
+        defer aof_close(move aof)
+        let ps = PubSub {}
+        let ctrl = ServerControl { requirepass: "pw" }
+        let sess = Session { id: 99, authenticated: false, plain: false }
+        assert !sess.plain
+        assert run_feature_cmd(mut store, mut sess, mut ps, mut aof, mut ctrl, 0, ["PING"]) == "-NOAUTH Authentication required.\r\n"
+        assert run_feature_cmd(mut store, mut sess, mut ps, mut aof, mut ctrl, 0, ["AUTH", "pw"]) == "+OK\r\n"
+        assert sess.plain
+        assert run_feature_cmd(mut store, mut sess, mut ps, mut aof, mut ctrl, 0, ["MULTI"]) == "+OK\r\n"
+        assert !sess.plain
+        assert run_feature_cmd(mut store, mut sess, mut ps, mut aof, mut ctrl, 0, ["DISCARD"]) == "+OK\r\n"
+        assert sess.plain
+        assert run_feature_cmd(mut store, mut sess, mut ps, mut aof, mut ctrl, 0, ["SUBSCRIBE", "ch1"]) == "*3\r\n$9\r\nsubscribe\r\n$3\r\nch1\r\n:1\r\n"
+        assert !sess.plain
+        assert run_feature_cmd(mut store, mut sess, mut ps, mut aof, mut ctrl, 0, ["UNSUBSCRIBE", "ch1"]) == "*3\r\n$11\r\nunsubscribe\r\n$3\r\nch1\r\n:0\r\n"
+        assert sess.plain
+        assert run_feature_cmd(mut store, mut sess, mut ps, mut aof, mut ctrl, 0, ["SUBSCRIBE", "ch2"]).contains("subscribe")
+        assert !sess.plain
+        assert run_feature_cmd(mut store, mut sess, mut ps, mut aof, mut ctrl, 0, ["RESET"]) == "+RESET\r\n"
+        assert !sess.plain && !sess.authenticated
+        assert run_feature_cmd(mut store, mut sess, mut ps, mut aof, mut ctrl, 0, ["AUTH", "pw"]) == "+OK\r\n"
+        assert sess.plain
+    }
 }

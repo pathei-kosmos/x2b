@@ -1,9 +1,28 @@
 namespace x2b
 
-const BULK_LIMIT: u64 = 65536
-const ARG_LIMIT: u64 = 64
-// Fits a 64 KiB GET or single-key MGET reply including array header, bulk header, and CRLFs.
-const MAX_REPLY: u64 = BULK_LIMIT + 64
+const DEFAULT_ARG_LIMIT: u64 = 1024
+const DEFAULT_BULK_LIMIT: u64 = 1048576
+const DEFAULT_REQ_LIMIT: u64 = 4194304
+const DEFAULT_PUBSUB_LIMIT: u64 = 524288
+const MAX_BULK_CAP: u64 = 1310720
+const PRE_AUTH_LIMITS: Limits = Limits {
+    arg_limit: 10,
+    bulk_limit: 16384,
+    req_limit: 32768,
+    reply_limit: 65536,
+    tx_bytes: 32768,
+    pubsub_limit: 65536,
+}
+
+@derive(Copy)
+struct Limits {
+    arg_limit: u64 = DEFAULT_ARG_LIMIT,
+    bulk_limit: u64 = DEFAULT_BULK_LIMIT,
+    req_limit: u64 = DEFAULT_REQ_LIMIT,
+    reply_limit: u64 = DEFAULT_REQ_LIMIT,
+    tx_bytes: u64 = DEFAULT_REQ_LIMIT,
+    pubsub_limit: u64 = DEFAULT_PUBSUB_LIMIT,
+}
 
 @derive(Copy)
 enum Proto {
@@ -29,27 +48,31 @@ fn arg(bytes: [u8], spans: [Span], index: u64) -> [u8] from { bytes } {
     bytes[s.start..s.end]
 }
 
-@inline
-priv fn expect(bytes: [u8], mut at: u64, byte: u8) fails { Incomplete, Invalid } {
+@inline(always)
+priv fn crlf(bytes: [u8], mut at: u64) fails { Incomplete, Invalid } {
+    if at + 2 > bytes.len() {
+        if at < bytes.len() && bytes[at] != '\r' { fail Invalid {} }
+        fail Incomplete {}
+    }
+    if bytes[at] != '\r' || bytes[at + 1] != '\n' { fail Invalid {} }
+    at += 2
+}
+
+@inline(always)
+priv fn length(bytes: [u8], mut at: u64, marker: u8, limit: u64) -> u64 fails { Incomplete, Invalid } {
     let len = bytes.len()
     if at >= len { fail Incomplete {} }
-    if bytes[at] != byte { fail Invalid {} }
+    if bytes[at] != marker { fail Invalid {} }
     at += 1
-}
-
-@inline
-priv fn crlf(bytes: [u8], mut at: u64) fails { Incomplete, Invalid } {
-    expect(bytes, mut at, '\r')?
-    expect(bytes, mut at, '\n')?
-}
-
-@inline
-priv fn length(bytes: [u8], mut at: u64, marker: u8, limit: u64) -> u64 fails { Incomplete, Invalid } {
-    expect(bytes, mut at, marker)?
-    let len = bytes.len()
     if at >= len { fail Incomplete {} }
     let d0 = bytes[at].wrapping_sub(48u8)
     if d0 > 9u8 { fail Invalid {} }
+    if at + 2 < len && bytes[at + 1] == '\r' && bytes[at + 2] == '\n' {
+        let n = d0.to_u64()
+        if n > limit { fail Invalid {} }
+        at += 3
+        return n
+    }
     at += 1
     let n: u64 = d0.to_u64()
     if at < len && bytes[at] != '\r' {
@@ -70,15 +93,15 @@ priv fn length(bytes: [u8], mut at: u64, marker: u8, limit: u64) -> u64 fails { 
 }
 
 @cold
-priv fn read_inline(bytes: [u8], mut at: u64, mut spans: Vec<Span>) fails { Incomplete, Invalid } {
+priv fn read_inline(bytes: [u8], mut at: u64, mut spans: Vec<Span>, limits: Limits) fails { Incomplete, Invalid } {
     let len = bytes.len()
     let line_start = at
     let nl: Option<u64> = for i in line_start..len {
-        if i - line_start > BULK_LIMIT { fail Invalid {} }
+        if i - line_start > limits.bulk_limit { fail Invalid {} }
         if bytes[i] == '\n' { break .Some(i) }
     } else { .None }
     let .Some(nl_pos) = nl else {
-        if len - line_start > BULK_LIMIT { fail Invalid {} }
+        if len - line_start > limits.bulk_limit { fail Invalid {} }
         fail Incomplete {}
     }
     let line_end = if nl_pos > line_start && bytes[nl_pos - 1] == '\r' { nl_pos - 1 } else { nl_pos }
@@ -88,7 +111,7 @@ priv fn read_inline(bytes: [u8], mut at: u64, mut spans: Vec<Span>) fails { Inco
             p += 1
         }
         if p >= line_end { break }
-        if spans.len() >= ARG_LIMIT { fail Invalid {} }
+        if spans.len() >= limits.arg_limit { fail Invalid {} }
         let b = bytes[p]
         if b == '"' || b == '\'' {
             let quote = b
@@ -115,18 +138,19 @@ priv fn read_inline(bytes: [u8], mut at: u64, mut spans: Vec<Span>) fails { Inco
     at = nl_pos + 1
 }
 
-fn read_frame(bytes: [u8], mut at: u64, mut spans: Vec<Span>) fails { Incomplete, Invalid } {
+@inline
+fn read_frame(bytes: [u8], mut at: u64, mut spans: Vec<Span>, limits: Limits) fails { Incomplete, Invalid } {
     spans.clear()
     let len = bytes.len()
     if at >= len { fail Incomplete {} }
     if bytes[at] != '*' {
-        read_inline(bytes, mut at, mut spans)?
+        read_inline(bytes, mut at, mut spans, limits)?
         return
     }
-    let count = length(bytes, mut at, '*', ARG_LIMIT)?
+    let count = length(bytes, mut at, '*', limits.arg_limit)?
     if count == 0 { fail Invalid {} }
     for _ in 0..count {
-        let n = length(bytes, mut at, '$', BULK_LIMIT)?
+        let n = length(bytes, mut at, '$', limits.bulk_limit)?
         if at > len || n > len - at { fail Incomplete {} }
         spans.push(Span { start: at, end: at + n })
         at += n
@@ -190,12 +214,13 @@ fn write_resp3_double(mut out: std.bytes.Bytes, formatted: str, proto: Proto) {
 }
 
 test "oversized declarations fail before their payload arrives" {
+    let lim = Limits { arg_limit: 64, bulk_limit: 65536, req_limit: 131072, reply_limit: 65600, tx_bytes: 131072, pubsub_limit: 524288 }
     let frames: Vec<str> = ["*65\r\n", "*1\r\n$65537\r\n", "*1\r\n$18446744073709551616\r\n"]
-    let spans: Vec<Span> = Vec.with_capacity(ARG_LIMIT)
+    let spans: Vec<Span> = Vec.with_capacity(64)
     for frame in frames {
         let at: u64 = 0
         let rejected = try {
-            read_frame(frame, mut at, mut spans)?
+            read_frame(frame, mut at, mut spans, lim)?
             false
         } catch { Invalid {} => true, Incomplete {} => false }
         assert rejected
@@ -203,34 +228,35 @@ test "oversized declarations fail before their payload arrives" {
 }
 
 test "inline commands parse whitespace, quotes, blanks, and reject malformed input" {
-    let spans: Vec<Span> = Vec.with_capacity(ARG_LIMIT)
+    let lim = Limits {}
+    let spans: Vec<Span> = Vec.with_capacity(64)
     let at: u64 = 0
-    read_frame("PING\r\n", mut at, mut spans)?
+    read_frame("PING\r\n", mut at, mut spans, lim)?
     assert at == 6 && spans.len() == 1
     assert std.bytes.eq(arg("PING\r\n", spans, 0), "PING")
 
     let line = "  SET  \"hello world\"  'val' \n"
     at = 0
-    read_frame(line, mut at, mut spans)?
+    read_frame(line, mut at, mut spans, lim)?
     assert at == line.len() && spans.len() == 3
     assert std.bytes.eq(arg(line, spans, 0), "SET")
     assert std.bytes.eq(arg(line, spans, 1), "hello world")
     assert std.bytes.eq(arg(line, spans, 2), "val")
 
     at = 0
-    read_frame("   \r\n", mut at, mut spans)?
+    read_frame("   \r\n", mut at, mut spans, lim)?
     assert at == 5 && spans.is_empty()
 
     at = 0
     let inc = try {
-        read_frame("PING", mut at, mut spans)?
+        read_frame("PING", mut at, mut spans, lim)?
         false
     } catch { Incomplete {} => true, Invalid {} => false }
     assert inc
 
     at = 0
     let unbal = try {
-        read_frame("SET \"oops\r\n", mut at, mut spans)?
+        read_frame("SET \"oops\r\n", mut at, mut spans, lim)?
         false
     } catch { Invalid {} => true, Incomplete {} => false }
     assert unbal

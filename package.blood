@@ -1,6 +1,6 @@
 Package {
     name: "x2b"
-    version: "0.6.0"
+    version: "0.7.0"
     entry: "x2b.main"
     toolchain: "0.0.26"
     test_deps: [Dep { name: "verify", source: .Blood }]

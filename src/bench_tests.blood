@@ -70,13 +70,14 @@ pub fn bench_parse_pipeline16(mut b: std.perf.Bencher) -> u64 {
         wire.push_byte((48u64 + (i % 10)).to_u8())
         wire.push_str("\r\n")
     }
-    let spans: Vec<Span> = Vec.with_capacity(ARG_LIMIT)
+    let lim = Limits {}
+    let spans: Vec<Span> = Vec.with_capacity(64)
     let acc: u64 = 0
     while b.step() {
         let at: u64 = 0
         for _ in 0..16 {
             let ok = try {
-                read_frame(wire, mut at, mut spans)?
+                read_frame(wire, mut at, mut spans, lim)?
                 true
             } catch {
                 Incomplete {} => false,

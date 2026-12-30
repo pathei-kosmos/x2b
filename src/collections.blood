@@ -2,25 +2,76 @@ namespace x2b
 
 const HASH_PACKED_MAX_FIELDS: u64 = 32
 const HASH_PACKED_MAX_BYTES: u64 = 4096
+priv const HASH_DEMOTE_FIELDS: u64 = 16
+priv const HASH_DEMOTE_BYTES: u64 = 2048
+
+const LIST_PACKED_MAX_ITEMS: u64 = 32
+const LIST_PACKED_MAX_BYTES: u64 = 2048
+priv const LIST_DEMOTE_ITEMS: u64 = 16
+priv const LIST_DEMOTE_BYTES: u64 = 1024
+priv const LIST_BLOCK_TARGET: u64 = 2048
+priv const LIST_LONG_LEN: u64 = 255
+
 priv const INTSET_MAX_ITEMS: u64 = 512
-priv const ZSET_LEAF_TARGET: u64 = 128
-priv const ZSET_LEAF_MAX: u64 = 256
+priv const INTSET_DEMOTE_ITEMS: u64 = 256
+
+priv const ZSET_CAP: u64 = 32
+priv const ZSET_HALF: u64 = 16
+priv const ZSET_SMALL_MAX: u64 = 128
+priv const ZSET_DEMOTE: u64 = 64
+priv const ZNO_NODE: u32 = 0xffffffffu32
+
 priv const COLL_OVERHEAD: u64 = 64
 priv const ARENA_MAX_BYTES: u64 = 0x7fffffffu64
 
 @inline
-priv fn pack_u32_pair(off: u64, len: u64) -> u64 {
-    (off << 32) | (len & 0xffffffffu64)
+@overflow(wrap)
+priv fn coll_table_cap(ctrl: [u8]) -> u64 {
+    let n = ctrl.len()
+    if n <= 32 { 0 } else { n - 32 }
 }
 
 @inline
-priv fn pair_off(word: u64) -> u64 {
-    word >> 32
+@overflow(wrap)
+priv fn coll_set_ctrl(mut ctrl: Vec<u8>, cap: u64, slot: u64, val: u8) requires cap >= 32 && slot < cap && ctrl.len() == cap + 32 {
+    ctrl[slot] = val
+    if slot < 32 {
+        ctrl[cap + slot] = val
+    }
 }
 
-@inline
-priv fn pair_len(word: u64) -> u64 {
-    word & 0xffffffffu64
+priv fn vec_push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xffu16).to_u8())
+    out.push(((v >> 8) & 0xffu16).to_u8())
+}
+
+priv fn vec_put_u16_le(mut out: Vec<u8>, at: u64, v: u16) {
+    out[at] = (v & 0xffu16).to_u8()
+    out[at + 1] = ((v >> 8) & 0xffu16).to_u8()
+}
+
+priv fn vec_push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8) & 0xffu32).to_u8())
+    out.push(((v >> 16) & 0xffu32).to_u8())
+    out.push(((v >> 24) & 0xffu32).to_u8())
+}
+
+priv fn vec_put_u32_le(mut out: Vec<u8>, at: u64, v: u32) {
+    out[at] = (v & 0xffu32).to_u8()
+    out[at + 1] = ((v >> 8) & 0xffu32).to_u8()
+    out[at + 2] = ((v >> 16) & 0xffu32).to_u8()
+    out[at + 3] = ((v >> 24) & 0xffu32).to_u8()
+}
+
+priv fn vec_push_u64_le(mut out: Vec<u8>, v: u64) {
+    vec_push_u32_le(mut out, (v & 0xffffffffu64).to_u32())
+    vec_push_u32_le(mut out, (v >> 32).to_u32())
+}
+
+priv fn vec_put_u64_le(mut out: Vec<u8>, at: u64, v: u64) {
+    vec_put_u32_le(mut out, at, (v & 0xffffffffu64).to_u32())
+    vec_put_u32_le(mut out, at + 4, (v >> 32).to_u32())
 }
 
 // Compact hash (HashPacked in BytePool)
@@ -31,7 +82,6 @@ priv fn hash_packed_count(bytes: [u8]) -> u64 {
 }
 
 priv fn hash_packed_find(bytes: [u8], field: [u8]) -> Option<(u64, u64, u64)> {
-    // Returns (rec_pos, val_off, val_len) if found.
     let count = hash_packed_count(bytes)
     let pos: u64 = 2
     for _ in 0..count {
@@ -55,18 +105,7 @@ priv fn hash_packed_get(bytes: [u8], field: [u8]) -> Option<[u8]> from { bytes }
     .Some(bytes[vstart..vstart + vlen])
 }
 
-priv fn vec_push_u16_le(mut out: Vec<u8>, v: u16) {
-    out.push((v & 0xffu16).to_u8())
-    out.push(((v >> 8) & 0xffu16).to_u8())
-}
-
-priv fn vec_put_u16_le(mut out: Vec<u8>, at: u64, v: u16) {
-    out[at] = (v & 0xffu16).to_u8()
-    out[at + 1] = ((v >> 8) & 0xffu16).to_u8()
-}
-
 priv fn hash_packed_set_into(bytes: [u8], field: [u8], value: [u8], mut out: Vec<u8>) -> bool {
-    // Returns true if field was newly added (false if updated).
     out.clear()
     let count = hash_packed_count(bytes)
     let updated = false
@@ -136,8 +175,7 @@ priv fn hash_packed_can_fit(bytes: [u8], field: [u8], value: [u8]) -> bool {
     let count = hash_packed_count(bytes)
     let cur_len = if bytes.len() < 2 { 2 } else { bytes.len() }
     match hash_packed_find(bytes, field) {
-        .Some((pos, _, old_vlen)) => {
-            let _ = pos
+        .Some((_, _, old_vlen)) => {
             if value.len() > 65535 || field.len() > 65535 { return false }
             let projected = cur_len - old_vlen + value.len()
             count <= HASH_PACKED_MAX_FIELDS && projected <= HASH_PACKED_MAX_BYTES
@@ -150,7 +188,7 @@ priv fn hash_packed_can_fit(bytes: [u8], field: [u8], value: [u8]) -> bool {
     }
 }
 
-// Large hash (HashVal)
+// Large hash (HashVal with SIMD u8x32 SwissTable)
 
 @derive(Copy)
 struct HashEntry {
@@ -165,6 +203,9 @@ struct HashVal {
     data: Vec<u8> = [],
     live_bytes: u64 = 0,
     fields: Vec<HashEntry> = [],
+    field_exp: Vec<i64> = [],
+    field_exp_count: u64 = 0,
+    min_field_exp: i64 = NO_EXPIRY,
     ctrl: Vec<u8> = [],
     slots: Vec<u32> = [],
     byte_cost: u64 = 0,
@@ -174,55 +215,169 @@ priv fn hash_val_reset(mut h: HashVal) {
     h.data = []
     h.live_bytes = 0
     h.fields = []
+    h.field_exp = []
+    h.field_exp_count = 0
+    h.min_field_exp = NO_EXPIRY
     h.ctrl = []
     h.slots = []
     h.byte_cost = 0
 }
 
 priv fn hash_val_recompute_cost(mut h: HashVal) {
-    h.byte_cost = COLL_OVERHEAD + h.live_bytes + h.fields.len() * 20
+    let exp_bytes: u64 = if h.field_exp_count > 0 { h.fields.len() * 8 } else { 0 }
+    h.byte_cost = COLL_OVERHEAD + h.live_bytes + h.fields.len() * 20 + exp_bytes
+}
+
+fn hash_val_allocated_bytes(h: HashVal) -> u64 {
+    h.data.cap() + h.fields.cap() * 20 + h.field_exp.cap() * 8 + h.ctrl.cap() + h.slots.cap() * 4
+}
+
+@inline
+priv fn hash_val_field_expiry(h: HashVal, idx: u64) -> i64 {
+    if h.field_exp_count == 0 || idx >= h.field_exp.len() { NO_EXPIRY } else { h.field_exp[idx] }
+}
+
+@inline
+priv fn hash_val_field_is_expired(h: HashVal, idx: u64, now_ms: i64) -> bool {
+    if now_ms == NO_EXPIRY || h.field_exp_count == 0 || idx >= h.field_exp.len() { return false }
+    let exp = h.field_exp[idx]
+    exp != NO_EXPIRY && now_ms >= exp
+}
+
+priv fn hash_val_set_field_expiry(mut h: HashVal, idx: u64, exp: i64) {
+    if exp == NO_EXPIRY {
+        if h.field_exp_count == 0 || idx >= h.field_exp.len() { return }
+        if h.field_exp[idx] != NO_EXPIRY {
+            h.field_exp[idx] = NO_EXPIRY
+            h.field_exp_count -= 1
+            if h.field_exp_count == 0 {
+                h.field_exp = []
+                h.min_field_exp = NO_EXPIRY
+                hash_val_recompute_cost(mut h)
+            }
+        }
+        return
+    }
+    if h.field_exp.len() < h.fields.len() {
+        let filled: Vec<i64> = Vec.filled(h.fields.len(), NO_EXPIRY)
+        for i in 0..h.field_exp.len() {
+            filled[i] = h.field_exp[i]
+        }
+        h.field_exp = move filled
+    }
+    if h.field_exp[idx] == NO_EXPIRY {
+        h.field_exp_count += 1
+    }
+    h.field_exp[idx] = exp
+    if h.min_field_exp == NO_EXPIRY || exp < h.min_field_exp {
+        h.min_field_exp = exp
+    }
+    hash_val_recompute_cost(mut h)
+}
+
+priv fn hash_val_purge_expired(mut h: HashVal, sip_key: std.crypto.SipKey, now_ms: i64) -> bool {
+    if now_ms == NO_EXPIRY || h.field_exp_count == 0 || (h.min_field_exp != NO_EXPIRY && now_ms < h.min_field_exp) { return false }
+    let removed = false
+    let i = h.fields.len()
+    while i > 0 {
+        i -= 1
+        if hash_val_field_is_expired(h, i, now_ms) {
+            let fe = h.fields[i]
+            let fb = h.data[fe.f_off.to_u64()..fe.f_off.to_u64() + fe.f_len.to_u64()].to_vec()
+            let _ = hash_val_del(mut h, sip_key, fb)
+            removed = true
+        }
+    }
+    if h.field_exp_count == 0 {
+        h.min_field_exp = NO_EXPIRY
+    } else {
+        let next_min: i64 = NO_EXPIRY
+        for fe in h.field_exp {
+            if fe != NO_EXPIRY && (next_min == NO_EXPIRY || fe < next_min) {
+                next_min = fe
+            }
+        }
+        h.min_field_exp = next_min
+    }
+    removed
 }
 
 @overflow(wrap)
 priv fn hash_val_rehash(mut h: HashVal, new_cap: u64) {
-    let cap: u64 = if new_cap < 16 { 16 } else { new_cap }
-    let ctrl: Vec<u8> = Vec.filled(cap, CTRL_EMPTY)
+    let cap: u64 = if new_cap < 32 { 32 } else { new_cap }
+    let ctrl: Vec<u8> = Vec.filled(cap + 32, CTRL_EMPTY)
     let slots: Vec<u32> = Vec.filled(cap, 0u32)
     let mask = cap - 1
+    let empty_vec = std.simd.u8x32.splat(CTRL_EMPTY)
     for i in 0..h.fields.len() {
         let h32 = h.fields[i].h32.to_u64()
         let tag = ctrl_tag(h32)
-        let s = h32 & mask
-        while ctrl[s] != CTRL_EMPTY {
-            s = (s + 1) & mask
+        let pos = h32 & mask
+        let slot = pos
+        while true {
+            let group = std.simd.u8x32.load_slice(ctrl, pos)
+            let empties = std.simd.boolx32.bitmask(group == empty_vec)
+            if empties != 0u32 {
+                let bit = std.u32.trailing_zeros(empties).to_u64()
+                slot = (pos + bit) & mask
+                break
+            }
+            pos = (pos + 32) & mask
         }
-        ctrl[s] = tag
-        slots[s] = i.to_u32()
+        coll_set_ctrl(mut ctrl, cap, slot, tag)
+        slots[slot] = i.to_u32()
     }
     h.ctrl = move ctrl
     h.slots = move slots
 }
 
 priv fn hash_val_ensure_cap(mut h: HashVal) {
-    let cap = h.ctrl.len()
+    let cap = coll_table_cap(h.ctrl)
     if cap == 0 {
-        hash_val_rehash(mut h, 16)
+        hash_val_rehash(mut h, 32)
     } else if (h.fields.len() + 1) * 4 > cap * 3 {
         hash_val_rehash(mut h, cap * 2)
     }
 }
 
 @overflow(wrap)
+priv fn hash_val_insert_slot(mut h: HashVal, idx: u64, h32: u64) {
+    let cap = coll_table_cap(h.ctrl)
+    let mask = cap - 1
+    let tag = ctrl_tag(h32)
+    let empty_vec = std.simd.u8x32.splat(CTRL_EMPTY)
+    let pos = h32 & mask
+    let slot = pos
+    while true {
+        let group = std.simd.u8x32.load_slice(h.ctrl, pos)
+        let empties = std.simd.boolx32.bitmask(group == empty_vec)
+        if empties != 0u32 {
+            let bit = std.u32.trailing_zeros(empties).to_u64()
+            slot = (pos + bit) & mask
+            break
+        }
+        pos = (pos + 32) & mask
+    }
+    coll_set_ctrl(mut h.ctrl, cap, slot, tag)
+    h.slots[slot] = idx.to_u32()
+}
+
+@overflow(wrap)
 priv fn hash_val_find(h: HashVal, field: [u8], h32: u64) -> Option<(u64, u64)> {
-    let cap = h.ctrl.len()
+    let cap = coll_table_cap(h.ctrl)
     if cap == 0 { return .None }
     let mask = cap - 1
     let tag = ctrl_tag(h32)
-    let s = h32 & mask
-    while true {
-        let c = h.ctrl[s]
-        if c == CTRL_EMPTY { return .None }
-        if c == tag {
+    let tag_vec = std.simd.u8x32.splat(tag)
+    let empty_vec = std.simd.u8x32.splat(CTRL_EMPTY)
+    let pos = h32 & mask
+    let scanned: u64 = 0
+    while scanned < cap {
+        let group = std.simd.u8x32.load_slice(h.ctrl, pos)
+        let matches = std.simd.boolx32.bitmask(group == tag_vec)
+        while matches != 0u32 {
+            let bit = std.u32.trailing_zeros(matches).to_u64()
+            let s = (pos + bit) & mask
             let idx = h.slots[s].to_u64()
             let fe = h.fields[idx]
             if fe.h32.to_u64() == h32 && fe.f_len.to_u64() == field.len() {
@@ -231,30 +386,47 @@ priv fn hash_val_find(h: HashVal, field: [u8], h32: u64) -> Option<(u64, u64)> {
                     return .Some((idx, s))
                 }
             }
+            matches = matches & (matches - 1u32)
         }
-        s = (s + 1) & mask
+        if std.simd.boolx32.bitmask(group == empty_vec) != 0u32 {
+            return .None
+        }
+        pos = (pos + 32) & mask
+        scanned += 32
     }
     .None
 }
 
 @overflow(wrap)
 priv fn hash_val_find_slot_by_idx(h: HashVal, entry_idx: u64, h32: u64) -> u64 {
-    let mask = h.ctrl.len() - 1
+    let cap = coll_table_cap(h.ctrl)
+    let mask = cap - 1
     let tag = ctrl_tag(h32)
     let target = entry_idx.to_u32()
-    let s = h32 & mask
-    while true {
-        if h.ctrl[s] == tag && h.slots[s] == target {
-            return s
+    let tag_vec = std.simd.u8x32.splat(tag)
+    let pos = h32 & mask
+    let scanned: u64 = 0
+    while scanned < cap {
+        let group = std.simd.u8x32.load_slice(h.ctrl, pos)
+        let matches = std.simd.boolx32.bitmask(group == tag_vec)
+        while matches != 0u32 {
+            let bit = std.u32.trailing_zeros(matches).to_u64()
+            let s = (pos + bit) & mask
+            if h.slots[s] == target {
+                return s
+            }
+            matches = matches & (matches - 1u32)
         }
-        s = (s + 1) & mask
+        pos = (pos + 32) & mask
+        scanned += 32
     }
-    s
+    pos
 }
 
 @overflow(wrap)
 priv fn hash_val_delete_slot(mut h: HashVal, slot: u64) {
-    let mask = h.ctrl.len() - 1
+    let cap = coll_table_cap(h.ctrl)
+    let mask = cap - 1
     let hole = slot
     let scan = (hole + 1) & mask
     while h.ctrl[scan] != CTRL_EMPTY {
@@ -263,13 +435,13 @@ priv fn hash_val_delete_slot(mut h: HashVal, slot: u64) {
         let dist_scan = (scan - home) & mask
         let dist_hole = (scan - hole) & mask
         if dist_scan >= dist_hole {
-            h.ctrl[hole] = h.ctrl[scan]
+            coll_set_ctrl(mut h.ctrl, cap, hole, h.ctrl[scan])
             h.slots[hole] = h.slots[scan]
             hole = scan
         }
         scan = (scan + 1) & mask
     }
-    h.ctrl[hole] = CTRL_EMPTY
+    coll_set_ctrl(mut h.ctrl, cap, hole, CTRL_EMPTY)
 }
 
 priv fn hash_val_compact_now(mut h: HashVal) {
@@ -332,6 +504,7 @@ fn hash_val_set(mut h: HashVal, sip_key: std.crypto.SipKey, field: [u8], value: 
             h.live_bytes = h.live_bytes - old_vlen + nlen
             hash_val_maybe_compact(mut h)
         }
+        hash_val_set_field_expiry(mut h, idx, NO_EXPIRY)
         hash_val_recompute_cost(mut h)
         false
     } else {
@@ -349,14 +522,10 @@ fn hash_val_set(mut h: HashVal, sip_key: std.crypto.SipKey, field: [u8], value: 
             v_len: value.len().to_u32(),
             h32: h32.to_u32(),
         })
-        let mask = h.ctrl.len() - 1
-        let tag = ctrl_tag(h32)
-        let s = h32 & mask
-        while h.ctrl[s] != CTRL_EMPTY {
-            s = (s + 1) & mask
+        if h.field_exp_count > 0 {
+            h.field_exp.push(NO_EXPIRY)
         }
-        h.ctrl[s] = tag
-        h.slots[s] = idx.to_u32()
+        hash_val_insert_slot(mut h, idx, h32)
         h.live_bytes += field.len() + value.len()
         hash_val_recompute_cost(mut h)
         true
@@ -370,6 +539,21 @@ fn hash_val_del(mut h: HashVal, sip_key: std.crypto.SipKey, field: [u8]) -> bool
     hash_val_delete_slot(mut h, slot)
     h.live_bytes -= fe.f_len.to_u64() + fe.v_len.to_u64()
     let last = h.fields.len() - 1
+    if h.field_exp_count > 0 && idx < h.field_exp.len() {
+        if h.field_exp[idx] != NO_EXPIRY {
+            h.field_exp_count -= 1
+        }
+        if idx != last && last < h.field_exp.len() {
+            h.field_exp[idx] = h.field_exp[last]
+        }
+        if last < h.field_exp.len() {
+            h.field_exp.truncate(last)
+        }
+        if h.field_exp_count == 0 {
+            h.field_exp = []
+            h.min_field_exp = NO_EXPIRY
+        }
+    }
     if idx != last {
         let moved = h.fields[last]
         h.fields[idx] = moved
@@ -380,6 +564,37 @@ fn hash_val_del(mut h: HashVal, sip_key: std.crypto.SipKey, field: [u8]) -> bool
     hash_val_maybe_compact(mut h)
     hash_val_recompute_cost(mut h)
     true
+}
+
+priv fn hash_val_can_demote(h: HashVal) -> bool {
+    if h.field_exp_count > 0 { return false }
+    let n = h.fields.len()
+    if n == 0 || n > HASH_DEMOTE_FIELDS { return false }
+    let projected: u64 = 2
+    for fe in h.fields {
+        let fl = fe.f_len.to_u64()
+        let vl = fe.v_len.to_u64()
+        if fl > 65535 || vl > 65535 { return false }
+        projected += 4 + fl + vl
+        if projected > HASH_DEMOTE_BYTES { return false }
+    }
+    true
+}
+
+priv fn hash_val_demote_into(h: HashVal, mut out: Vec<u8>) {
+    out.clear()
+    let n = h.fields.len()
+    vec_push_u16_le(mut out, n.to_u16())
+    for fe in h.fields {
+        let fo = fe.f_off.to_u64()
+        let fl = fe.f_len.to_u64()
+        let vo = fe.v_off.to_u64()
+        let vl = fe.v_len.to_u64()
+        vec_push_u16_le(mut out, fl.to_u16())
+        vec_push_u16_le(mut out, vl.to_u16())
+        out.push_bytes(h.data[fo..fo + fl])
+        out.push_bytes(h.data[vo..vo + vl])
+    }
 }
 
 priv fn hash_promote_from_packed(packed: [u8], sip_key: std.crypto.SipKey) -> HashVal fails { OutOfMemory } {
@@ -398,297 +613,808 @@ priv fn hash_promote_from_packed(packed: [u8], sip_key: std.crypto.SipKey) -> Ha
     h
 }
 
-// Compact list (ListVal power-of-2 ring buffer)
+// Compact list (ListPacked in BytePool: [count: u16][len0: u16][bytes0]...)
+
+priv fn list_packed_count(bytes: [u8]) -> u64 {
+    if bytes.len() < 2 { return 0 }
+    std.bytes.load_u16_le(bytes, 0).to_u64()
+}
+
+priv fn list_packed_elem_span(bytes: [u8], idx: u64) -> Option<(u64, u64)> {
+    let count = list_packed_count(bytes)
+    if idx >= count { return .None }
+    let pos: u64 = 2
+    for i in 0..count {
+        if pos + 2 > bytes.len() { return .None }
+        let len = std.bytes.load_u16_le(bytes, pos).to_u64()
+        let start = pos + 2
+        let next = start + len
+        if next > bytes.len() { return .None }
+        if i == idx { return .Some((start, len)) }
+        pos = next
+    }
+    .None
+}
+
+priv fn list_packed_get(bytes: [u8], idx: u64) -> Option<[u8]> from { bytes } {
+    let .Some((start, len)) = list_packed_elem_span(bytes, idx) else { return .None }
+    .Some(bytes[start..start + len])
+}
+
+priv fn list_packed_can_push(bytes: [u8], elem: [u8]) -> bool {
+    if elem.len() > 65535 { return false }
+    let count = list_packed_count(bytes)
+    let cur_len = if bytes.len() < 2 { 2 } else { bytes.len() }
+    count + 1 <= LIST_PACKED_MAX_ITEMS && cur_len + 2 + elem.len() <= LIST_PACKED_MAX_BYTES
+}
+
+priv fn list_packed_push_front_into(bytes: [u8], elem: [u8], mut out: Vec<u8>) {
+    let count = list_packed_count(bytes)
+    out.clear()
+    vec_push_u16_le(mut out, (count + 1).to_u16())
+    vec_push_u16_le(mut out, elem.len().to_u16())
+    out.push_bytes(elem)
+    if bytes.len() > 2 {
+        out.push_bytes(bytes[2..bytes.len()])
+    }
+}
+
+priv fn list_packed_push_back_into(bytes: [u8], elem: [u8], mut out: Vec<u8>) {
+    let count = list_packed_count(bytes)
+    out.clear()
+    vec_push_u16_le(mut out, (count + 1).to_u16())
+    if bytes.len() > 2 {
+        out.push_bytes(bytes[2..bytes.len()])
+    }
+    vec_push_u16_le(mut out, elem.len().to_u16())
+    out.push_bytes(elem)
+}
+
+priv fn list_packed_pop_front_into(bytes: [u8], mut out: Vec<u8>) -> Option<Vec<u8>> {
+    let count = list_packed_count(bytes)
+    if count == 0 || bytes.len() < 4 { return .None }
+    let len0 = std.bytes.load_u16_le(bytes, 2).to_u64()
+    let end0 = 4 + len0
+    if end0 > bytes.len() { return .None }
+    let item = bytes[4..end0].to_vec()
+    out.clear()
+    vec_push_u16_le(mut out, (count - 1).to_u16())
+    if end0 < bytes.len() {
+        out.push_bytes(bytes[end0..bytes.len()])
+    }
+    .Some(move item)
+}
+
+priv fn list_packed_pop_back_into(bytes: [u8], mut out: Vec<u8>) -> Option<Vec<u8>> {
+    let count = list_packed_count(bytes)
+    if count == 0 { return .None }
+    let .Some((start, len)) = list_packed_elem_span(bytes, count - 1) else { return .None }
+    let item = bytes[start..start + len].to_vec()
+    let rec_start = start - 2
+    out.clear()
+    vec_push_u16_le(mut out, (count - 1).to_u16())
+    if rec_start > 2 {
+        out.push_bytes(bytes[2..rec_start])
+    }
+    .Some(move item)
+}
+
+priv fn list_packed_set_into(bytes: [u8], idx: u64, elem: [u8], mut out: Vec<u8>) {
+    let count = list_packed_count(bytes)
+    out.clear()
+    vec_push_u16_le(mut out, count.to_u16())
+    let pos: u64 = 2
+    for i in 0..count {
+        let len = std.bytes.load_u16_le(bytes, pos).to_u64()
+        let start = pos + 2
+        let next = start + len
+        if i == idx {
+            vec_push_u16_le(mut out, elem.len().to_u16())
+            out.push_bytes(elem)
+        } else {
+            vec_push_u16_le(mut out, len.to_u16())
+            out.push_bytes(bytes[start..next])
+        }
+        pos = next
+    }
+}
+
+priv fn list_packed_trim_into(bytes: [u8], start_idx: u64, stop_excl: u64, mut out: Vec<u8>) {
+    let count = list_packed_count(bytes)
+    out.clear()
+    let keep = if stop_excl > start_idx { stop_excl - start_idx } else { 0 }
+    vec_push_u16_le(mut out, keep.to_u16())
+    let pos: u64 = 2
+    for i in 0..count {
+        let len = std.bytes.load_u16_le(bytes, pos).to_u64()
+        let start = pos + 2
+        let next = start + len
+        if i >= start_idx && i < stop_excl {
+            vec_push_u16_le(mut out, len.to_u16())
+            out.push_bytes(bytes[start..next])
+        }
+        pos = next
+    }
+}
+
+priv fn list_packed_rem_into(bytes: [u8], rem_count: i64, target: [u8], mut out: Vec<u8>) -> u64 {
+    let count = list_packed_count(bytes)
+    let tlen = target.len()
+    let removed: u64 = 0
+    out.clear()
+    vec_push_u16_le(mut out, 0u16)
+    if rem_count >= 0 {
+        let limit: u64 = if rem_count == 0 { count } else { rem_count.to_u64() }
+        let pos: u64 = 2
+        for _ in 0..count {
+            let len = std.bytes.load_u16_le(bytes, pos).to_u64()
+            let start = pos + 2
+            let next = start + len
+            if removed < limit && len == tlen && std.bytes.eq(bytes[start..next], target) {
+                removed += 1
+            } else {
+                vec_push_u16_le(mut out, len.to_u16())
+                out.push_bytes(bytes[start..next])
+            }
+            pos = next
+        }
+    } else {
+        let limit: u64 = abs_i64_to_u64(rem_count)
+        let spans: Vec<u64> = Vec.with_capacity(count)
+        let pos: u64 = 2
+        for _ in 0..count {
+            let len = std.bytes.load_u16_le(bytes, pos).to_u64()
+            let start = pos + 2
+            spans.push((start << 32) | len)
+            pos = start + len
+        }
+        let drop: Vec<bool> = Vec.filled(count, false)
+        let i = count
+        while i > 0 && removed < limit {
+            i -= 1
+            let w = spans[i]
+            let s = w >> 32
+            let l = w & 0xffffffffu64
+            if l == tlen && std.bytes.eq(bytes[s..s + l], target) {
+                drop[i] = true
+                removed += 1
+            }
+        }
+        for j in 0..count {
+            if !drop[j] {
+                let w = spans[j]
+                let s = w >> 32
+                let l = w & 0xffffffffu64
+                vec_push_u16_le(mut out, l.to_u16())
+                out.push_bytes(bytes[s..s + l])
+            }
+        }
+    }
+    vec_put_u16_le(mut out, 0, (count - removed).to_u16())
+    removed
+}
+
+// Large list (packed ~2 KiB symmetric blocks)
+// Record framing: short (len <= 254) = [len: u8][payload][len: u8]
+//                 long  (len >= 255) = [255u8][len: u32_le][payload][len: u32_le][255u8]
+
+priv struct ListBlock {
+    data: Vec<u8> = [],
+    start: u32 = 0u32,
+    n: u32 = 0u32,
+    first: i64 = 0,
+}
 
 struct ListVal {
-    items: Vec<u64> = [],
+    blocks: Vec<ListBlock> = [],
     head: u64 = 0,
-    len: u64 = 0,
-    data: Vec<u8> = [],
+    count: u64 = 0,
     live_bytes: u64 = 0,
     byte_cost: u64 = 0,
 }
 
 @inline
+priv fn list_rec_size(len: u64) -> u64 {
+    if len < LIST_LONG_LEN { len + 2 } else { len + 10 }
+}
+
+@inline
+priv fn list_decode_fwd(data: [u8], pos: u64) -> (u64, u64, u64) {
+    let tag = data[pos].to_u64()
+    if tag < LIST_LONG_LEN {
+        let pstart = pos + 1
+        (pstart, tag, pstart + tag + 1)
+    } else {
+        let len = std.bytes.load_u32_le(data, pos + 1).to_u64()
+        let pstart = pos + 5
+        (pstart, len, pstart + len + 5)
+    }
+}
+
+@inline
+priv fn list_decode_bwd(data: [u8], end: u64) -> (u64, u64, u64) {
+    let tag = data[end - 1].to_u64()
+    if tag < LIST_LONG_LEN {
+        let pstart = end - 1 - tag
+        (pstart, tag, pstart - 1)
+    } else {
+        let len = std.bytes.load_u32_le(data, end - 5).to_u64()
+        let pstart = end - 5 - len
+        (pstart, len, pstart - 5)
+    }
+}
+
+priv fn list_write_rec_at(mut data: Vec<u8>, pos: u64, elem: [u8]) {
+    let len = elem.len()
+    if len < LIST_LONG_LEN {
+        data[pos] = len.to_u8()
+        if len > 0 { std.Vec.copy_from_slice(mut data, pos + 1, elem, 0, len) }
+        data[pos + 1 + len] = len.to_u8()
+    } else {
+        data[pos] = 255u8
+        vec_put_u32_le(mut data, pos + 1, len.to_u32())
+        std.Vec.copy_from_slice(mut data, pos + 5, elem, 0, len)
+        vec_put_u32_le(mut data, pos + 5 + len, len.to_u32())
+        data[pos + 9 + len] = 255u8
+    }
+}
+
+priv fn list_push_rec_back(mut data: Vec<u8>, elem: [u8]) {
+    let len = elem.len()
+    if len < LIST_LONG_LEN {
+        data.push(len.to_u8())
+        data.push_bytes(elem)
+        data.push(len.to_u8())
+    } else {
+        data.push(255u8)
+        vec_push_u32_le(mut data, len.to_u32())
+        data.push_bytes(elem)
+        vec_push_u32_le(mut data, len.to_u32())
+        data.push(255u8)
+    }
+}
+
+@inline
 fn list_val_len(l: ListVal) -> u64 {
-    l.len
-}
-
-priv fn list_next_pow2(n: u64) -> u64 {
-    if n == 0 { return 0 }
-    let cap: u64 = 8
-    while cap < n {
-        cap *= 2
-    }
-    cap
-}
-
-@overflow(wrap)
-priv fn list_ring_grow(mut l: ListVal) {
-    let old_cap = l.items.len()
-    let new_cap: u64 = if old_cap == 0 { 8 } else { old_cap * 2 }
-    let nitems: Vec<u64> = Vec.filled(new_cap, 0u64)
-    if l.len > 0 && old_cap > 0 {
-        let mask = old_cap - 1
-        for i in 0..l.len {
-            nitems[i] = l.items[(l.head + i) & mask]
-        }
-    }
-    l.items = move nitems
-    l.head = 0
-}
-
-@overflow(wrap)
-priv fn list_ring_push_front(mut l: ListVal, w: u64) {
-    if l.len == l.items.len() {
-        list_ring_grow(mut l)
-    }
-    let mask = l.items.len() - 1
-    l.head = (l.head - 1) & mask
-    l.items[l.head] = w
-    l.len += 1
-}
-
-@overflow(wrap)
-priv fn list_ring_push_back(mut l: ListVal, w: u64) {
-    if l.len == l.items.len() {
-        list_ring_grow(mut l)
-    }
-    let mask = l.items.len() - 1
-    let tail = (l.head + l.len) & mask
-    l.items[tail] = w
-    l.len += 1
-}
-
-@overflow(wrap)
-priv fn list_ring_pop_front(mut l: ListVal) -> Option<u64> {
-    if l.len == 0 { return .None }
-    let w = l.items[l.head]
-    let mask = l.items.len() - 1
-    l.head = (l.head + 1) & mask
-    l.len -= 1
-    if l.len == 0 { l.head = 0 }
-    .Some(w)
-}
-
-@overflow(wrap)
-priv fn list_ring_pop_back(mut l: ListVal) -> Option<u64> {
-    if l.len == 0 { return .None }
-    l.len -= 1
-    let mask = l.items.len() - 1
-    let tail = (l.head + l.len) & mask
-    let w = l.items[tail]
-    if l.len == 0 { l.head = 0 }
-    .Some(w)
-}
-
-@inline
-@overflow(wrap)
-priv fn list_ring_get(l: ListVal, idx: u64) -> Option<u64> {
-    if idx >= l.len { return .None }
-    let mask = l.items.len() - 1
-    .Some(l.items[(l.head + idx) & mask])
-}
-
-@inline
-@overflow(wrap)
-priv fn list_ring_set(mut l: ListVal, idx: u64, w: u64) {
-    let mask = l.items.len() - 1
-    l.items[(l.head + idx) & mask] = w
+    l.count
 }
 
 priv fn list_val_reset(mut l: ListVal) {
-    l.items = []
+    l.blocks = []
     l.head = 0
-    l.len = 0
-    l.data = []
+    l.count = 0
     l.live_bytes = 0
     l.byte_cost = 0
 }
 
 priv fn list_val_recompute_cost(mut l: ListVal) {
-    l.byte_cost = COLL_OVERHEAD + l.live_bytes + l.len * 8
+    let active_blocks = if l.blocks.len() > l.head { l.blocks.len() - l.head } else { 0 }
+    l.byte_cost = COLL_OVERHEAD + l.live_bytes + l.count * 2 + active_blocks * 24
 }
 
-priv fn list_val_compact_now(mut l: ListVal) {
-    let ndata: Vec<u8> = Vec.with_capacity_u8(l.live_bytes)
-    let cap = list_next_pow2(l.len)
-    let nitems: Vec<u64> = if cap == 0 { [] } else { Vec.filled(cap, 0u64) }
-    let n = l.len
-    for i in 0..n {
-        if list_ring_get(l, i) is .Some(word) {
-            let off = pair_off(word)
-            let len = pair_len(word)
-            let noff = ndata.len()
-            ndata.push_bytes(l.data[off..off + len])
-            nitems[i] = pack_u32_pair(noff, len)
-        }
+fn list_val_allocated_bytes(l: ListVal) -> u64 {
+    let total = l.blocks.cap() * 24
+    for b in l.blocks {
+        total += b.data.cap()
     }
-    l.data = move ndata
-    l.items = move nitems
-    l.head = 0
-}
-
-priv fn list_val_maybe_compact(mut l: ListVal) {
-    if l.data.len() <= l.live_bytes * 2 + 4096 { return }
-    list_val_compact_now(mut l)
-}
-
-priv fn list_val_ensure_arena(mut l: ListVal, add_len: u64) fails { OutOfMemory } {
-    if add_len > ARENA_MAX_BYTES { fail OutOfMemory {} }
-    if l.data.len() <= ARENA_MAX_BYTES - add_len { return }
-    list_val_compact_now(mut l)
-    if l.data.len() > ARENA_MAX_BYTES - add_len { fail OutOfMemory {} }
+    total
 }
 
 fn list_val_can_fit_arena(l: ListVal, add_bytes: u64) -> bool {
     add_bytes <= ARENA_MAX_BYTES && l.live_bytes <= ARENA_MAX_BYTES - add_bytes
 }
 
+priv fn list_compact_head(mut l: ListVal) {
+    if l.head == 0 { return }
+    let active = l.blocks.len() - l.head
+    if active == 0 {
+        l.blocks = []
+        l.head = 0
+        return
+    }
+    if l.head < 16 || l.head * 2 < l.blocks.len() { return }
+    let nblocks: Vec<ListBlock> = Vec.with_capacity(active)
+    for i in l.head..l.blocks.len() {
+        let blk = std.mem.replace(mut l.blocks[i], ListBlock {})
+        nblocks.push(move blk)
+    }
+    l.blocks = move nblocks
+    l.head = 0
+}
+
+priv fn list_find_block(l: ListVal, idx: u64) -> (u64, u64) {
+    let base_first = l.blocks[l.head].first
+    let target = base_first + idx.to_i64()
+    let lo = l.head
+    let hi = l.blocks.len() - 1
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let end_off = l.blocks[mid].first + l.blocks[mid].n.to_i64()
+        if end_off <= target { lo = mid + 1 } else { hi = mid }
+    }
+    (lo, (target - l.blocks[lo].first).to_u64())
+}
+
 fn list_val_push_front(mut l: ListVal, elem: [u8]) fails { OutOfMemory } {
-    list_val_ensure_arena(mut l, elem.len())?
-    let off = l.data.len()
-    l.data.push_bytes(elem)
-    list_ring_push_front(mut l, pack_u32_pair(off, elem.len()))
+    if !list_val_can_fit_arena(l, elem.len()) { fail OutOfMemory {} }
+    let rsz = list_rec_size(elem.len())
+    if l.count == 0 {
+        let cap = if rsz > LIST_BLOCK_TARGET { rsz } else { LIST_BLOCK_TARGET }
+        let data: Vec<u8> = Vec.filled(cap, 0u8)
+        let start = cap - rsz
+        list_write_rec_at(mut data, start, elem)
+        l.blocks = [ListBlock { data: move data, start: start.to_u32(), n: 1u32, first: 0 }]
+        l.head = 0
+        l.count = 1
+        l.live_bytes = elem.len()
+        list_val_recompute_cost(mut l)
+        return
+    }
+    let fidx = l.head
+    if l.blocks[fidx].start.to_u64() >= rsz {
+        let new_start = l.blocks[fidx].start.to_u64() - rsz
+        list_write_rec_at(mut l.blocks[fidx].data, new_start, elem)
+        l.blocks[fidx].start = new_start.to_u32()
+        l.blocks[fidx].n = (l.blocks[fidx].n.to_u64() + 1).to_u32()
+        l.blocks[fidx].first -= 1
+    } else if fidx > 0 {
+        let nf = fidx - 1
+        let cap = if rsz > LIST_BLOCK_TARGET { rsz } else { LIST_BLOCK_TARGET }
+        let data: Vec<u8> = Vec.filled(cap, 0u8)
+        let start = cap - rsz
+        list_write_rec_at(mut data, start, elem)
+        l.blocks[nf] = ListBlock { data: move data, start: start.to_u32(), n: 1u32, first: l.blocks[fidx].first - 1 }
+        l.head = nf
+    } else {
+        let first_val = l.blocks[0].first - 1
+        let cap = if rsz > LIST_BLOCK_TARGET { rsz } else { LIST_BLOCK_TARGET }
+        let data: Vec<u8> = Vec.filled(cap, 0u8)
+        let start = cap - rsz
+        list_write_rec_at(mut data, start, elem)
+        // Reserve front slack so subsequent front block allocations are O(1).
+        let old_len = l.blocks.len()
+        let slack: u64 = if old_len < 4 { 4 } else if old_len < 32 { old_len } else { 32 }
+        let nblocks: Vec<ListBlock> = Vec.with_capacity(old_len + slack)
+        for _ in 0..slack - 1 {
+            nblocks.push(ListBlock {})
+        }
+        nblocks.push(ListBlock { data: move data, start: start.to_u32(), n: 1u32, first: first_val })
+        for i in 0..old_len {
+            let blk = std.mem.replace(mut l.blocks[i], ListBlock {})
+            nblocks.push(move blk)
+        }
+        l.blocks = move nblocks
+        l.head = slack - 1
+    }
+    l.count += 1
     l.live_bytes += elem.len()
     list_val_recompute_cost(mut l)
 }
 
 fn list_val_push_back(mut l: ListVal, elem: [u8]) fails { OutOfMemory } {
-    list_val_ensure_arena(mut l, elem.len())?
-    let off = l.data.len()
-    l.data.push_bytes(elem)
-    list_ring_push_back(mut l, pack_u32_pair(off, elem.len()))
+    if !list_val_can_fit_arena(l, elem.len()) { fail OutOfMemory {} }
+    let rsz = list_rec_size(elem.len())
+    if l.count == 0 {
+        let cap = if rsz > LIST_BLOCK_TARGET { rsz } else { LIST_BLOCK_TARGET }
+        let data: Vec<u8> = Vec.with_capacity_u8(cap)
+        list_push_rec_back(mut data, elem)
+        l.blocks = [ListBlock { data: move data, start: 0u32, n: 1u32, first: 0 }]
+        l.head = 0
+        l.count = 1
+        l.live_bytes = elem.len()
+        list_val_recompute_cost(mut l)
+        return
+    }
+    let bi = l.blocks.len() - 1
+    let used = l.blocks[bi].data.len() - l.blocks[bi].start.to_u64()
+    if l.blocks[bi].start == 0u32 && used + rsz <= LIST_BLOCK_TARGET {
+        list_push_rec_back(mut l.blocks[bi].data, elem)
+        l.blocks[bi].n = (l.blocks[bi].n.to_u64() + 1).to_u32()
+    } else if l.blocks[bi].start > 0u32 && l.blocks[bi].data.len() + rsz <= l.blocks[bi].data.cap() {
+        list_push_rec_back(mut l.blocks[bi].data, elem)
+        l.blocks[bi].n = (l.blocks[bi].n.to_u64() + 1).to_u32()
+    } else {
+        let next_first = l.blocks[bi].first + l.blocks[bi].n.to_i64()
+        let cap = if rsz > LIST_BLOCK_TARGET { rsz } else { LIST_BLOCK_TARGET }
+        let data: Vec<u8> = Vec.with_capacity_u8(cap)
+        list_push_rec_back(mut data, elem)
+        l.blocks.push(ListBlock { data: move data, start: 0u32, n: 1u32, first: next_first })
+    }
+    l.count += 1
     l.live_bytes += elem.len()
     list_val_recompute_cost(mut l)
 }
 
 fn list_val_pop_front(mut l: ListVal) -> Option<Vec<u8>> {
-    let .Some(word) = list_ring_pop_front(mut l) else { return .None }
-    let off = pair_off(word)
-    let len = pair_len(word)
-    let out = l.data[off..off + len].to_vec()
-    l.live_bytes -= len
-    list_val_maybe_compact(mut l)
+    if l.count == 0 { return .None }
+    let bi = l.head
+    let pos = l.blocks[bi].start.to_u64()
+    let (pstart, plen, next) = list_decode_fwd(l.blocks[bi].data, pos)
+    let out = l.blocks[bi].data[pstart..pstart + plen].to_vec()
+    l.blocks[bi].start = next.to_u32()
+    l.blocks[bi].n = (l.blocks[bi].n.to_u64() - 1).to_u32()
+    l.blocks[bi].first += 1
+    l.count -= 1
+    l.live_bytes -= plen
+    if l.blocks[bi].n == 0u32 {
+        l.blocks[bi].data = []
+        l.head += 1
+        list_compact_head(mut l)
+    }
     list_val_recompute_cost(mut l)
     .Some(move out)
 }
 
 fn list_val_pop_back(mut l: ListVal) -> Option<Vec<u8>> {
-    let .Some(word) = list_ring_pop_back(mut l) else { return .None }
-    let off = pair_off(word)
-    let len = pair_len(word)
-    let out = l.data[off..off + len].to_vec()
-    l.live_bytes -= len
-    list_val_maybe_compact(mut l)
+    if l.count == 0 { return .None }
+    let bi = l.blocks.len() - 1
+    let end = l.blocks[bi].data.len()
+    let (pstart, plen, rec_start) = list_decode_bwd(l.blocks[bi].data, end)
+    let out = l.blocks[bi].data[pstart..pstart + plen].to_vec()
+    l.blocks[bi].data.truncate(rec_start)
+    l.blocks[bi].n = (l.blocks[bi].n.to_u64() - 1).to_u32()
+    l.count -= 1
+    l.live_bytes -= plen
+    if l.blocks[bi].n == 0u32 {
+        l.blocks.truncate(l.blocks.len() - 1)
+        if l.head >= l.blocks.len() {
+            l.blocks = []
+            l.head = 0
+        }
+    }
     list_val_recompute_cost(mut l)
     .Some(move out)
 }
 
 fn list_val_get(l: ListVal, idx: u64) -> Option<[u8]> from { l } {
-    let .Some(w) = list_ring_get(l, idx) else { return .None }
-    let off = pair_off(w)
-    let len = pair_len(w)
-    .Some(l.data[off..off + len])
+    if idx >= l.count { return .None }
+    let (bi, local) = list_find_block(l, idx)
+    let pos = l.blocks[bi].start.to_u64()
+    for i in 0..l.blocks[bi].n.to_u64() {
+        let (pstart, plen, next) = list_decode_fwd(l.blocks[bi].data, pos)
+        if i == local {
+            return .Some(l.blocks[bi].data[pstart..pstart + plen])
+        }
+        pos = next
+    }
+    .None
 }
 
 fn list_val_set(mut l: ListVal, idx: u64, elem: [u8]) -> bool fails { OutOfMemory } {
-    if idx >= l.len { return false }
-    let .Some(old_w) = list_ring_get(l, idx) else { return false }
-    list_val_ensure_arena(mut l, elem.len())?
-    let new_off = l.data.len()
-    l.data.push_bytes(elem)
-    l.live_bytes = l.live_bytes - pair_len(old_w) + elem.len()
-    list_ring_set(mut l, idx, pack_u32_pair(new_off, elem.len()))
-    list_val_maybe_compact(mut l)
-    list_val_recompute_cost(mut l)
-    true
+    if idx >= l.count { return false }
+    let (bi, local) = list_find_block(l, idx)
+    let pos = l.blocks[bi].start.to_u64()
+    let n = l.blocks[bi].n.to_u64()
+    for i in 0..n {
+        let (pstart, plen, next) = list_decode_fwd(l.blocks[bi].data, pos)
+        if i == local {
+            if elem.len() == plen {
+                if plen > 0 {
+                    std.Vec.copy_from_slice(mut l.blocks[bi].data, pstart, elem, 0, plen)
+                }
+                return true
+            }
+            if elem.len() > plen && !list_val_can_fit_arena(l, elem.len() - plen) {
+                fail OutOfMemory {}
+            }
+            let ndata: Vec<u8> = Vec.with_capacity_u8((l.blocks[bi].data.len() - l.blocks[bi].start.to_u64()) + list_rec_size(elem.len()))
+            let rpos = l.blocks[bi].start.to_u64()
+            for j in 0..n {
+                let (ps, pl, nx) = list_decode_fwd(l.blocks[bi].data, rpos)
+                if j == local {
+                    list_push_rec_back(mut ndata, elem)
+                } else {
+                    list_push_rec_back(mut ndata, l.blocks[bi].data[ps..ps + pl])
+                }
+                rpos = nx
+            }
+            l.blocks[bi].data = move ndata
+            l.blocks[bi].start = 0u32
+            l.live_bytes = l.live_bytes - plen + elem.len()
+            list_val_recompute_cost(mut l)
+            return true
+        }
+        pos = next
+    }
+    false
 }
 
 fn list_val_trim(mut l: ListVal, start: u64, stop_excl: u64) {
-    if start == 0 && stop_excl == l.len { return }
-    let keep = stop_excl - start
-    for _ in 0..start {
-        if list_ring_pop_front(mut l) is .Some(w) {
-            l.live_bytes -= pair_len(w)
+    if start == 0 && stop_excl == l.count { return }
+    let keep = if stop_excl > start { stop_excl - start } else { 0 }
+    if keep == 0 {
+        list_val_reset(mut l)
+        return
+    }
+    // Drop whole front blocks first.
+    let drop_front = start
+    while drop_front > 0 && l.head < l.blocks.len() {
+        let bn = l.blocks[l.head].n.to_u64()
+        if drop_front >= bn {
+            let pos = l.blocks[l.head].start.to_u64()
+            for _ in 0..bn {
+                let (_, plen, next) = list_decode_fwd(l.blocks[l.head].data, pos)
+                l.live_bytes -= plen
+                pos = next
+            }
+            l.blocks[l.head].data = []
+            l.head += 1
+            l.count -= bn
+            drop_front -= bn
+        } else {
+            let _ = list_val_pop_front(mut l)
+            drop_front -= 1
         }
     }
-    let drop_back = if l.len > keep { l.len - keep } else { 0 }
-    for _ in 0..drop_back {
-        if list_ring_pop_back(mut l) is .Some(w) {
-            l.live_bytes -= pair_len(w)
+    list_compact_head(mut l)
+    let drop_back = if l.count > keep { l.count - keep } else { 0 }
+    while drop_back > 0 && l.blocks.len() > l.head {
+        let bi = l.blocks.len() - 1
+        let bn = l.blocks[bi].n.to_u64()
+        if drop_back >= bn {
+            let pos = l.blocks[bi].start.to_u64()
+            for _ in 0..bn {
+                let (_, plen, next) = list_decode_fwd(l.blocks[bi].data, pos)
+                l.live_bytes -= plen
+                pos = next
+            }
+            l.blocks.truncate(l.blocks.len() - 1)
+            l.count -= bn
+            drop_back -= bn
+        } else {
+            let _ = list_val_pop_back(mut l)
+            drop_back -= 1
         }
     }
-    list_val_maybe_compact(mut l)
     list_val_recompute_cost(mut l)
 }
 
 fn list_val_rem(mut l: ListVal, count: i64, target: [u8]) -> u64 {
     let removed: u64 = 0
     let tlen = target.len()
-    let n = l.len
+    let total = l.count
+    if total == 0 { return 0 }
     if count >= 0 {
-        let limit: u64 = if count == 0 { n } else { count.to_u64() }
-        let kept: Vec<u64> = Vec.with_capacity(n)
-        for i in 0..n {
-            if list_ring_get(l, i) is .Some(w) {
-                let off = pair_off(w)
-                let len = pair_len(w)
-                if removed < limit && len == tlen && std.bytes.eq(l.data[off..off + len], target) {
-                    l.live_bytes -= len
+        let limit: u64 = if count == 0 { total } else { count.to_u64() }
+        let nblocks: Vec<ListBlock> = []
+        let next_first: i64 = 0
+        for bi in l.head..l.blocks.len() {
+            let blk = std.mem.replace(mut l.blocks[bi], ListBlock {})
+            let bn = blk.n.to_u64()
+            let ndata: Vec<u8> = Vec.with_capacity_u8(blk.data.len() - blk.start.to_u64())
+            let kept_n: u64 = 0
+            let pos = blk.start.to_u64()
+            for _ in 0..bn {
+                let (ps, pl, nx) = list_decode_fwd(blk.data, pos)
+                if removed < limit && pl == tlen && std.bytes.eq(blk.data[ps..ps + pl], target) {
+                    l.live_bytes -= pl
                     removed += 1
                 } else {
-                    kept.push(w)
+                    list_push_rec_back(mut ndata, blk.data[ps..ps + pl])
+                    kept_n += 1
                 }
+                pos = nx
+            }
+            if kept_n > 0 {
+                nblocks.push(ListBlock { data: move ndata, start: 0u32, n: kept_n.to_u32(), first: next_first })
+                next_first += kept_n.to_i64()
             }
         }
-        if removed > 0 {
-            let cap = list_next_pow2(kept.len())
-            let nitems: Vec<u64> = if cap == 0 { [] } else { Vec.filled(cap, 0u64) }
-            for i in 0..kept.len() {
-                nitems[i] = kept[i]
-            }
-            l.items = move nitems
-            l.head = 0
-            l.len = kept.len()
-        }
+        l.blocks = move nblocks
+        l.head = 0
+        l.count -= removed
     } else {
         let limit: u64 = abs_i64_to_u64(count)
-        let kept_rev: Vec<u64> = Vec.with_capacity(n)
-        let i = n
-        while i > 0 {
-            i -= 1
-            if list_ring_get(l, i) is .Some(w) {
-                let off = pair_off(w)
-                let len = pair_len(w)
-                if removed < limit && len == tlen && std.bytes.eq(l.data[off..off + len], target) {
-                    l.live_bytes -= len
+        let active = l.blocks.len() - l.head
+        let rev_blocks: Vec<ListBlock> = Vec.with_capacity(active)
+        let bi = l.blocks.len()
+        while bi > l.head {
+            bi -= 1
+            let blk = std.mem.replace(mut l.blocks[bi], ListBlock {})
+            let bn = blk.n.to_u64()
+            let kept_rev: Vec<u64> = Vec.with_capacity(bn)
+            let end = blk.data.len()
+            for _ in 0..bn {
+                let (ps, pl, rec_start) = list_decode_bwd(blk.data, end)
+                if removed < limit && pl == tlen && std.bytes.eq(blk.data[ps..ps + pl], target) {
+                    l.live_bytes -= pl
                     removed += 1
                 } else {
-                    kept_rev.push(w)
+                    kept_rev.push((ps << 32) | pl)
                 }
+                end = rec_start
+            }
+            let kn = kept_rev.len()
+            if kn > 0 {
+                let ndata: Vec<u8> = Vec.with_capacity_u8(blk.data.len() - blk.start.to_u64())
+                let j = kn
+                while j > 0 {
+                    j -= 1
+                    let w = kept_rev[j]
+                    let ps = w >> 32
+                    let pl = w & 0xffffffffu64
+                    list_push_rec_back(mut ndata, blk.data[ps..ps + pl])
+                }
+                rev_blocks.push(ListBlock { data: move ndata, start: 0u32, n: kn.to_u32(), first: 0 })
             }
         }
-        if removed > 0 {
-            let klen = kept_rev.len()
-            let cap = list_next_pow2(klen)
-            let nitems: Vec<u64> = if cap == 0 { [] } else { Vec.filled(cap, 0u64) }
-            for j in 0..klen {
-                nitems[j] = kept_rev[klen - 1 - j]
-            }
-            l.items = move nitems
-            l.head = 0
-            l.len = klen
+        let nblocks: Vec<ListBlock> = Vec.with_capacity(rev_blocks.len())
+        let next_first: i64 = 0
+        let k = rev_blocks.len()
+        while k > 0 {
+            k -= 1
+            let blk = std.mem.replace(mut rev_blocks[k], ListBlock {})
+            let bn = blk.n.to_i64()
+            blk.first = next_first
+            next_first += bn
+            nblocks.push(move blk)
         }
+        l.blocks = move nblocks
+        l.head = 0
+        l.count -= removed
     }
-    if removed > 0 {
-        list_val_maybe_compact(mut l)
-        list_val_recompute_cost(mut l)
-    }
+    list_val_recompute_cost(mut l)
     removed
 }
 
-// Compact set (IntSet and general byte set)
+priv fn list_val_insert(mut l: ListVal, pivot: [u8], elem: [u8], before: bool) -> i64 fails { OutOfMemory } {
+    if !list_val_can_fit_arena(l, elem.len()) { fail OutOfMemory {} }
+    for bi in l.head..l.blocks.len() {
+        let pos = l.blocks[bi].start.to_u64()
+        let bn = l.blocks[bi].n.to_u64()
+        for local in 0..bn {
+            let (ps, pl, nx) = list_decode_fwd(l.blocks[bi].data, pos)
+            if pl == pivot.len() && std.bytes.eq(l.blocks[bi].data[ps..ps + pl], pivot) {
+                let ndata: Vec<u8> = Vec.with_capacity_u8((l.blocks[bi].data.len() - l.blocks[bi].start.to_u64()) + list_rec_size(elem.len()))
+                let rpos = l.blocks[bi].start.to_u64()
+                for j in 0..bn {
+                    let (rps, rpl, rnx) = list_decode_fwd(l.blocks[bi].data, rpos)
+                    let cur = l.blocks[bi].data[rps..rps + rpl]
+                    if j == local {
+                        if before {
+                            list_push_rec_back(mut ndata, elem)
+                            list_push_rec_back(mut ndata, cur)
+                        } else {
+                            list_push_rec_back(mut ndata, cur)
+                            list_push_rec_back(mut ndata, elem)
+                        }
+                    } else {
+                        list_push_rec_back(mut ndata, cur)
+                    }
+                    rpos = rnx
+                }
+                l.blocks[bi].data = move ndata
+                l.blocks[bi].start = 0u32
+                l.blocks[bi].n = (bn + 1).to_u32()
+                for k in bi + 1..l.blocks.len() {
+                    l.blocks[k].first += 1
+                }
+                let new_n = bn + 1
+                if l.blocks[bi].data.len() > LIST_BLOCK_TARGET * 2 && new_n > 1 {
+                    let left_n = new_n / 2
+                    let right_n = new_n - left_n
+                    let left_data: Vec<u8> = Vec.with_capacity_u8(l.blocks[bi].data.len() / 2 + 16)
+                    let right_data: Vec<u8> = Vec.with_capacity_u8(l.blocks[bi].data.len() / 2 + 16)
+                    let spos: u64 = 0
+                    for si in 0..new_n {
+                        let (sps, spl, snx) = list_decode_fwd(l.blocks[bi].data, spos)
+                        let sitem = l.blocks[bi].data[sps..sps + spl]
+                        if si < left_n {
+                            list_push_rec_back(mut left_data, sitem)
+                        } else {
+                            list_push_rec_back(mut right_data, sitem)
+                        }
+                        spos = snx
+                    }
+                    let right_first = l.blocks[bi].first + left_n.to_i64()
+                    l.blocks[bi].data = move left_data
+                    l.blocks[bi].n = left_n.to_u32()
+                    let new_len = l.blocks.len()
+                    l.blocks.push(ListBlock { data: [], start: 0u32, n: 0u32, first: 0 })
+                    let mv = new_len
+                    while mv > bi + 1 {
+                        let prev = std.mem.replace(mut l.blocks[mv - 1], ListBlock { data: [], start: 0u32, n: 0u32, first: 0 })
+                        l.blocks[mv] = move prev
+                        mv -= 1
+                    }
+                    l.blocks[bi + 1] = ListBlock { data: move right_data, start: 0u32, n: right_n.to_u32(), first: right_first }
+                }
+                l.count += 1
+                l.live_bytes += elem.len()
+                list_val_recompute_cost(mut l)
+                return l.count.to_i64()
+            }
+            pos = nx
+        }
+    }
+    -1
+}
+
+priv fn list_promote_from_packed(packed: [u8]) -> ListVal fails { OutOfMemory } {
+    let l = ListVal {}
+    let count = list_packed_count(packed)
+    let pos: u64 = 2
+    for _ in 0..count {
+        let len = std.bytes.load_u16_le(packed, pos).to_u64()
+        let start = pos + 2
+        let next = start + len
+        list_val_push_back(mut l, packed[start..next])?
+        pos = next
+    }
+    l
+}
+
+priv fn list_can_demote(l: ListVal) -> bool {
+    if l.count == 0 || l.count > LIST_DEMOTE_ITEMS { return false }
+    let projected: u64 = 2
+    for bi in l.head..l.blocks.len() {
+        let pos = l.blocks[bi].start.to_u64()
+        for _ in 0..l.blocks[bi].n.to_u64() {
+            let (_, pl, nx) = list_decode_fwd(l.blocks[bi].data, pos)
+            if pl > 65535 { return false }
+            projected += 2 + pl
+            if projected > LIST_DEMOTE_BYTES { return false }
+            pos = nx
+        }
+    }
+    true
+}
+
+priv fn list_packed_insert_into(bytes: [u8], pivot: [u8], elem: [u8], before: bool, mut out: Vec<u8>) -> i64 {
+    let count = list_packed_count(bytes)
+    let inserted = false
+    out.clear()
+    vec_push_u16_le(mut out, 0u16)
+    let pos: u64 = 2
+    for _ in 0..count {
+        let len = std.bytes.load_u16_le(bytes, pos).to_u64()
+        let start = pos + 2
+        let next = start + len
+        let cur = bytes[start..next]
+        if !inserted && len == pivot.len() && std.bytes.eq(cur, pivot) {
+            if before {
+                vec_push_u16_le(mut out, elem.len().to_u16())
+                out.push_bytes(elem)
+                vec_push_u16_le(mut out, len.to_u16())
+                out.push_bytes(cur)
+            } else {
+                vec_push_u16_le(mut out, len.to_u16())
+                out.push_bytes(cur)
+                vec_push_u16_le(mut out, elem.len().to_u16())
+                out.push_bytes(elem)
+            }
+            inserted = true
+        } else {
+            vec_push_u16_le(mut out, len.to_u16())
+            out.push_bytes(cur)
+        }
+        pos = next
+    }
+    if !inserted { return -1 }
+    let new_count = count + 1
+    vec_put_u16_le(mut out, 0, new_count.to_u16())
+    new_count.to_i64()
+}
+
+priv fn list_packed_can_insert(bytes: [u8], elem: [u8]) -> bool {
+    list_packed_can_push(bytes, elem)
+}
+
+priv fn list_demote_into(l: ListVal, mut out: Vec<u8>) {
+    out.clear()
+    vec_push_u16_le(mut out, l.count.to_u16())
+    for bi in l.head..l.blocks.len() {
+        let pos = l.blocks[bi].start.to_u64()
+        for _ in 0..l.blocks[bi].n.to_u64() {
+            let (ps, pl, nx) = list_decode_fwd(l.blocks[bi].data, pos)
+            vec_push_u16_le(mut out, pl.to_u16())
+            out.push_bytes(l.blocks[bi].data[ps..ps + pl])
+            pos = nx
+        }
+    }
+}
+
+// Compact set (adaptive IntSet i16/i32/i64 and SIMD u8x32 SwissTable byte set)
 
 @derive(Copy)
 struct SetEntry {
@@ -699,7 +1425,9 @@ struct SetEntry {
 
 struct SetVal {
     is_intset: bool = true,
-    ints: Vec<i64> = [],
+    int_width: u8 = 2u8,
+    int_len: u64 = 0,
+    int_data: Vec<u8> = [],
     data: Vec<u8> = [],
     live_bytes: u64 = 0,
     members: Vec<SetEntry> = [],
@@ -708,9 +1436,107 @@ struct SetVal {
     byte_cost: u64 = 0,
 }
 
+@inline
+priv fn int_min_width(v: i64) -> u8 {
+    if v >= -32768 && v <= 32767 { 2u8 }
+    else if v >= -2147483648 && v <= 2147483647 { 4u8 }
+    else { 8u8 }
+}
+
+@inline
+priv fn intset_get(s: SetVal, idx: u64) -> i64 {
+    if s.int_width == 2u8 {
+        let u = std.bytes.load_u16_le(s.int_data, idx * 2).to_i64()
+        (u ^ 0x8000) - 0x8000
+    } else if s.int_width == 4u8 {
+        let u = std.bytes.load_u32_le(s.int_data, idx * 4).to_i64()
+        (u ^ 0x80000000) - 0x80000000
+    } else {
+        std.bytes.load_u64_le(s.int_data, idx * 8).to_i64()
+    }
+}
+
+@inline
+priv fn intset_put_at(mut data: Vec<u8>, idx: u64, width: u8, v: i64) {
+    let off = idx * width.to_u64()
+    if width == 2u8 {
+        vec_put_u16_le(mut data, off, (v.to_u64() & 0xffffu64).to_u16())
+    } else if width == 4u8 {
+        vec_put_u32_le(mut data, off, (v.to_u64() & 0xffffffffu64).to_u32())
+    } else {
+        vec_put_u64_le(mut data, off, v.to_u64())
+    }
+}
+
+@inline
+priv fn intset_push_raw(mut data: Vec<u8>, width: u8, v: i64) {
+    if width == 2u8 {
+        vec_push_u16_le(mut data, (v.to_u64() & 0xffffu64).to_u16())
+    } else if width == 4u8 {
+        vec_push_u32_le(mut data, (v.to_u64() & 0xffffffffu64).to_u32())
+    } else {
+        vec_push_u64_le(mut data, v.to_u64())
+    }
+}
+
+priv fn intset_upgrade(mut s: SetVal, new_width: u8) {
+    let ndata: Vec<u8> = Vec.with_capacity_u8(s.int_len * new_width.to_u64())
+    for i in 0..s.int_len {
+        intset_push_raw(mut ndata, new_width, intset_get(s, i))
+    }
+    s.int_data = move ndata
+    s.int_width = new_width
+}
+
+priv fn intset_insert_at(mut s: SetVal, pos: u64, v: i64) {
+    let w = s.int_width.to_u64()
+    let old_bytes = s.int_len * w
+    let insert_off = pos * w
+    let new_bytes = old_bytes + w
+    if w == 2u64 {
+        vec_push_u16_le(mut s.int_data, 0u16)
+    } else if w == 4u64 {
+        vec_push_u32_le(mut s.int_data, 0u32)
+    } else {
+        vec_push_u64_le(mut s.int_data, 0u64)
+    }
+    let j = old_bytes
+    while j >= insert_off + 8 {
+        j -= 8
+        vec_put_u64_le(mut s.int_data, j + w, std.bytes.load_u64_le(s.int_data, j))
+    }
+    while j > insert_off {
+        j -= 1
+        s.int_data[j + w] = s.int_data[j]
+    }
+    if new_bytes == s.int_data.len() {
+        intset_put_at(mut s.int_data, pos, s.int_width, v)
+    }
+    s.int_len += 1
+}
+
+priv fn intset_remove_at(mut s: SetVal, pos: u64) {
+    let w = s.int_width.to_u64()
+    let old_bytes = s.int_len * w
+    let rem_off = pos * w
+    let j = rem_off
+    while j + w + 8 <= old_bytes {
+        vec_put_u64_le(mut s.int_data, j, std.bytes.load_u64_le(s.int_data, j + w))
+        j += 8
+    }
+    while j + w < old_bytes {
+        s.int_data[j] = s.int_data[j + w]
+        j += 1
+    }
+    s.int_data.truncate(old_bytes - w)
+    s.int_len -= 1
+}
+
 priv fn set_val_reset(mut s: SetVal) {
     s.is_intset = true
-    s.ints = []
+    s.int_width = 2u8
+    s.int_len = 0
+    s.int_data = []
     s.data = []
     s.live_bytes = 0
     s.members = []
@@ -721,20 +1547,24 @@ priv fn set_val_reset(mut s: SetVal) {
 
 priv fn set_val_recompute_cost(mut s: SetVal) {
     if s.is_intset {
-        s.byte_cost = COLL_OVERHEAD + s.ints.len() * 8
+        s.byte_cost = COLL_OVERHEAD + s.int_data.len()
     } else {
         s.byte_cost = COLL_OVERHEAD + s.live_bytes + s.members.len() * 12
     }
 }
 
+fn set_val_allocated_bytes(s: SetVal) -> u64 {
+    s.int_data.cap() + s.data.cap() + s.members.cap() * 12 + s.ctrl.cap() + s.slots.cap() * 4
+}
+
 fn set_val_len(s: SetVal) -> u64 {
-    if s.is_intset { s.ints.len() } else { s.members.len() }
+    if s.is_intset { s.int_len } else { s.members.len() }
 }
 
 priv fn intset_str_bytes(s: SetVal) -> u64 {
     let total: u64 = 0
-    for v in s.ints {
-        total += i64_decimal_len(v)
+    for i in 0..s.int_len {
+        total += i64_decimal_len(intset_get(s, i))
     }
     total
 }
@@ -749,12 +1579,12 @@ fn set_val_can_fit_arena(s: SetVal, add_bytes: u64, promoting: bool) -> bool {
     }
 }
 
-priv fn intset_bsearch(ints: [i64], target: i64) -> (bool, u64) {
+priv fn intset_bsearch(s: SetVal, target: i64) -> (bool, u64) {
     let lo: u64 = 0
-    let hi = ints.len()
+    let hi = s.int_len
     while lo < hi {
         let mid = lo + (hi - lo) / 2
-        let v = ints[mid]
+        let v = intset_get(s, mid)
         if v == target { return (true, mid) }
         if v < target { lo = mid + 1 } else { hi = mid }
     }
@@ -763,76 +1593,129 @@ priv fn intset_bsearch(ints: [i64], target: i64) -> (bool, u64) {
 
 @overflow(wrap)
 priv fn set_val_rehash(mut s: SetVal, new_cap: u64) {
-    let cap: u64 = if new_cap < 16 { 16 } else { new_cap }
-    let ctrl: Vec<u8> = Vec.filled(cap, CTRL_EMPTY)
+    let cap: u64 = if new_cap < 32 { 32 } else { new_cap }
+    let ctrl: Vec<u8> = Vec.filled(cap + 32, CTRL_EMPTY)
     let slots: Vec<u32> = Vec.filled(cap, 0u32)
     let mask = cap - 1
+    let empty_vec = std.simd.u8x32.splat(CTRL_EMPTY)
     for i in 0..s.members.len() {
         let h32 = s.members[i].h32.to_u64()
         let tag = ctrl_tag(h32)
         let pos = h32 & mask
-        while ctrl[pos] != CTRL_EMPTY {
-            pos = (pos + 1) & mask
+        let slot = pos
+        while true {
+            let group = std.simd.u8x32.load_slice(ctrl, pos)
+            let empties = std.simd.boolx32.bitmask(group == empty_vec)
+            if empties != 0u32 {
+                let bit = std.u32.trailing_zeros(empties).to_u64()
+                slot = (pos + bit) & mask
+                break
+            }
+            pos = (pos + 32) & mask
         }
-        ctrl[pos] = tag
-        slots[pos] = i.to_u32()
+        coll_set_ctrl(mut ctrl, cap, slot, tag)
+        slots[slot] = i.to_u32()
     }
     s.ctrl = move ctrl
     s.slots = move slots
 }
 
 priv fn set_val_ensure_cap(mut s: SetVal) {
-    let cap = s.ctrl.len()
+    let cap = coll_table_cap(s.ctrl)
     if cap == 0 {
-        set_val_rehash(mut s, 16)
+        set_val_rehash(mut s, 32)
     } else if (s.members.len() + 1) * 4 > cap * 3 {
         set_val_rehash(mut s, cap * 2)
     }
 }
 
 @overflow(wrap)
+priv fn set_val_insert_slot(mut s: SetVal, idx: u64, h32: u64) {
+    let cap = coll_table_cap(s.ctrl)
+    let mask = cap - 1
+    let tag = ctrl_tag(h32)
+    let empty_vec = std.simd.u8x32.splat(CTRL_EMPTY)
+    let pos = h32 & mask
+    let slot = pos
+    while true {
+        let group = std.simd.u8x32.load_slice(s.ctrl, pos)
+        let empties = std.simd.boolx32.bitmask(group == empty_vec)
+        if empties != 0u32 {
+            let bit = std.u32.trailing_zeros(empties).to_u64()
+            slot = (pos + bit) & mask
+            break
+        }
+        pos = (pos + 32) & mask
+    }
+    coll_set_ctrl(mut s.ctrl, cap, slot, tag)
+    s.slots[slot] = idx.to_u32()
+}
+
+@overflow(wrap)
 priv fn set_val_find_bytes(s: SetVal, member: [u8], h32: u64) -> Option<(u64, u64)> {
-    let cap = s.ctrl.len()
+    let cap = coll_table_cap(s.ctrl)
     if cap == 0 { return .None }
     let mask = cap - 1
     let tag = ctrl_tag(h32)
+    let tag_vec = std.simd.u8x32.splat(tag)
+    let empty_vec = std.simd.u8x32.splat(CTRL_EMPTY)
     let pos = h32 & mask
-    while true {
-        let c = s.ctrl[pos]
-        if c == CTRL_EMPTY { return .None }
-        if c == tag {
-            let idx = s.slots[pos].to_u64()
+    let scanned: u64 = 0
+    while scanned < cap {
+        let group = std.simd.u8x32.load_slice(s.ctrl, pos)
+        let matches = std.simd.boolx32.bitmask(group == tag_vec)
+        while matches != 0u32 {
+            let bit = std.u32.trailing_zeros(matches).to_u64()
+            let slot = (pos + bit) & mask
+            let idx = s.slots[slot].to_u64()
             let me = s.members[idx]
             if me.h32.to_u64() == h32 && me.len.to_u64() == member.len() {
                 let off = me.off.to_u64()
                 if std.bytes.eq(s.data[off..off + me.len.to_u64()], member) {
-                    return .Some((idx, pos))
+                    return .Some((idx, slot))
                 }
             }
+            matches = matches & (matches - 1u32)
         }
-        pos = (pos + 1) & mask
+        if std.simd.boolx32.bitmask(group == empty_vec) != 0u32 {
+            return .None
+        }
+        pos = (pos + 32) & mask
+        scanned += 32
     }
     .None
 }
 
 @overflow(wrap)
 priv fn set_val_find_slot_by_idx(s: SetVal, entry_idx: u64, h32: u64) -> u64 {
-    let mask = s.ctrl.len() - 1
+    let cap = coll_table_cap(s.ctrl)
+    let mask = cap - 1
     let tag = ctrl_tag(h32)
     let target = entry_idx.to_u32()
+    let tag_vec = std.simd.u8x32.splat(tag)
     let pos = h32 & mask
-    while true {
-        if s.ctrl[pos] == tag && s.slots[pos] == target {
-            return pos
+    let scanned: u64 = 0
+    while scanned < cap {
+        let group = std.simd.u8x32.load_slice(s.ctrl, pos)
+        let matches = std.simd.boolx32.bitmask(group == tag_vec)
+        while matches != 0u32 {
+            let bit = std.u32.trailing_zeros(matches).to_u64()
+            let slot = (pos + bit) & mask
+            if s.slots[slot] == target {
+                return slot
+            }
+            matches = matches & (matches - 1u32)
         }
-        pos = (pos + 1) & mask
+        pos = (pos + 32) & mask
+        scanned += 32
     }
     pos
 }
 
 @overflow(wrap)
 priv fn set_val_delete_slot(mut s: SetVal, slot: u64) {
-    let mask = s.ctrl.len() - 1
+    let cap = coll_table_cap(s.ctrl)
+    let mask = cap - 1
     let hole = slot
     let scan = (hole + 1) & mask
     while s.ctrl[scan] != CTRL_EMPTY {
@@ -841,13 +1724,13 @@ priv fn set_val_delete_slot(mut s: SetVal, slot: u64) {
         let dist_scan = (scan - home) & mask
         let dist_hole = (scan - hole) & mask
         if dist_scan >= dist_hole {
-            s.ctrl[hole] = s.ctrl[scan]
+            coll_set_ctrl(mut s.ctrl, cap, hole, s.ctrl[scan])
             s.slots[hole] = s.slots[scan]
             hole = scan
         }
         scan = (scan + 1) & mask
     }
-    s.ctrl[hole] = CTRL_EMPTY
+    coll_set_ctrl(mut s.ctrl, cap, hole, CTRL_EMPTY)
 }
 
 priv fn set_val_compact_now(mut s: SetVal) {
@@ -884,34 +1767,76 @@ priv fn set_val_insert_bytes_raw(mut s: SetVal, sip_key: std.crypto.SipKey, memb
     s.data.push_bytes(member)
     let idx = s.members.len()
     s.members.push(SetEntry { off, len: member.len().to_u32(), h32: h32.to_u32() })
-    let mask = s.ctrl.len() - 1
-    let tag = ctrl_tag(h32)
-    let pos = h32 & mask
-    while s.ctrl[pos] != CTRL_EMPTY {
-        pos = (pos + 1) & mask
-    }
-    s.ctrl[pos] = tag
-    s.slots[pos] = idx.to_u32()
+    set_val_insert_slot(mut s, idx, h32)
     s.live_bytes += member.len()
     true
 }
 
 priv fn set_val_promote(mut s: SetVal, sip_key: std.crypto.SipKey) fails { OutOfMemory } {
     if !s.is_intset { return }
-    let old_ints = std.mem.replace(mut s.ints, [])
+    let old_data = std.mem.replace(mut s.int_data, [])
+    let old_len = s.int_len
+    let old_width = s.int_width
     s.is_intset = false
+    s.int_len = 0
+    s.int_width = 2u8
     let fmt = std.bytes.Bytes.with_capacity(24)
-    for v in old_ints {
+    for i in 0..old_len {
+        let v: i64 = if old_width == 2u8 {
+            let u = std.bytes.load_u16_le(old_data, i * 2)
+            if (u & 0x8000u16) != 0u16 { u.to_i64() - 65536 } else { u.to_i64() }
+        } else if old_width == 4u8 {
+            let u = std.bytes.load_u32_le(old_data, i * 4)
+            if (u & 0x80000000u32) != 0u32 { u.to_i64() - 4294967296 } else { u.to_i64() }
+        } else {
+            std.bytes.load_u64_le(old_data, i * 8).to_i64()
+        }
         fmt.clear()
         fmt.push_i64(v)
         let _ = set_val_insert_bytes_raw(mut s, sip_key, fmt)?
     }
 }
 
+priv fn set_val_maybe_demote(mut s: SetVal) {
+    if s.is_intset || s.members.is_empty() || s.members.len() > INTSET_DEMOTE_ITEMS { return }
+    let parsed: Vec<i64> = Vec.with_capacity(s.members.len())
+    let max_w: u8 = 2u8
+    for me in s.members {
+        let off = me.off.to_u64()
+        let len = me.len.to_u64()
+        let v = try { integer(s.data[off..off + len])? } catch { InvalidInteger {} => return }
+        let w = int_min_width(v)
+        if w > max_w { max_w = w }
+        parsed.push(v)
+    }
+    for i in 1..parsed.len() {
+        let key = parsed[i]
+        let j = i
+        while j > 0 && parsed[j - 1] > key {
+            parsed[j] = parsed[j - 1]
+            j -= 1
+        }
+        parsed[j] = key
+    }
+    let ndata: Vec<u8> = Vec.with_capacity_u8(parsed.len() * max_w.to_u64())
+    for v in parsed {
+        intset_push_raw(mut ndata, max_w, v)
+    }
+    s.data = []
+    s.live_bytes = 0
+    s.members = []
+    s.ctrl = []
+    s.slots = []
+    s.is_intset = true
+    s.int_width = max_w
+    s.int_len = parsed.len()
+    s.int_data = move ndata
+}
+
 fn set_val_contains(s: SetVal, sip_key: std.crypto.SipKey, member: [u8]) -> bool {
     if s.is_intset {
         let parsed = try { integer(member)? } catch { InvalidInteger {} => return false }
-        let (found, _) = intset_bsearch(s.ints, parsed)
+        let (found, _) = intset_bsearch(s, parsed)
         found
     } else {
         let h32 = hash_key(sip_key, member)
@@ -928,14 +1853,14 @@ fn set_val_add(mut s: SetVal, sip_key: std.crypto.SipKey, member: [u8]) -> bool 
             InvalidInteger {} => .None,
         }
         if parsed_ok is .Some(v) {
-            let (found, pos) = intset_bsearch(s.ints, v)
+            let (found, pos) = intset_bsearch(s, v)
             if found { return false }
-            if s.ints.len() < INTSET_MAX_ITEMS {
-                try {
-                    s.ints.insert(pos, v)?
-                } catch {
-                    std.NotFound {} => s.ints.push(v),
+            if s.int_len < INTSET_MAX_ITEMS {
+                let need_w = int_min_width(v)
+                if need_w > s.int_width {
+                    intset_upgrade(mut s, need_w)
                 }
+                intset_insert_at(mut s, pos, v)
                 set_val_recompute_cost(mut s)
                 return true
             }
@@ -950,9 +1875,9 @@ fn set_val_add(mut s: SetVal, sip_key: std.crypto.SipKey, member: [u8]) -> bool 
 fn set_val_remove(mut s: SetVal, sip_key: std.crypto.SipKey, member: [u8]) -> bool {
     if s.is_intset {
         let parsed = try { integer(member)? } catch { InvalidInteger {} => return false }
-        let (found, pos) = intset_bsearch(s.ints, parsed)
+        let (found, pos) = intset_bsearch(s, parsed)
         if !found { return false }
-        let _ = try { s.ints.remove(pos)? } catch { std.NotFound {} => 0 }
+        intset_remove_at(mut s, pos)
         set_val_recompute_cost(mut s)
         return true
     }
@@ -969,7 +1894,10 @@ fn set_val_remove(mut s: SetVal, sip_key: std.crypto.SipKey, member: [u8]) -> bo
         s.slots[mslot] = idx.to_u32()
     }
     s.members.truncate(last)
-    set_val_maybe_compact(mut s)
+    set_val_maybe_demote(mut s)
+    if !s.is_intset {
+        set_val_maybe_compact(mut s)
+    }
     set_val_recompute_cost(mut s)
     true
 }
@@ -977,7 +1905,7 @@ fn set_val_remove(mut s: SetVal, sip_key: std.crypto.SipKey, member: [u8]) -> bo
 fn set_val_member_at(s: SetVal, idx: u64, mut buf: std.bytes.Bytes) -> [u8] from { s, buf } {
     if s.is_intset {
         buf.clear()
-        buf.push_i64(s.ints[idx])
+        buf.push_i64(intset_get(s, idx))
         buf
     } else {
         let me = s.members[idx]
@@ -986,7 +1914,7 @@ fn set_val_member_at(s: SetVal, idx: u64, mut buf: std.bytes.Bytes) -> [u8] from
     }
 }
 
-// Compact sorted set (hash index and 2-level chunked B-tree)
+// Sorted set (SIMD u8x32 SwissTable + small sorted Vec + true B+ tree with ZChild.count)
 
 @derive(Copy)
 struct ZMember {
@@ -996,14 +1924,40 @@ struct ZMember {
     score: f64,
 }
 
+@derive(Copy)
+priv struct ZChild {
+    id: u32,
+    count: u32,
+}
+
+priv struct ZNode {
+    is_leaf: bool = true,
+    len: u32 = 0u32,
+    scores: [f64; 32] = [0.0; 32],
+    ids: [u32; 32] = [0u32; 32],
+    children: Vec<ZChild> = [],
+    prev: u32 = ZNO_NODE,
+    next: u32 = ZNO_NODE,
+}
+
 struct ZSetVal {
     data: Vec<u8> = [],
     live_bytes: u64 = 0,
     members: Vec<ZMember> = [],
     ctrl: Vec<u8> = [],
     slots: Vec<u32> = [],
-    blocks: Vec<Vec<u32>> = [],
+    small: Vec<u32> = [],
+    nodes: Vec<ZNode> = [],
+    free_nodes: Vec<u32> = [],
+    root: u32 = ZNO_NODE,
+    first_leaf: u32 = ZNO_NODE,
+    last_leaf: u32 = ZNO_NODE,
     byte_cost: u64 = 0,
+}
+
+@inline
+fn zset_val_is_tree(z: ZSetVal) -> bool {
+    z.root != ZNO_NODE
 }
 
 priv fn zset_val_reset(mut z: ZSetVal) {
@@ -1012,12 +1966,26 @@ priv fn zset_val_reset(mut z: ZSetVal) {
     z.members = []
     z.ctrl = []
     z.slots = []
-    z.blocks = []
+    z.small = []
+    z.nodes = []
+    z.free_nodes = []
+    z.root = ZNO_NODE
+    z.first_leaf = ZNO_NODE
+    z.last_leaf = ZNO_NODE
     z.byte_cost = 0
 }
 
 priv fn zset_val_recompute_cost(mut z: ZSetVal) {
-    z.byte_cost = COLL_OVERHEAD + z.live_bytes + z.members.len() * 24 + z.blocks.len() * 24
+    let tree_cost = z.nodes.len() * 128 + z.small.len() * 4
+    z.byte_cost = COLL_OVERHEAD + z.live_bytes + z.members.len() * 24 + tree_cost
+}
+
+fn zset_val_allocated_bytes(z: ZSetVal) -> u64 {
+    let total = z.data.cap() + z.members.cap() * 24 + z.ctrl.cap() + z.slots.cap() * 4 + z.small.cap() * 4 + z.nodes.cap() * std.mem.size_of<ZNode>()
+    for nd in z.nodes {
+        total += nd.children.cap() * 8
+    }
+    total
 }
 
 fn zset_val_len(z: ZSetVal) -> u64 {
@@ -1031,6 +1999,7 @@ priv fn zmember_bytes(z: ZSetVal, id: u64) -> [u8] from { z } {
     z.data[off..off + m.len.to_u64()]
 }
 
+@inline
 priv fn zcmp_key(z: ZSetVal, id: u64, score: f64, member: [u8]) -> Ordering {
     let m = z.members[id]
     if m.score < score { return .Less }
@@ -1038,78 +2007,138 @@ priv fn zcmp_key(z: ZSetVal, id: u64, score: f64, member: [u8]) -> Ordering {
     std.bytes.cmp(zmember_bytes(z, id), member)
 }
 
+@inline
+priv fn zcmp_sep(z: ZSetVal, sep_score: f64, sep_id: u32, score: f64, member: [u8]) -> Ordering {
+    if sep_score < score { return .Less }
+    if sep_score > score { return .Greater }
+    std.bytes.cmp(zmember_bytes(z, sep_id.to_u64()), member)
+}
+
 @overflow(wrap)
 priv fn zset_rehash(mut z: ZSetVal, new_cap: u64) {
-    let cap: u64 = if new_cap < 16 { 16 } else { new_cap }
-    let ctrl: Vec<u8> = Vec.filled(cap, CTRL_EMPTY)
+    let cap: u64 = if new_cap < 32 { 32 } else { new_cap }
+    let ctrl: Vec<u8> = Vec.filled(cap + 32, CTRL_EMPTY)
     let slots: Vec<u32> = Vec.filled(cap, 0u32)
     let mask = cap - 1
+    let empty_vec = std.simd.u8x32.splat(CTRL_EMPTY)
     for i in 0..z.members.len() {
         let h32 = z.members[i].h32.to_u64()
         let tag = ctrl_tag(h32)
         let pos = h32 & mask
-        while ctrl[pos] != CTRL_EMPTY {
-            pos = (pos + 1) & mask
+        let slot = pos
+        while true {
+            let group = std.simd.u8x32.load_slice(ctrl, pos)
+            let empties = std.simd.boolx32.bitmask(group == empty_vec)
+            if empties != 0u32 {
+                let bit = std.u32.trailing_zeros(empties).to_u64()
+                slot = (pos + bit) & mask
+                break
+            }
+            pos = (pos + 32) & mask
         }
-        ctrl[pos] = tag
-        slots[pos] = i.to_u32()
+        coll_set_ctrl(mut ctrl, cap, slot, tag)
+        slots[slot] = i.to_u32()
     }
     z.ctrl = move ctrl
     z.slots = move slots
 }
 
 priv fn zset_ensure_cap(mut z: ZSetVal) {
-    let cap = z.ctrl.len()
+    let cap = coll_table_cap(z.ctrl)
     if cap == 0 {
-        zset_rehash(mut z, 16)
+        zset_rehash(mut z, 32)
     } else if (z.members.len() + 1) * 4 > cap * 3 {
         zset_rehash(mut z, cap * 2)
     }
 }
 
 @overflow(wrap)
+priv fn zset_insert_slot(mut z: ZSetVal, idx: u64, h32: u64) {
+    let cap = coll_table_cap(z.ctrl)
+    let mask = cap - 1
+    let tag = ctrl_tag(h32)
+    let empty_vec = std.simd.u8x32.splat(CTRL_EMPTY)
+    let pos = h32 & mask
+    let slot = pos
+    while true {
+        let group = std.simd.u8x32.load_slice(z.ctrl, pos)
+        let empties = std.simd.boolx32.bitmask(group == empty_vec)
+        if empties != 0u32 {
+            let bit = std.u32.trailing_zeros(empties).to_u64()
+            slot = (pos + bit) & mask
+            break
+        }
+        pos = (pos + 32) & mask
+    }
+    coll_set_ctrl(mut z.ctrl, cap, slot, tag)
+    z.slots[slot] = idx.to_u32()
+}
+
+@overflow(wrap)
 priv fn zset_find_hash(z: ZSetVal, member: [u8], h32: u64) -> Option<(u64, u64)> {
-    let cap = z.ctrl.len()
+    let cap = coll_table_cap(z.ctrl)
     if cap == 0 { return .None }
     let mask = cap - 1
     let tag = ctrl_tag(h32)
+    let tag_vec = std.simd.u8x32.splat(tag)
+    let empty_vec = std.simd.u8x32.splat(CTRL_EMPTY)
     let pos = h32 & mask
-    while true {
-        let c = z.ctrl[pos]
-        if c == CTRL_EMPTY { return .None }
-        if c == tag {
-            let idx = z.slots[pos].to_u64()
+    let scanned: u64 = 0
+    while scanned < cap {
+        let group = std.simd.u8x32.load_slice(z.ctrl, pos)
+        let matches = std.simd.boolx32.bitmask(group == tag_vec)
+        while matches != 0u32 {
+            let bit = std.u32.trailing_zeros(matches).to_u64()
+            let slot = (pos + bit) & mask
+            let idx = z.slots[slot].to_u64()
             let m = z.members[idx]
             if m.h32.to_u64() == h32 && m.len.to_u64() == member.len() {
                 let off = m.off.to_u64()
                 if std.bytes.eq(z.data[off..off + m.len.to_u64()], member) {
-                    return .Some((idx, pos))
+                    return .Some((idx, slot))
                 }
             }
+            matches = matches & (matches - 1u32)
         }
-        pos = (pos + 1) & mask
+        if std.simd.boolx32.bitmask(group == empty_vec) != 0u32 {
+            return .None
+        }
+        pos = (pos + 32) & mask
+        scanned += 32
     }
     .None
 }
 
 @overflow(wrap)
 priv fn zset_find_slot_by_idx(z: ZSetVal, entry_idx: u64, h32: u64) -> u64 {
-    let mask = z.ctrl.len() - 1
+    let cap = coll_table_cap(z.ctrl)
+    let mask = cap - 1
     let tag = ctrl_tag(h32)
     let target = entry_idx.to_u32()
+    let tag_vec = std.simd.u8x32.splat(tag)
     let pos = h32 & mask
-    while true {
-        if z.ctrl[pos] == tag && z.slots[pos] == target {
-            return pos
+    let scanned: u64 = 0
+    while scanned < cap {
+        let group = std.simd.u8x32.load_slice(z.ctrl, pos)
+        let matches = std.simd.boolx32.bitmask(group == tag_vec)
+        while matches != 0u32 {
+            let bit = std.u32.trailing_zeros(matches).to_u64()
+            let slot = (pos + bit) & mask
+            if z.slots[slot] == target {
+                return slot
+            }
+            matches = matches & (matches - 1u32)
         }
-        pos = (pos + 1) & mask
+        pos = (pos + 32) & mask
+        scanned += 32
     }
     pos
 }
 
 @overflow(wrap)
 priv fn zset_delete_slot(mut z: ZSetVal, slot: u64) {
-    let mask = z.ctrl.len() - 1
+    let cap = coll_table_cap(z.ctrl)
+    let mask = cap - 1
     let hole = slot
     let scan = (hole + 1) & mask
     while z.ctrl[scan] != CTRL_EMPTY {
@@ -1118,13 +2147,13 @@ priv fn zset_delete_slot(mut z: ZSetVal, slot: u64) {
         let dist_scan = (scan - home) & mask
         let dist_hole = (scan - hole) & mask
         if dist_scan >= dist_hole {
-            z.ctrl[hole] = z.ctrl[scan]
+            coll_set_ctrl(mut z.ctrl, cap, hole, z.ctrl[scan])
             z.slots[hole] = z.slots[scan]
             hole = scan
         }
         scan = (scan + 1) & mask
     }
-    z.ctrl[hole] = CTRL_EMPTY
+    coll_set_ctrl(mut z.ctrl, cap, hole, CTRL_EMPTY)
 }
 
 priv fn zset_compact_now(mut z: ZSetVal) {
@@ -1154,15 +2183,67 @@ fn zset_val_can_fit_arena(z: ZSetVal, add_bytes: u64) -> bool {
     add_bytes <= ARENA_MAX_BYTES && z.live_bytes <= ARENA_MAX_BYTES - add_bytes
 }
 
-priv fn zset_locate_block(z: ZSetVal, score: f64, member: [u8]) -> u64 {
-    if z.blocks.len() <= 1 { return 0 }
+// B+ tree node arena helpers
+
+priv fn znode_alloc(mut z: ZSetVal, is_leaf: bool) -> u32 {
+    if !z.free_nodes.is_empty() {
+        let last = z.free_nodes.len() - 1
+        let nid = z.free_nodes[last]
+        z.free_nodes.truncate(last)
+        z.nodes[nid.to_u64()].is_leaf = is_leaf
+        z.nodes[nid.to_u64()].len = 0u32
+        z.nodes[nid.to_u64()].children.clear()
+        z.nodes[nid.to_u64()].prev = ZNO_NODE
+        z.nodes[nid.to_u64()].next = ZNO_NODE
+        nid
+    } else {
+        let nid = z.nodes.len().to_u32()
+        z.nodes.push(ZNode { is_leaf })
+        nid
+    }
+}
+
+priv fn znode_free(mut z: ZSetVal, nid: u32) {
+    z.nodes[nid.to_u64()].len = 0u32
+    z.nodes[nid.to_u64()].children = []
+    z.nodes[nid.to_u64()].prev = ZNO_NODE
+    z.nodes[nid.to_u64()].next = ZNO_NODE
+    z.free_nodes.push(nid)
+}
+
+priv fn znode_subtree_count(z: ZSetVal, nid: u32) -> u32 {
+    let nd = z.nodes[nid.to_u64()]
+    if nd.is_leaf { return nd.len }
+    let sum: u32 = 0u32
+    for c in nd.children {
+        sum += c.count
+    }
+    sum
+}
+
+@inline
+priv fn znode_find_child(z: ZSetVal, nid: u32, score: f64, member: [u8]) -> u64 {
+    let n = z.nodes[nid.to_u64()].len.to_u64()
     let lo: u64 = 0
-    let hi = z.blocks.len() - 1
+    let hi = n
     while lo < hi {
         let mid = lo + (hi - lo) / 2
-        let blk = z.blocks[mid]
-        let last_id = blk[blk.len() - 1].to_u64()
-        match zcmp_key(z, last_id, score, member) {
+        let cmp = zcmp_sep(z, z.nodes[nid.to_u64()].scores[mid], z.nodes[nid.to_u64()].ids[mid], score, member)
+        match cmp {
+            .Less | .Equal => lo = mid + 1,
+            .Greater => hi = mid,
+        }
+    }
+    lo
+}
+
+@inline
+priv fn znode_leaf_bsearch(z: ZSetVal, nid: u32, score: f64, member: [u8]) -> u64 {
+    let lo: u64 = 0
+    let hi = z.nodes[nid.to_u64()].len.to_u64()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match zcmp_sep(z, z.nodes[nid.to_u64()].scores[mid], z.nodes[nid.to_u64()].ids[mid], score, member) {
             .Less => lo = mid + 1,
             .Equal | .Greater => hi = mid,
         }
@@ -1170,83 +2251,444 @@ priv fn zset_locate_block(z: ZSetVal, score: f64, member: [u8]) -> u64 {
     lo
 }
 
-priv fn zset_block_insert(mut z: ZSetVal, id: u64, score: f64, member: [u8]) {
-    if z.blocks.is_empty() {
-        let b: Vec<u32> = [id.to_u32()]
-        z.blocks.push(move b)
-        return
-    }
-    let bi = zset_locate_block(z, score, member)
-    let lo: u64 = 0
-    let hi = z.blocks[bi].len()
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2
-        let mid_id = z.blocks[bi][mid].to_u64()
-        match zcmp_key(z, mid_id, score, member) {
-            .Less => lo = mid + 1,
-            .Equal | .Greater => hi = mid,
+priv fn znode_split_child(mut z: ZSetVal, parent_id: u32, ci: u64) {
+    let child_id = z.nodes[parent_id.to_u64()].children[ci].id
+    let child_u = child_id.to_u64()
+    let is_leaf = z.nodes[child_u].is_leaf
+    let right_id = znode_alloc(mut z, is_leaf)
+    let right_u = right_id.to_u64()
+
+    let sep_score: f64 = 0.0
+    let sep_id: u32 = 0u32
+    let left_count: u32 = 0u32
+    let right_count: u32 = 0u32
+
+    if is_leaf {
+        // Leaf has len == ZSET_CAP (32): split 16 | 16, promote right[0] as separator.
+        for k in 0..ZSET_HALF {
+            let src = ZSET_HALF + k
+            z.nodes[right_u].scores[k] = z.nodes[child_u].scores[src]
+            z.nodes[right_u].ids[k] = z.nodes[child_u].ids[src]
         }
+        z.nodes[child_u].len = ZSET_HALF.to_u32()
+        z.nodes[right_u].len = ZSET_HALF.to_u32()
+        let old_next = z.nodes[child_u].next
+        z.nodes[right_u].prev = child_id
+        z.nodes[right_u].next = old_next
+        z.nodes[child_u].next = right_id
+        if old_next != ZNO_NODE {
+            z.nodes[old_next.to_u64()].prev = right_id
+        } else {
+            z.last_leaf = right_id
+        }
+        sep_score = z.nodes[right_u].scores[0]
+        sep_id = z.nodes[right_u].ids[0]
+        left_count = ZSET_HALF.to_u32()
+        right_count = ZSET_HALF.to_u32()
+    } else {
+        // Internal has len == ZSET_CAP - 1 (31) and 32 children: split 15 | promote[15] | 15, children 16 | 16.
+        let mid: u64 = ZSET_HALF - 1
+        sep_score = z.nodes[child_u].scores[mid]
+        sep_id = z.nodes[child_u].ids[mid]
+        for k in 0..mid {
+            let src = mid + 1 + k
+            z.nodes[right_u].scores[k] = z.nodes[child_u].scores[src]
+            z.nodes[right_u].ids[k] = z.nodes[child_u].ids[src]
+        }
+        let rchildren: Vec<ZChild> = Vec.with_capacity(ZSET_CAP)
+        for k in ZSET_HALF..ZSET_CAP {
+            let ch = z.nodes[child_u].children[k]
+            right_count += ch.count
+            rchildren.push(ch)
+        }
+        z.nodes[child_u].children.truncate(ZSET_HALF)
+        for ch in z.nodes[child_u].children {
+            left_count += ch.count
+        }
+        z.nodes[child_u].len = mid.to_u32()
+        z.nodes[right_u].len = mid.to_u32()
+        z.nodes[right_u].children = move rchildren
     }
+
+    let pu = parent_id.to_u64()
+    let plen = z.nodes[pu].len.to_u64()
+    let j = plen
+    while j > ci {
+        z.nodes[pu].scores[j] = z.nodes[pu].scores[j - 1]
+        z.nodes[pu].ids[j] = z.nodes[pu].ids[j - 1]
+        j -= 1
+    }
+    z.nodes[pu].scores[ci] = sep_score
+    z.nodes[pu].ids[ci] = sep_id
+    z.nodes[pu].len = (plen + 1).to_u32()
+    z.nodes[pu].children[ci].count = left_count
     try {
-        z.blocks[bi].insert(lo, id.to_u32())?
+        z.nodes[pu].children.insert(ci + 1, ZChild { id: right_id, count: right_count })?
     } catch {
-        std.NotFound {} => z.blocks[bi].push(id.to_u32()),
-    }
-    if z.blocks[bi].len() >= ZSET_LEAF_MAX {
-        let right: Vec<u32> = Vec.with_capacity(ZSET_LEAF_TARGET)
-        for j in ZSET_LEAF_TARGET..z.blocks[bi].len() {
-            right.push(z.blocks[bi][j])
-        }
-        z.blocks[bi].truncate(ZSET_LEAF_TARGET)
-        z.blocks.push(move right)
-        let cur = z.blocks.len() - 1
-        while cur > bi + 1 {
-            let tmp = std.mem.replace(mut z.blocks[cur], [])
-            let prev = std.mem.replace(mut z.blocks[cur - 1], move tmp)
-            z.blocks[cur] = move prev
-            cur -= 1
-        }
+        std.NotFound {} => z.nodes[pu].children.push(ZChild { id: right_id, count: right_count }),
     }
 }
 
-priv fn zset_block_remove(mut z: ZSetVal, id: u64, score: f64, member: [u8]) {
-    if z.blocks.is_empty() { return }
-    let bi = zset_locate_block(z, score, member)
-    let target = id.to_u32()
-    let pos: Option<u64> = for j in 0..z.blocks[bi].len() {
-        if z.blocks[bi][j] == target { break .Some(j) }
-    } else { .None }
-    if pos is .Some(j) {
-        let _ = try { z.blocks[bi].remove(j)? } catch { std.NotFound {} => 0u32 }
-        if z.blocks[bi].is_empty() {
-            let _ = try { z.blocks.remove(bi)? } catch { std.NotFound {} => [] }
-        } else if z.blocks.len() > 1 && z.blocks[bi].len() < ZSET_LEAF_TARGET / 4 {
-            if bi > 0 && z.blocks[bi - 1].len() + z.blocks[bi].len() <= ZSET_LEAF_TARGET {
-                let tail = std.mem.replace(mut z.blocks[bi], [])
-                for id_v in tail {
-                    z.blocks[bi - 1].push(id_v)
-                }
-                let _ = try { z.blocks.remove(bi)? } catch { std.NotFound {} => [] }
-            } else if bi + 1 < z.blocks.len() && z.blocks[bi].len() + z.blocks[bi + 1].len() <= ZSET_LEAF_TARGET {
-                let tail = std.mem.replace(mut z.blocks[bi + 1], [])
-                for id_v in tail {
-                    z.blocks[bi].push(id_v)
-                }
-                let _ = try { z.blocks.remove(bi + 1)? } catch { std.NotFound {} => [] }
+priv fn znode_insert_nonfull(mut z: ZSetVal, nid: u32, id: u32, score: f64, member: [u8]) {
+    let cur = nid
+    while true {
+        let cu = cur.to_u64()
+        if z.nodes[cu].is_leaf {
+            let len = z.nodes[cu].len.to_u64()
+            let pos = znode_leaf_bsearch(z, cur, score, member)
+            let j = len
+            while j > pos {
+                z.nodes[cu].scores[j] = z.nodes[cu].scores[j - 1]
+                z.nodes[cu].ids[j] = z.nodes[cu].ids[j - 1]
+                j -= 1
             }
-        }
-    }
-}
-
-priv fn zset_block_replace_id(mut z: ZSetVal, old_id: u64, new_id: u64, score: f64, member: [u8]) {
-    if z.blocks.is_empty() { return }
-    let bi = zset_locate_block(z, score, member)
-    let target = old_id.to_u32()
-    for j in 0..z.blocks[bi].len() {
-        if z.blocks[bi][j] == target {
-            z.blocks[bi][j] = new_id.to_u32()
+            z.nodes[cu].scores[pos] = score
+            z.nodes[cu].ids[pos] = id
+            z.nodes[cu].len = (len + 1).to_u32()
             return
         }
+        let ci = znode_find_child(z, cur, score, member)
+        let ch_id = z.nodes[cu].children[ci].id
+        let ch_u = ch_id.to_u64()
+        let full_at: u64 = if z.nodes[ch_u].is_leaf { ZSET_CAP } else { ZSET_CAP - 1 }
+        if z.nodes[ch_u].len.to_u64() == full_at {
+            znode_split_child(mut z, cur, ci)
+            match zcmp_sep(z, z.nodes[cu].scores[ci], z.nodes[cu].ids[ci], score, member) {
+                .Less | .Equal => ci += 1,
+                .Greater => {},
+            }
+        }
+        z.nodes[cu].children[ci].count += 1u32
+        cur = z.nodes[cu].children[ci].id
+    }
+}
+
+priv fn zset_tree_insert(mut z: ZSetVal, id: u32, score: f64, member: [u8]) {
+    let ru = z.root.to_u64()
+    let full_at: u64 = if z.nodes[ru].is_leaf { ZSET_CAP } else { ZSET_CAP - 1 }
+    if z.nodes[ru].len.to_u64() == full_at {
+        let old_root = z.root
+        let old_count = znode_subtree_count(z, old_root)
+        let new_root = znode_alloc(mut z, false)
+        z.nodes[new_root.to_u64()].children = [ZChild { id: old_root, count: old_count }]
+        z.root = new_root
+        znode_split_child(mut z, new_root, 0)
+    }
+    znode_insert_nonfull(mut z, z.root, id, score, member)
+}
+
+priv fn zset_promote_to_tree(mut z: ZSetVal) {
+    let items = std.mem.replace(mut z.small, [])
+    z.nodes = []
+    z.free_nodes = []
+    let leaf = znode_alloc(mut z, true)
+    z.root = leaf
+    z.first_leaf = leaf
+    z.last_leaf = leaf
+    for id in items {
+        let sc = z.members[id.to_u64()].score
+        let mb = zmember_bytes(z, id.to_u64()).to_vec()
+        zset_tree_insert(mut z, id, sc, mb)
+    }
+}
+
+priv fn zset_demote_to_small(mut z: ZSetVal) {
+    let small: Vec<u32> = Vec.with_capacity(z.members.len())
+    let leaf = z.first_leaf
+    while leaf != ZNO_NODE {
+        let lu = leaf.to_u64()
+        for j in 0..z.nodes[lu].len.to_u64() {
+            small.push(z.nodes[lu].ids[j])
+        }
+        leaf = z.nodes[lu].next
+    }
+    z.small = move small
+    z.nodes = []
+    z.free_nodes = []
+    z.root = ZNO_NODE
+    z.first_leaf = ZNO_NODE
+    z.last_leaf = ZNO_NODE
+}
+
+@derive(Copy)
+priv struct ZMinUpdate {
+    changed: bool = false,
+    score: f64 = 0.0,
+    id: u32 = 0u32,
+}
+
+priv fn znode_rebalance_child(mut z: ZSetVal, parent_id: u32, ci: u64) {
+    let pu = parent_id.to_u64()
+    let ch_id = z.nodes[pu].children[ci].id
+    let ch_u = ch_id.to_u64()
+    let is_leaf = z.nodes[ch_u].is_leaf
+    let min_keys: u64 = if is_leaf { ZSET_HALF - 1 } else { ZSET_HALF - 2 }
+    if z.nodes[ch_u].len.to_u64() >= min_keys { return }
+
+    let num_children = z.nodes[pu].children.len()
+    // Try borrow from right sibling.
+    if ci + 1 < num_children {
+        let r_id = z.nodes[pu].children[ci + 1].id
+        let r_u = r_id.to_u64()
+        if z.nodes[r_u].len.to_u64() > min_keys {
+            if is_leaf {
+                let c_len = z.nodes[ch_u].len.to_u64()
+                z.nodes[ch_u].scores[c_len] = z.nodes[r_u].scores[0]
+                z.nodes[ch_u].ids[c_len] = z.nodes[r_u].ids[0]
+                z.nodes[ch_u].len = (c_len + 1).to_u32()
+                let r_len = z.nodes[r_u].len.to_u64()
+                for k in 0..r_len - 1 {
+                    z.nodes[r_u].scores[k] = z.nodes[r_u].scores[k + 1]
+                    z.nodes[r_u].ids[k] = z.nodes[r_u].ids[k + 1]
+                }
+                z.nodes[r_u].len = (r_len - 1).to_u32()
+                z.nodes[pu].scores[ci] = z.nodes[r_u].scores[0]
+                z.nodes[pu].ids[ci] = z.nodes[r_u].ids[0]
+                z.nodes[pu].children[ci].count += 1u32
+                z.nodes[pu].children[ci + 1].count -= 1u32
+            } else {
+                let c_len = z.nodes[ch_u].len.to_u64()
+                z.nodes[ch_u].scores[c_len] = z.nodes[pu].scores[ci]
+                z.nodes[ch_u].ids[c_len] = z.nodes[pu].ids[ci]
+                z.nodes[ch_u].len = (c_len + 1).to_u32()
+                let moved_ch = try { z.nodes[r_u].children.remove(0)? } catch { std.NotFound {} => return }
+                z.nodes[ch_u].children.push(moved_ch)
+                z.nodes[pu].scores[ci] = z.nodes[r_u].scores[0]
+                z.nodes[pu].ids[ci] = z.nodes[r_u].ids[0]
+                let r_len = z.nodes[r_u].len.to_u64()
+                for k in 0..r_len - 1 {
+                    z.nodes[r_u].scores[k] = z.nodes[r_u].scores[k + 1]
+                    z.nodes[r_u].ids[k] = z.nodes[r_u].ids[k + 1]
+                }
+                z.nodes[r_u].len = (r_len - 1).to_u32()
+                z.nodes[pu].children[ci].count += moved_ch.count
+                z.nodes[pu].children[ci + 1].count -= moved_ch.count
+            }
+            return
+        }
+    }
+    // Try borrow from left sibling.
+    if ci > 0 {
+        let l_id = z.nodes[pu].children[ci - 1].id
+        let l_u = l_id.to_u64()
+        if z.nodes[l_u].len.to_u64() > min_keys {
+            if is_leaf {
+                let c_len = z.nodes[ch_u].len.to_u64()
+                let j = c_len
+                while j > 0 {
+                    z.nodes[ch_u].scores[j] = z.nodes[ch_u].scores[j - 1]
+                    z.nodes[ch_u].ids[j] = z.nodes[ch_u].ids[j - 1]
+                    j -= 1
+                }
+                let l_last = z.nodes[l_u].len.to_u64() - 1
+                z.nodes[ch_u].scores[0] = z.nodes[l_u].scores[l_last]
+                z.nodes[ch_u].ids[0] = z.nodes[l_u].ids[l_last]
+                z.nodes[ch_u].len = (c_len + 1).to_u32()
+                z.nodes[l_u].len = l_last.to_u32()
+                z.nodes[pu].scores[ci - 1] = z.nodes[ch_u].scores[0]
+                z.nodes[pu].ids[ci - 1] = z.nodes[ch_u].ids[0]
+                z.nodes[pu].children[ci].count += 1u32
+                z.nodes[pu].children[ci - 1].count -= 1u32
+            } else {
+                let c_len = z.nodes[ch_u].len.to_u64()
+                let j = c_len
+                while j > 0 {
+                    z.nodes[ch_u].scores[j] = z.nodes[ch_u].scores[j - 1]
+                    z.nodes[ch_u].ids[j] = z.nodes[ch_u].ids[j - 1]
+                    j -= 1
+                }
+                z.nodes[ch_u].scores[0] = z.nodes[pu].scores[ci - 1]
+                z.nodes[ch_u].ids[0] = z.nodes[pu].ids[ci - 1]
+                z.nodes[ch_u].len = (c_len + 1).to_u32()
+                let l_last = z.nodes[l_u].len.to_u64() - 1
+                z.nodes[pu].scores[ci - 1] = z.nodes[l_u].scores[l_last]
+                z.nodes[pu].ids[ci - 1] = z.nodes[l_u].ids[l_last]
+                z.nodes[l_u].len = l_last.to_u32()
+                let moved_ch = try { z.nodes[l_u].children.pop()? } catch { std.NotFound {} => return }
+                try {
+                    z.nodes[ch_u].children.insert(0, moved_ch)?
+                } catch {
+                    std.NotFound {} => z.nodes[ch_u].children.push(moved_ch),
+                }
+                z.nodes[pu].children[ci].count += moved_ch.count
+                z.nodes[pu].children[ci - 1].count -= moved_ch.count
+            }
+            return
+        }
+    }
+    // Merge with right sibling (or left sibling if rightmost).
+    let left_ci: u64 = if ci + 1 < num_children { ci } else { ci - 1 }
+    let l_id = z.nodes[pu].children[left_ci].id
+    let r_id = z.nodes[pu].children[left_ci + 1].id
+    let l_u = l_id.to_u64()
+    let r_u = r_id.to_u64()
+    let r_count = z.nodes[pu].children[left_ci + 1].count
+    if is_leaf {
+        let l_len = z.nodes[l_u].len.to_u64()
+        let r_len = z.nodes[r_u].len.to_u64()
+        for k in 0..r_len {
+            z.nodes[l_u].scores[l_len + k] = z.nodes[r_u].scores[k]
+            z.nodes[l_u].ids[l_len + k] = z.nodes[r_u].ids[k]
+        }
+        z.nodes[l_u].len = (l_len + r_len).to_u32()
+        let r_next = z.nodes[r_u].next
+        z.nodes[l_u].next = r_next
+        if r_next != ZNO_NODE {
+            z.nodes[r_next.to_u64()].prev = l_id
+        } else {
+            z.last_leaf = l_id
+        }
+    } else {
+        let l_len = z.nodes[l_u].len.to_u64()
+        z.nodes[l_u].scores[l_len] = z.nodes[pu].scores[left_ci]
+        z.nodes[l_u].ids[l_len] = z.nodes[pu].ids[left_ci]
+        let r_len = z.nodes[r_u].len.to_u64()
+        for k in 0..r_len {
+            z.nodes[l_u].scores[l_len + 1 + k] = z.nodes[r_u].scores[k]
+            z.nodes[l_u].ids[l_len + 1 + k] = z.nodes[r_u].ids[k]
+        }
+        z.nodes[l_u].len = (l_len + 1 + r_len).to_u32()
+        let rchildren = std.mem.replace(mut z.nodes[r_u].children, [])
+        for rc in rchildren {
+            z.nodes[l_u].children.push(rc)
+        }
+    }
+    let plen = z.nodes[pu].len.to_u64()
+    for k in left_ci..plen - 1 {
+        z.nodes[pu].scores[k] = z.nodes[pu].scores[k + 1]
+        z.nodes[pu].ids[k] = z.nodes[pu].ids[k + 1]
+    }
+    z.nodes[pu].len = (plen - 1).to_u32()
+    z.nodes[pu].children[left_ci].count += r_count
+    let _ = try { z.nodes[pu].children.remove(left_ci + 1)? } catch { std.NotFound {} => ZChild { id: ZNO_NODE, count: 0u32 } }
+    znode_free(mut z, r_id)
+}
+
+priv fn znode_remove_rec(mut z: ZSetVal, nid: u32, id: u32, score: f64, member: [u8]) -> (bool, ZMinUpdate) {
+    let nu = nid.to_u64()
+    if z.nodes[nu].is_leaf {
+        let len = z.nodes[nu].len.to_u64()
+        let pos = znode_leaf_bsearch(z, nid, score, member)
+        if pos >= len || z.nodes[nu].ids[pos] != id {
+            return (false, ZMinUpdate {})
+        }
+        for k in pos..len - 1 {
+            z.nodes[nu].scores[k] = z.nodes[nu].scores[k + 1]
+            z.nodes[nu].ids[k] = z.nodes[nu].ids[k + 1]
+        }
+        z.nodes[nu].len = (len - 1).to_u32()
+        let min_upd = if pos == 0 && len > 1 {
+            ZMinUpdate { changed: true, score: z.nodes[nu].scores[0], id: z.nodes[nu].ids[0] }
+        } else {
+            ZMinUpdate {}
+        }
+        return (true, min_upd)
+    }
+    let ci = znode_find_child(z, nid, score, member)
+    let ch_id = z.nodes[nu].children[ci].id
+    let (removed, min_upd) = znode_remove_rec(mut z, ch_id, id, score, member)
+    if !removed { return (false, ZMinUpdate {}) }
+    z.nodes[nu].children[ci].count -= 1u32
+    let prop = ZMinUpdate {}
+    if min_upd.changed {
+        if ci > 0 {
+            z.nodes[nu].scores[ci - 1] = min_upd.score
+            z.nodes[nu].ids[ci - 1] = min_upd.id
+        } else {
+            prop = min_upd
+        }
+    }
+    if z.nodes[nu].children.len() > 1 {
+        znode_rebalance_child(mut z, nid, ci)
+    }
+    (true, prop)
+}
+
+priv fn zset_tree_remove(mut z: ZSetVal, id: u32, score: f64, member: [u8]) {
+    let _ = znode_remove_rec(mut z, z.root, id, score, member)
+    let ru = z.root.to_u64()
+    if !z.nodes[ru].is_leaf && z.nodes[ru].len == 0u32 {
+        let old_root = z.root
+        z.root = z.nodes[ru].children[0].id
+        znode_free(mut z, old_root)
+    }
+}
+
+priv fn zset_tree_update_sep_key(mut z: ZSetVal, old_score: f64, old_id: u32, member: [u8], new_score: f64) {
+    let cur = z.root
+    while cur != ZNO_NODE {
+        let cu = cur.to_u64()
+        if z.nodes[cu].is_leaf { return }
+        let n = z.nodes[cu].len.to_u64()
+        let lo: u64 = 0
+        let hi = n
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            match zcmp_sep(z, z.nodes[cu].scores[mid], z.nodes[cu].ids[mid], old_score, member) {
+                .Less => lo = mid + 1,
+                .Equal => {
+                    if z.nodes[cu].ids[mid] == old_id {
+                        z.nodes[cu].scores[mid] = new_score
+                        return
+                    }
+                    lo = mid + 1
+                },
+                .Greater => hi = mid,
+            }
+        }
+        cur = z.nodes[cu].children[lo].id
+    }
+}
+
+priv fn zset_tree_replace_id(mut z: ZSetVal, old_id: u32, new_id: u32, score: f64, member: [u8]) {
+    let cur = z.root
+    while cur != ZNO_NODE {
+        let cu = cur.to_u64()
+        if z.nodes[cu].is_leaf {
+            let pos = znode_leaf_bsearch(z, cur, score, member)
+            if pos < z.nodes[cu].len.to_u64() && z.nodes[cu].ids[pos] == old_id {
+                z.nodes[cu].ids[pos] = new_id
+            }
+            return
+        }
+        let n = z.nodes[cu].len.to_u64()
+        let lo: u64 = 0
+        let hi = n
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            match zcmp_sep(z, z.nodes[cu].scores[mid], z.nodes[cu].ids[mid], score, member) {
+                .Less => lo = mid + 1,
+                .Equal => {
+                    if z.nodes[cu].ids[mid] == old_id {
+                        z.nodes[cu].ids[mid] = new_id
+                    }
+                    lo = mid + 1
+                },
+                .Greater => hi = mid,
+            }
+        }
+        cur = z.nodes[cu].children[lo].id
+    }
+}
+
+// Public ZSet operations
+
+fn zset_val_first_id(z: ZSetVal) -> Option<u32> {
+    if z.members.is_empty() { return .None }
+    if zset_val_is_tree(z) {
+        .Some(z.nodes[z.first_leaf.to_u64()].ids[0])
+    } else {
+        .Some(z.small[0])
+    }
+}
+
+fn zset_val_last_id(z: ZSetVal) -> Option<u32> {
+    if z.members.is_empty() { return .None }
+    if zset_val_is_tree(z) {
+        let lu = z.last_leaf.to_u64()
+        .Some(z.nodes[lu].ids[z.nodes[lu].len.to_u64() - 1])
+    } else {
+        .Some(z.small[z.small.len() - 1])
     }
 }
 
@@ -1260,18 +2702,211 @@ fn zset_val_rank(z: ZSetVal, sip_key: std.crypto.SipKey, member: [u8]) -> Option
     let h32 = hash_key(sip_key, member)
     let .Some((idx, _)) = zset_find_hash(z, member, h32) else { return .None }
     let score = z.members[idx].score
-    let bi = zset_locate_block(z, score, member)
-    let rank: u64 = 0
-    for b in 0..bi {
-        rank += z.blocks[b].len()
-    }
-    let target = idx.to_u32()
-    for j in 0..z.blocks[bi].len() {
-        if z.blocks[bi][j] == target {
-            return .Some(rank + j)
+    if !zset_val_is_tree(z) {
+        let lo: u64 = 0
+        let hi = z.small.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            match zcmp_key(z, z.small[mid].to_u64(), score, member) {
+                .Less => lo = mid + 1,
+                .Equal => return .Some(mid),
+                .Greater => hi = mid,
+            }
         }
+        return .None
+    }
+    let rank: u64 = 0
+    let cur = z.root
+    while true {
+        let cu = cur.to_u64()
+        if z.nodes[cu].is_leaf {
+            let pos = znode_leaf_bsearch(z, cur, score, member)
+            if pos < z.nodes[cu].len.to_u64() && z.nodes[cu].ids[pos] == idx.to_u32() {
+                return .Some(rank + pos)
+            }
+            return .None
+        }
+        let ci = znode_find_child(z, cur, score, member)
+        for k in 0..ci {
+            rank += z.nodes[cu].children[k].count.to_u64()
+        }
+        cur = z.nodes[cu].children[ci].id
     }
     .None
+}
+
+priv fn zset_lower_bound_rank(z: ZSetVal, bound: ScoreBound) -> u64 {
+    if z.members.is_empty() { return 0 }
+    if !zset_val_is_tree(z) {
+        let lo: u64 = 0
+        let hi = z.small.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            let s = z.members[z.small[mid].to_u64()].score
+            let below = if bound.exclusive { s <= bound.val } else { s < bound.val }
+            if below { lo = mid + 1 } else { hi = mid }
+        }
+        return lo
+    }
+    let rank: u64 = 0
+    let cur = z.root
+    while true {
+        let cu = cur.to_u64()
+        if z.nodes[cu].is_leaf {
+            let lo: u64 = 0
+            let hi = z.nodes[cu].len.to_u64()
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2
+                let s = z.nodes[cu].scores[mid]
+                let below = if bound.exclusive { s <= bound.val } else { s < bound.val }
+                if below { lo = mid + 1 } else { hi = mid }
+            }
+            return rank + lo
+        }
+        let n = z.nodes[cu].len.to_u64()
+        let ci: u64 = 0
+        while ci < n {
+            let s = z.nodes[cu].scores[ci]
+            let below = if bound.exclusive { s <= bound.val } else { s < bound.val }
+            if below {
+                rank += z.nodes[cu].children[ci].count.to_u64()
+                ci += 1
+            } else {
+                break
+            }
+        }
+        cur = z.nodes[cu].children[ci].id
+    }
+    rank
+}
+
+priv fn zset_upper_bound_rank(z: ZSetVal, bound: ScoreBound) -> u64 {
+    if z.members.is_empty() { return 0 }
+    if !zset_val_is_tree(z) {
+        let lo: u64 = 0
+        let hi = z.small.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            let s = z.members[z.small[mid].to_u64()].score
+            let inside = if bound.exclusive { s < bound.val } else { s <= bound.val }
+            if inside { lo = mid + 1 } else { hi = mid }
+        }
+        return lo
+    }
+    let rank: u64 = 0
+    let cur = z.root
+    while true {
+        let cu = cur.to_u64()
+        if z.nodes[cu].is_leaf {
+            let lo: u64 = 0
+            let hi = z.nodes[cu].len.to_u64()
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2
+                let s = z.nodes[cu].scores[mid]
+                let inside = if bound.exclusive { s < bound.val } else { s <= bound.val }
+                if inside { lo = mid + 1 } else { hi = mid }
+            }
+            return rank + lo
+        }
+        let n = z.nodes[cu].len.to_u64()
+        let ci: u64 = 0
+        while ci < n {
+            let s = z.nodes[cu].scores[ci]
+            let inside = if bound.exclusive { s < bound.val } else { s <= bound.val }
+            if inside {
+                rank += z.nodes[cu].children[ci].count.to_u64()
+                ci += 1
+            } else {
+                break
+            }
+        }
+        cur = z.nodes[cu].children[ci].id
+    }
+    rank
+}
+
+priv fn zset_try_inplace_score(mut z: ZSetVal, idx: u64, old_score: f64, new_score: f64, member: [u8]) -> bool {
+    let target = idx.to_u32()
+    if !zset_val_is_tree(z) {
+        let lo: u64 = 0
+        let hi = z.small.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            match zcmp_key(z, z.small[mid].to_u64(), old_score, member) {
+                .Less => lo = mid + 1,
+                .Equal => {
+                    let prev_ok = if mid == 0 { true } else {
+                        match zcmp_key(z, z.small[mid - 1].to_u64(), new_score, member) {
+                            .Less => true,
+                            .Equal | .Greater => false,
+                        }
+                    }
+                    let next_ok = if mid + 1 >= z.small.len() { true } else {
+                        match zcmp_key(z, z.small[mid + 1].to_u64(), new_score, member) {
+                            .Greater => true,
+                            .Less | .Equal => false,
+                        }
+                    }
+                    if prev_ok && next_ok {
+                        z.members[idx].score = new_score
+                        return true
+                    }
+                    return false
+                },
+                .Greater => hi = mid,
+            }
+        }
+        return false
+    }
+    let cur = z.root
+    while true {
+        let cu = cur.to_u64()
+        if z.nodes[cu].is_leaf {
+            let pos = znode_leaf_bsearch(z, cur, old_score, member)
+            if pos >= z.nodes[cu].len.to_u64() || z.nodes[cu].ids[pos] != target { return false }
+            let prev_ok = if pos > 0 {
+                match zcmp_sep(z, z.nodes[cu].scores[pos - 1], z.nodes[cu].ids[pos - 1], new_score, member) {
+                    .Less => true,
+                    .Equal | .Greater => false,
+                }
+            } else if z.nodes[cu].prev != ZNO_NODE {
+                let pu = z.nodes[cu].prev.to_u64()
+                let pl = z.nodes[pu].len.to_u64() - 1
+                match zcmp_sep(z, z.nodes[pu].scores[pl], z.nodes[pu].ids[pl], new_score, member) {
+                    .Less => true,
+                    .Equal | .Greater => false,
+                }
+            } else {
+                true
+            }
+            let next_ok = if pos + 1 < z.nodes[cu].len.to_u64() {
+                match zcmp_sep(z, z.nodes[cu].scores[pos + 1], z.nodes[cu].ids[pos + 1], new_score, member) {
+                    .Greater => true,
+                    .Less | .Equal => false,
+                }
+            } else if z.nodes[cu].next != ZNO_NODE {
+                let nu = z.nodes[cu].next.to_u64()
+                match zcmp_sep(z, z.nodes[nu].scores[0], z.nodes[nu].ids[0], new_score, member) {
+                    .Greater => true,
+                    .Less | .Equal => false,
+                }
+            } else {
+                true
+            }
+            if prev_ok && next_ok {
+                z.members[idx].score = new_score
+                z.nodes[cu].scores[pos] = new_score
+                if pos == 0 {
+                    zset_tree_update_sep_key(mut z, old_score, target, member, new_score)
+                }
+                return true
+            }
+            return false
+        }
+        let ci = znode_find_child(z, cur, old_score, member)
+        cur = z.nodes[cu].children[ci].id
+    }
+    false
 }
 
 @derive(Copy)
@@ -1298,9 +2933,32 @@ fn zset_val_add(mut z: ZSetVal, sip_key: std.crypto.SipKey, member: [u8], score:
         if norm_score == old_score { return ZAddResult {} }
         if flags.gt && !(norm_score > old_score) { return ZAddResult {} }
         if flags.lt && !(norm_score < old_score) { return ZAddResult {} }
-        zset_block_remove(mut z, idx, old_score, member)
-        z.members[idx].score = norm_score
-        zset_block_insert(mut z, idx, norm_score, member)
+        if zset_try_inplace_score(mut z, idx, old_score, norm_score, member) {
+            return ZAddResult { added: false, changed: true }
+        }
+        if zset_val_is_tree(z) {
+            zset_tree_remove(mut z, idx.to_u32(), old_score, member)
+            z.members[idx].score = norm_score
+            zset_tree_insert(mut z, idx.to_u32(), norm_score, member)
+        } else {
+            let pos = for j in 0..z.small.len() {
+                if z.small[j] == idx.to_u32() { break j }
+            } else { z.small.len() }
+            if pos < z.small.len() {
+                let _ = try { z.small.remove(pos)? } catch { std.NotFound {} => 0u32 }
+            }
+            z.members[idx].score = norm_score
+            let lo: u64 = 0
+            let hi = z.small.len()
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2
+                match zcmp_key(z, z.small[mid].to_u64(), norm_score, member) {
+                    .Less => lo = mid + 1,
+                    .Equal | .Greater => hi = mid,
+                }
+            }
+            try { z.small.insert(lo, idx.to_u32())? } catch { std.NotFound {} => z.small.push(idx.to_u32()) }
+        }
         zset_val_recompute_cost(mut z)
         return ZAddResult { added: false, changed: true }
     }
@@ -1316,16 +2974,27 @@ fn zset_val_add(mut z: ZSetVal, sip_key: std.crypto.SipKey, member: [u8], score:
         h32: h32.to_u32(),
         score: norm_score,
     })
-    let mask = z.ctrl.len() - 1
-    let tag = ctrl_tag(h32)
-    let pos = h32 & mask
-    while z.ctrl[pos] != CTRL_EMPTY {
-        pos = (pos + 1) & mask
-    }
-    z.ctrl[pos] = tag
-    z.slots[pos] = idx.to_u32()
+    zset_insert_slot(mut z, idx, h32)
     z.live_bytes += member.len()
-    zset_block_insert(mut z, idx, norm_score, member)
+    if !zset_val_is_tree(z) {
+        if z.small.len() >= ZSET_SMALL_MAX {
+            zset_promote_to_tree(mut z)
+            zset_tree_insert(mut z, idx.to_u32(), norm_score, member)
+        } else {
+            let lo: u64 = 0
+            let hi = z.small.len()
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2
+                match zcmp_key(z, z.small[mid].to_u64(), norm_score, member) {
+                    .Less => lo = mid + 1,
+                    .Equal | .Greater => hi = mid,
+                }
+            }
+            try { z.small.insert(lo, idx.to_u32())? } catch { std.NotFound {} => z.small.push(idx.to_u32()) }
+        }
+    } else {
+        zset_tree_insert(mut z, idx.to_u32(), norm_score, member)
+    }
     zset_val_recompute_cost(mut z)
     ZAddResult { added: true, changed: true }
 }
@@ -1334,7 +3003,17 @@ fn zset_val_remove(mut z: ZSetVal, sip_key: std.crypto.SipKey, member: [u8]) -> 
     let h32 = hash_key(sip_key, member)
     let .Some((idx, slot)) = zset_find_hash(z, member, h32) else { return false }
     let m = z.members[idx]
-    zset_block_remove(mut z, idx, m.score, member)
+    if zset_val_is_tree(z) {
+        zset_tree_remove(mut z, idx.to_u32(), m.score, member)
+    } else {
+        let target = idx.to_u32()
+        let pos: Option<u64> = for j in 0..z.small.len() {
+            if z.small[j] == target { break .Some(j) }
+        } else { .None }
+        if pos is .Some(j) {
+            let _ = try { z.small.remove(j)? } catch { std.NotFound {} => 0u32 }
+        }
+    }
     zset_delete_slot(mut z, slot)
     z.live_bytes -= m.len.to_u64()
     let last = z.members.len() - 1
@@ -1344,9 +3023,23 @@ fn zset_val_remove(mut z: ZSetVal, sip_key: std.crypto.SipKey, member: [u8]) -> 
         z.members[idx] = moved
         let mslot = zset_find_slot_by_idx(z, last, moved.h32.to_u64())
         z.slots[mslot] = idx.to_u32()
-        zset_block_replace_id(mut z, last, idx, moved.score, moved_bytes)
+        // Fix up ID references before truncating `z.members` so `zmember_bytes(last)` remains valid.
+        if zset_val_is_tree(z) {
+            zset_tree_replace_id(mut z, last.to_u32(), idx.to_u32(), moved.score, moved_bytes)
+        } else {
+            let old_u = last.to_u32()
+            for j in 0..z.small.len() {
+                if z.small[j] == old_u {
+                    z.small[j] = idx.to_u32()
+                    break
+                }
+            }
+        }
     }
     z.members.truncate(last)
+    if zset_val_is_tree(z) && z.members.len() <= ZSET_DEMOTE {
+        zset_demote_to_small(mut z)
+    }
     zset_maybe_compact(mut z)
     zset_val_recompute_cost(mut z)
     true
@@ -1373,164 +3066,261 @@ fn parse_score_bound(bytes: [u8]) -> Option<ScoreBound> {
     .Some(ScoreBound { val: v, exclusive: excl })
 }
 
-@inline
-fn score_in_bounds(score: f64, lo: ScoreBound, hi: ScoreBound) -> bool {
-    let ok_lo = if lo.exclusive { score > lo.val } else { score >= lo.val }
-    let ok_hi = if hi.exclusive { score < hi.val } else { score <= hi.val }
-    ok_lo && ok_hi
+priv fn zset_seek_rank(z: ZSetVal, rank: u64) -> (u32, u64) {
+    let rem = rank
+    let cur = z.root
+    while true {
+        let cu = cur.to_u64()
+        if z.nodes[cu].is_leaf {
+            return (cur, rem)
+        }
+        let ci: u64 = 0
+        while ci + 1 < z.nodes[cu].children.len() {
+            let cnt = z.nodes[cu].children[ci].count.to_u64()
+            if rem < cnt { break }
+            rem -= cnt
+            ci += 1
+        }
+        cur = z.nodes[cu].children[ci].id
+    }
+    (cur, rem)
 }
 
 fn zset_val_range_by_rank(z: ZSetVal, start: u64, count_out: u64, rev: bool, max_items: u64, mut out_ids: Vec<u32>) {
     out_ids.clear()
     let total = z.members.len()
     let cap = if count_out < max_items { count_out } else { max_items }
-    if cap == 0 || start >= total || z.blocks.is_empty() { return }
-    let target = if rev { total - 1 - start } else { start }
-    let rem = target
-    let bi: u64 = 0
-    while bi < z.blocks.len() {
-        let blen = z.blocks[bi].len()
-        if rem < blen { break }
-        rem -= blen
-        bi += 1
+    if cap == 0 || start >= total { return }
+    if !zset_val_is_tree(z) {
+        if !rev {
+            let taken: u64 = 0
+            let idx = start
+            while taken < cap && idx < total {
+                out_ids.push(z.small[idx])
+                idx += 1
+                taken += 1
+            }
+        } else {
+            let taken: u64 = 0
+            let idx = total - 1 - start
+            while taken < cap {
+                out_ids.push(z.small[idx])
+                taken += 1
+                if idx == 0 || taken >= cap { break }
+                idx -= 1
+            }
+        }
+        return
     }
-    if bi >= z.blocks.len() { return }
-    let j = rem
+    let target = if rev { total - 1 - start } else { start }
+    let (leaf, j) = zset_seek_rank(z, target)
     let taken: u64 = 0
     if !rev {
-        while taken < cap && bi < z.blocks.len() {
-            let blk = z.blocks[bi]
-            while taken < cap && j < blk.len() {
-                out_ids.push(blk[j])
+        while taken < cap && leaf != ZNO_NODE {
+            let lu = leaf.to_u64()
+            let llen = z.nodes[lu].len.to_u64()
+            while taken < cap && j < llen {
+                out_ids.push(z.nodes[lu].ids[j])
                 j += 1
                 taken += 1
             }
-            bi += 1
+            leaf = z.nodes[lu].next
             j = 0
         }
     } else {
-        while taken < cap {
-            let blk = z.blocks[bi]
-            out_ids.push(blk[j])
-            taken += 1
-            if taken >= cap { break }
-            if j > 0 {
+        while taken < cap && leaf != ZNO_NODE {
+            let lu = leaf.to_u64()
+            while taken < cap {
+                out_ids.push(z.nodes[lu].ids[j])
+                taken += 1
+                if j == 0 || taken >= cap { break }
                 j -= 1
-            } else if bi > 0 {
-                bi -= 1
-                j = z.blocks[bi].len() - 1
+            }
+            if taken >= cap { break }
+            leaf = z.nodes[lu].prev
+            if leaf != ZNO_NODE {
+                j = z.nodes[leaf.to_u64()].len.to_u64() - 1
+            }
+        }
+    }
+}
+
+fn zset_val_count(z: ZSetVal, lo: ScoreBound, hi: ScoreBound) -> u64 {
+    if lo.val > hi.val || z.members.is_empty() { return 0 }
+    let lower = zset_lower_bound_rank(z, lo)
+    let upper = zset_upper_bound_rank(z, hi)
+    if upper > lower { upper - lower } else { 0 }
+}
+
+@derive(Copy)
+priv struct LexBound {
+    kind: u8, // 0 = -inf, 1 = +inf, 2 = inclusive, 3 = exclusive
+    start: u64,
+    end: u64,
+}
+
+priv fn parse_lex_bound(bytes: [u8], sp: Span) -> Option<LexBound> {
+    let s = bytes[sp.start..sp.end]
+    if s.len() == 0 { return .None }
+    if s.len() == 1 && s[0] == '-' {
+        return .Some(LexBound { kind: 0u8, start: 0, end: 0 })
+    }
+    if s.len() == 1 && s[0] == '+' {
+        return .Some(LexBound { kind: 1u8, start: 0, end: 0 })
+    }
+    if s[0] == '[' {
+        return .Some(LexBound { kind: 2u8, start: sp.start + 1, end: sp.end })
+    }
+    if s[0] == '(' {
+        return .Some(LexBound { kind: 3u8, start: sp.start + 1, end: sp.end })
+    }
+    .None
+}
+
+priv fn zset_lower_bound_lex(z: ZSetVal, bytes: [u8], bound: LexBound) -> u64 {
+    if z.members.is_empty() || bound.kind == 0u8 { return 0 }
+    if bound.kind == 1u8 { return z.members.len() }
+    let target = bytes[bound.start..bound.end]
+    let excl = bound.kind == 3u8
+    if !zset_val_is_tree(z) {
+        let lo: u64 = 0
+        let hi = z.small.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            let c = std.bytes.cmp(zmember_bytes(z, z.small[mid].to_u64()), target)
+            let below = match c { .Less => true, .Equal => excl, .Greater => false }
+            if below { lo = mid + 1 } else { hi = mid }
+        }
+        return lo
+    }
+    let rank: u64 = 0
+    let cur = z.root
+    while true {
+        let cu = cur.to_u64()
+        if z.nodes[cu].is_leaf {
+            let lo: u64 = 0
+            let hi = z.nodes[cu].len.to_u64()
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2
+                let c = std.bytes.cmp(zmember_bytes(z, z.nodes[cu].ids[mid].to_u64()), target)
+                let below = match c { .Less => true, .Equal => excl, .Greater => false }
+                if below { lo = mid + 1 } else { hi = mid }
+            }
+            return rank + lo
+        }
+        let n = z.nodes[cu].len.to_u64()
+        let ci: u64 = 0
+        while ci < n {
+            let c = std.bytes.cmp(zmember_bytes(z, z.nodes[cu].ids[ci].to_u64()), target)
+            let below = match c { .Less => true, .Equal => excl, .Greater => false }
+            if below {
+                rank += z.nodes[cu].children[ci].count.to_u64()
+                ci += 1
             } else {
                 break
             }
         }
+        cur = z.nodes[cu].children[ci].id
     }
+    rank
 }
 
-priv fn zset_first_block_ge(z: ZSetVal, val: f64) -> u64 {
-    let lo: u64 = 0
-    let hi = z.blocks.len()
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2
-        let blk = z.blocks[mid]
-        let last_s = z.members[blk[blk.len() - 1].to_u64()].score
-        if last_s < val { lo = mid + 1 } else { hi = mid }
+priv fn zset_upper_bound_lex(z: ZSetVal, bytes: [u8], bound: LexBound) -> u64 {
+    if z.members.is_empty() || bound.kind == 0u8 { return 0 }
+    if bound.kind == 1u8 { return z.members.len() }
+    let target = bytes[bound.start..bound.end]
+    let excl = bound.kind == 3u8
+    if !zset_val_is_tree(z) {
+        let lo: u64 = 0
+        let hi = z.small.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            let c = std.bytes.cmp(zmember_bytes(z, z.small[mid].to_u64()), target)
+            let inside = match c { .Less => true, .Equal => !excl, .Greater => false }
+            if inside { lo = mid + 1 } else { hi = mid }
+        }
+        return lo
     }
-    lo
-}
-
-priv fn zset_last_block_le(z: ZSetVal, val: f64) -> Option<u64> {
-    let n = z.blocks.len()
-    if n == 0 { return .None }
-    let lo: u64 = 0
-    let hi = n
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2
-        let blk = z.blocks[mid]
-        let first_s = z.members[blk[0].to_u64()].score
-        if first_s <= val { lo = mid + 1 } else { hi = mid }
-    }
-    if lo == 0 { .None } else { .Some(lo - 1) }
-}
-
-fn zset_val_count(z: ZSetVal, lo: ScoreBound, hi: ScoreBound) -> u64 {
-    if lo.val > hi.val || z.blocks.is_empty() { return 0 }
-    let count: u64 = 0
-    let b = zset_first_block_ge(z, lo.val)
-    while b < z.blocks.len() {
-        let blk = z.blocks[b]
-        let first_s = z.members[blk[0].to_u64()].score
-        if first_s > hi.val { break }
-        let last_s = z.members[blk[blk.len() - 1].to_u64()].score
-        if score_in_bounds(first_s, lo, hi) && score_in_bounds(last_s, lo, hi) {
-            count += blk.len()
-        } else {
-            for j in 0..blk.len() {
-                let s = z.members[blk[j].to_u64()].score
-                if score_in_bounds(s, lo, hi) {
-                    count += 1
-                } else if s > hi.val {
-                    return count
-                }
+    let rank: u64 = 0
+    let cur = z.root
+    while true {
+        let cu = cur.to_u64()
+        if z.nodes[cu].is_leaf {
+            let lo: u64 = 0
+            let hi = z.nodes[cu].len.to_u64()
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2
+                let c = std.bytes.cmp(zmember_bytes(z, z.nodes[cu].ids[mid].to_u64()), target)
+                let inside = match c { .Less => true, .Equal => !excl, .Greater => false }
+                if inside { lo = mid + 1 } else { hi = mid }
+            }
+            return rank + lo
+        }
+        let n = z.nodes[cu].len.to_u64()
+        let ci: u64 = 0
+        while ci < n {
+            let c = std.bytes.cmp(zmember_bytes(z, z.nodes[cu].ids[ci].to_u64()), target)
+            let inside = match c { .Less => true, .Equal => !excl, .Greater => false }
+            if inside {
+                rank += z.nodes[cu].children[ci].count.to_u64()
+                ci += 1
+            } else {
+                break
             }
         }
-        b += 1
+        cur = z.nodes[cu].children[ci].id
     }
-    count
+    rank
+}
+
+priv fn zset_lex_bounds_empty(bytes: [u8], lo: LexBound, hi: LexBound) -> bool {
+    if lo.kind == 1u8 || hi.kind == 0u8 { return true }
+    if lo.kind == 0u8 || hi.kind == 1u8 { return false }
+    let c = std.bytes.cmp(bytes[lo.start..lo.end], bytes[hi.start..hi.end])
+    match c {
+        .Greater => true,
+        .Equal => lo.kind == 3u8 || hi.kind == 3u8,
+        .Less => false,
+    }
+}
+
+priv fn zset_val_lex_count(z: ZSetVal, bytes: [u8], lo: LexBound, hi: LexBound) -> u64 {
+    if z.members.is_empty() || zset_lex_bounds_empty(bytes, lo, hi) { return 0 }
+    let l = zset_lower_bound_lex(z, bytes, lo)
+    let u = zset_upper_bound_lex(z, bytes, hi)
+    if u > l { u - l } else { 0 }
+}
+
+priv fn zset_val_range_by_lex(z: ZSetVal, bytes: [u8], lo: LexBound, hi: LexBound, rev: bool, offset: i64, limit_count: i64, max_items: u64, mut out_ids: Vec<u32>) {
+    out_ids.clear()
+    if z.members.is_empty() || offset < 0 || limit_count == 0 || max_items == 0 || zset_lex_bounds_empty(bytes, lo, hi) { return }
+    let l = zset_lower_bound_lex(z, bytes, lo)
+    let u = zset_upper_bound_lex(z, bytes, hi)
+    if u <= l { return }
+    let avail = u - l
+    let skip = offset.to_u64()
+    if skip >= avail { return }
+    let rem = avail - skip
+    let take = if limit_count < 0 { rem } else if limit_count.to_u64() < rem { limit_count.to_u64() } else { rem }
+    let cap = if take < max_items { take } else { max_items }
+    let total = z.members.len()
+    let start_rank = if !rev { l + skip } else { total - u + skip }
+    zset_val_range_by_rank(z, start_rank, cap, rev, max_items, mut out_ids)
 }
 
 fn zset_val_range_by_score(z: ZSetVal, lo: ScoreBound, hi: ScoreBound, rev: bool, offset: i64, limit_count: i64, max_items: u64, mut out_ids: Vec<u32>) {
     out_ids.clear()
-    if lo.val > hi.val || offset < 0 || limit_count == 0 || max_items == 0 || z.blocks.is_empty() { return }
+    if lo.val > hi.val || offset < 0 || limit_count == 0 || max_items == 0 || z.members.is_empty() { return }
+    let lower = zset_lower_bound_rank(z, lo)
+    let upper = zset_upper_bound_rank(z, hi)
+    if upper <= lower { return }
+    let avail = upper - lower
     let skip = offset.to_u64()
-    let max_out: u64 = if limit_count < 0 { max_items } else if limit_count.to_u64() < max_items { limit_count.to_u64() } else { max_items }
-    let skipped: u64 = 0
-    let taken: u64 = 0
-    if !rev {
-        let b = zset_first_block_ge(z, lo.val)
-        while b < z.blocks.len() && taken < max_out {
-            let blk = z.blocks[b]
-            let first_s = z.members[blk[0].to_u64()].score
-            if first_s > hi.val { break }
-            for j in 0..blk.len() {
-                let id = blk[j]
-                let s = z.members[id.to_u64()].score
-                if s > hi.val { return }
-                if score_in_bounds(s, lo, hi) {
-                    if skipped < skip {
-                        skipped += 1
-                    } else {
-                        out_ids.push(id)
-                        taken += 1
-                        if taken >= max_out { return }
-                    }
-                }
-            }
-            b += 1
-        }
-    } else {
-        let .Some(b) = zset_last_block_le(z, hi.val) else { return }
-        while taken < max_out {
-            let blk = z.blocks[b]
-            let last_s = z.members[blk[blk.len() - 1].to_u64()].score
-            if last_s < lo.val { break }
-            let j = blk.len()
-            while j > 0 {
-                j -= 1
-                let id = blk[j]
-                let s = z.members[id.to_u64()].score
-                if s < lo.val { return }
-                if score_in_bounds(s, lo, hi) {
-                    if skipped < skip {
-                        skipped += 1
-                    } else {
-                        out_ids.push(id)
-                        taken += 1
-                        if taken >= max_out { return }
-                    }
-                }
-            }
-            if b == 0 { break }
-            b -= 1
-        }
-    }
+    if skip >= avail { return }
+    let rem = avail - skip
+    let take = if limit_count < 0 { rem } else if limit_count.to_u64() < rem { limit_count.to_u64() } else { rem }
+    let cap = if take < max_items { take } else { max_items }
+    let total = z.members.len()
+    let start_rank = if !rev { lower + skip } else { total - upper + skip }
+    zset_val_range_by_rank(z, start_rank, cap, rev, max_items, mut out_ids)
 }

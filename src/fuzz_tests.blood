@@ -1,0 +1,203 @@
+namespace x2b
+
+@overflow(wrap)
+priv fn fuzz_next(mut rng: u64) -> u64 {
+    rng = rng ^ (rng << 13)
+    rng = rng ^ (rng >> 7)
+    rng = rng ^ (rng << 17)
+    rng
+}
+
+test "fuzz RESP parser handles mutated frames without trapping" {
+    let lim = Limits {
+        arg_limit: 16,
+        bulk_limit: 128,
+        req_limit: 1024,
+        reply_limit: 1024,
+        tx_bytes: 1024,
+        pubsub_limit: 1024,
+    }
+    let spans: Vec<Span> = Vec.with_capacity(16)
+    let buf: Vec<u8> = Vec.with_capacity_u8(256)
+    let rng: u64 = 0x51a7f39c2b8d1045u64
+    let checked: u64 = 0
+    let alphabet: Vec<u8> = [
+        '*', '$', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9',
+        '-', '\r', '\n', ' ', '\'', '"', 'a', 'b', 'c', '\\', 0u8, 255u8,
+    ]
+    for case_i in 0..1000 {
+        buf.clear()
+        let mode = case_i % 4
+        if mode == 0 {
+            buf.push_bytes("*2\r\n$3\r\nGET\r\n$3\r\nfoo\r\n")
+            let flips = 1 + (fuzz_next(mut rng) % 3)
+            for _ in 0..flips {
+                let pos = fuzz_next(mut rng) % buf.len()
+                let b = alphabet[fuzz_next(mut rng) % alphabet.len()]
+                buf[pos] = b
+            }
+        } else if mode == 1 {
+            buf.push_bytes("*17\r\n$1\r\na\r\n")
+        } else if mode == 2 {
+            let n = 1 + (fuzz_next(mut rng) % 48)
+            for _ in 0..n {
+                buf.push(alphabet[fuzz_next(mut rng) % alphabet.len()])
+            }
+        } else {
+            buf.push_bytes("SET \"a b\" 'c' tail\r\n")
+            let cut = fuzz_next(mut rng) % (buf.len() + 1)
+            let at: u64 = 0
+            let _ = try {
+                read_frame(buf[0..cut], mut at, mut spans, lim)?
+                true
+            } catch {
+                Incomplete {} => false,
+                Invalid {} => false,
+            }
+            checked += 1
+            continue
+        }
+        let at: u64 = 0
+        let _ = try {
+            read_frame(buf, mut at, mut spans, lim)?
+            true
+        } catch {
+            Incomplete {} => false,
+            Invalid {} => false,
+        }
+        checked += 1
+    }
+    assert checked == 1000
+}
+
+test "fuzz AOF replay handles bit flips, truncation, and trailing noise" {
+    let base = std.bytes.Bytes.new()
+    push_header(mut base)
+    encode_put(mut base, "k1", "val1", NO_EXPIRY)
+    encode_put_i64(mut base, "k2", 42, 5000)
+    encode_kv_tag(mut base, TAG_HSET, "h1", "f1", "v1")
+    encode_hexpire(mut base, "h1", "f1", 4000)
+    encode_k1_tag(mut base, TAG_RPUSH, "l1", "a")
+    encode_linsert(mut base, "l1", "a", "b", true)
+    encode_k1_tag(mut base, TAG_SADD, "s1", "m1")
+    encode_zadd(mut base, "z1", "p1", 1.5)
+    let h = HllVal {}
+    let _ = hll_add(mut h, "x")
+    let hraw = std.bytes.Bytes.new()
+    hll_encode_payload(h, mut hraw)
+    encode_pfset(mut base, "pf1", h.is_dense, hraw)
+    let tx_inner = std.bytes.Bytes.new()
+    encode_put(mut tx_inner, "tk", "tv", NO_EXPIRY)
+    encode_del(mut tx_inner, "k1")
+    let tx_start = base.len()
+    base.push_u64_le(0u64)
+    base.push_byte(TAG_TX)
+    base.push_bytes(tx_inner)
+    finish_record(mut base, tx_start)
+    let begin_body: [u8; 1] = [TAG_TX_BEGIN]
+    let s = base.len()
+    base.push_u64_le(0u64)
+    base.push_bytes(begin_body)
+    finish_record(mut base, s)
+    encode_put(mut base, "b1", "bv", NO_EXPIRY)
+    let end_body: [u8; 1] = [TAG_TX_END]
+    let s2 = base.len()
+    base.push_u64_le(0u64)
+    base.push_bytes(end_body)
+    finish_record(mut base, s2)
+
+    let clean_store = Store {}
+    assert replay_aof(base, mut clean_store, 100, 1000)? == base.len()
+
+    let rng: u64 = 0xc3a5c85c97cb3127u64
+    let checked: u64 = 0
+    let mut_buf: Vec<u8> = Vec.with_capacity_u8(base.len() + 32)
+    for i in 0..300 {
+        mut_buf.clear()
+        mut_buf.push_bytes(base)
+        let mode = i % 3
+        if mode == 0 {
+            let pos = fuzz_next(mut rng) % mut_buf.len()
+            let mask = (1u8 << (fuzz_next(mut rng) % 8).to_u8())
+            mut_buf[pos] = mut_buf[pos] ^ mask
+        } else if mode == 1 {
+            let cut = fuzz_next(mut rng) % (mut_buf.len() + 1)
+            let store = Store {}
+            let _ = try {
+                let _ = replay_aof(mut_buf[0..cut], mut store, 100, 1000)?
+                true
+            } catch {
+                CorruptLog { .. } => false,
+            }
+            checked += 1
+            continue
+        } else {
+            let extra = 1 + (fuzz_next(mut rng) % 16)
+            for _ in 0..extra {
+                mut_buf.push((fuzz_next(mut rng) & 0xffu64).to_u8())
+            }
+        }
+        let store = Store {}
+        let _ = try {
+            let _ = replay_aof(mut_buf, mut store, 100, 1000)?
+            true
+        } catch {
+            CorruptLog { .. } => false,
+        }
+        checked += 1
+    }
+    assert checked == 300
+}
+
+test "fuzz collection operations preserve expiry heap and memory accounting" {
+    let store = Store {}
+    let keys: [str; 8] = ["k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7"]
+    let rng: u64 = 0x243f6a8885a308d3u64
+    for step in 0..400 {
+        let now = step.to_i64()
+        let k = keys[fuzz_next(mut rng) % 8]
+        let op = fuzz_next(mut rng) % 12
+        let v = (fuzz_next(mut rng) % 200).to_i64()
+        if op == 0 {
+            let _ = run_command(mut store, now, ["SET", k, "v$v"])
+        } else if op == 1 {
+            let _ = run_command(mut store, now, ["DEL", k])
+        } else if op == 2 {
+            let ttl = 1 + (fuzz_next(mut rng) % 50)
+            let _ = run_command(mut store, now, ["PEXPIRE", k, "$ttl"])
+        } else if op == 3 {
+            let _ = run_command(mut store, now, ["HSET", k, "f$v", "val$v"])
+        } else if op == 4 {
+            let _ = run_command(mut store, now, ["HEXPIRE", k, "20", "FIELDS", "1", "f$v"])
+        } else if op == 5 {
+            let _ = run_command(mut store, now, ["HDEL", k, "f$v"])
+        } else if op == 6 {
+            let _ = run_command(mut store, now, ["RPUSH", k, "e$v"])
+        } else if op == 7 {
+            let _ = run_command(mut store, now, ["LINSERT", k, "BEFORE", "e$v", "x$v"])
+        } else if op == 8 {
+            let _ = run_command(mut store, now, ["SADD", k, "$v"])
+        } else if op == 9 {
+            let _ = run_command(mut store, now, ["ZADD", k, "$v", "m$v"])
+        } else if op == 10 {
+            let _ = run_command(mut store, now, ["PFADD", k, "p$v"])
+        } else {
+            let _ = run_command(mut store, now, ["GEOADD", k, "13.36", "38.11", "c$v"])
+        }
+        assert store.expiring_count == store.exp_heap.len()
+        assert store.exp_pos.len() == store.exp_heap.len()
+        let sum: u64 = 0
+        for i in 0..store_len(store) {
+            sum += entry_bytes_in_store(store, i)
+        }
+        assert store.used_bytes == sum
+    }
+    for k in keys {
+        let _ = run_command(mut store, 500, ["DEL", k])
+    }
+    assert store_len(store) == 0
+    assert store.expiring_count == 0
+    assert store.exp_heap.is_empty()
+    assert store.exp_pos.is_empty()
+    assert store.used_bytes == 0
+}

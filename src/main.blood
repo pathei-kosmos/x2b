@@ -12,6 +12,8 @@ struct Config {
     eviction: EvictionPolicy = .NoEviction,
     password: str = "",
     force_poll: bool = false,
+    limits: Limits = Limits {},
+    idle_timeout_ms: i64 = 0,
 }
 
 enum ConfigAction {
@@ -24,7 +26,7 @@ struct ConfigError {
 }
 
 priv fn help_text() -> str {
-    "x2b 0.6.0 - standalone RESP2/RESP3 key-value server\n\nUsage: x2b [OPTIONS]\n\nOptions:\n  --host <ip|localhost>      Bind host (overrides X2B_ADDR)\n  --port <port>              Bind port (overrides X2B_ADDR)\n  --addr <ip:port>           Listen address (default 127.0.0.1:6380)\n  --aof <path>               Enable binary AOF persistence at path\n  --aof-sync <policy>        always, everysec, or no (default everysec)\n  --aof-auto-compact <bytes> Auto-compaction threshold (0 disables)\n  --maxmemory <size>         Memory limit (bytes or K/M/G suffix)\n  --eviction <policy>        noeviction, allkeys-lru, volatile-lru, volatile-ttl\n  --maxmemory-policy <pol>   Alias for --eviction\n  --maxclients <n>           Maximum concurrent clients (default 1024)\n  --requirepass <password>   Require AUTH password (overrides X2B_PASSWORD)\n  --poll                     Force std.sys.Poll instead of io_uring\n  -V, --version              Print version and exit\n  -h, --help                 Print this help and exit\n\nEnvironment variables:\n  X2B_ADDR, X2B_MAX_CLIENTS, X2B_AOF, X2B_AOF_SYNC,\n  X2B_AOF_AUTO_COMPACT, X2B_MAX_MEMORY, X2B_EVICTION, X2B_PASSWORD\n"
+    "x2b 0.7.0 - standalone RESP2/RESP3 key-value server\n\nUsage: x2b [OPTIONS]\n\nOptions:\n  --host <ip|localhost>      Bind host (overrides X2B_ADDR)\n  --port <port>              Bind port (overrides X2B_ADDR)\n  --addr <ip:port>           Listen address (default 127.0.0.1:6380)\n  --aof <path>               Enable binary AOF persistence at path\n  --aof-sync <policy>        always, everysec, or no (default everysec)\n  --aof-auto-compact <bytes> Auto-compaction threshold (0 disables)\n  --maxmemory <size>         Memory limit (bytes or K/M/G suffix)\n  --eviction <policy>        noeviction, allkeys-lru, volatile-lru, allkeys-lfu, volatile-lfu, allkeys-random, volatile-random, volatile-ttl\n  --maxmemory-policy <pol>   Alias for --eviction\n  --maxclients <n>           Maximum concurrent clients (default 1024)\n  --max-args <n>             Maximum arguments per command (default 1024)\n  --max-bulk-size <size>     Maximum bulk string size (default 1M)\n  --max-req-size <size>      Maximum request/reply/tx buffer size (default 4M)\n  --pubsub-buffer <size>     Maximum Pub/Sub subscriber buffer (default 512K)\n  --timeout <seconds>        Close idle non-subscribed clients (0 disables)\n  --requirepass <password>   Require AUTH password (overrides X2B_PASSWORD)\n  --poll                     Force std.sys.Poll instead of io_uring\n  -V, --version              Print version and exit\n  -h, --help                 Print this help and exit\n\nEnvironment variables:\n  X2B_ADDR, X2B_MAX_CLIENTS, X2B_AOF, X2B_AOF_SYNC,\n  X2B_AOF_AUTO_COMPACT, X2B_MAX_MEMORY, X2B_EVICTION, X2B_PASSWORD,\n  X2B_MAX_ARGS, X2B_MAX_BULK_SIZE, X2B_MAX_REQ_SIZE, X2B_PUBSUB_BUFFER, X2B_TIMEOUT\n"
 }
 
 priv fn parse_config_from_base(move base: Config, args: [str]) -> ConfigAction fails { ConfigError } {
@@ -35,7 +37,7 @@ priv fn parse_config_from_base(move base: Config, args: [str]) -> ConfigAction f
     while i < args.len() {
         let flag = args[i]
         if flag == "-V" || flag == "--version" {
-            return .PrintAndExit("x2b 0.6.0")
+            return .PrintAndExit("x2b 0.7.0")
         } else if flag == "-h" || flag == "--help" {
             return .PrintAndExit(help_text())
         } else if flag == "--poll" {
@@ -92,7 +94,7 @@ priv fn parse_config_from_base(move base: Config, args: [str]) -> ConfigAction f
             if i + 1 >= args.len() { fail ConfigError { message: "Missing value for $flag." } }
             let raw = args[i + 1]
             let .Some(p) = parse_eviction_policy(raw) else {
-                fail ConfigError { message: "Invalid $flag '$raw'. Use noeviction, allkeys-lru, volatile-lru, or volatile-ttl." }
+                fail ConfigError { message: "Invalid $flag '$raw'. Use noeviction, allkeys-lru, volatile-lru, allkeys-lfu, volatile-lfu, allkeys-random, volatile-random, or volatile-ttl." }
             }
             cfg.eviction = p
             i += 2
@@ -109,6 +111,58 @@ priv fn parse_config_from_base(move base: Config, args: [str]) -> ConfigAction f
             }
             if n < 1 || n > MAX_CLIENTS_CAP { fail ConfigError { message: "Invalid --maxclients '$raw'. Use 1..$MAX_CLIENTS_CAP." } }
             cfg.max_clients = n
+            i += 2
+        } else if flag == "--max-args" {
+            if i + 1 >= args.len() { fail ConfigError { message: "Missing value for --max-args." } }
+            let raw = args[i + 1]
+            let n = try { std.num.parse_u64(raw)? } catch {
+                std.Malformed { .. } => fail ConfigError { message: "Invalid --max-args '$raw'." },
+                std.Overflow {} => fail ConfigError { message: "Invalid --max-args '$raw'." },
+            }
+            if n < 16 || n > 65536 { fail ConfigError { message: "Invalid --max-args '$raw'. Use 16..65536." } }
+            cfg.limits.arg_limit = n
+            i += 2
+        } else if flag == "--max-bulk-size" {
+            if i + 1 >= args.len() { fail ConfigError { message: "Missing value for --max-bulk-size." } }
+            let raw = args[i + 1]
+            let n = try { parse_memory_bytes(raw)? } catch {
+                std.Malformed { .. } => fail ConfigError { message: "Invalid --max-bulk-size '$raw'." },
+                std.Overflow {} => fail ConfigError { message: "Invalid --max-bulk-size '$raw'." },
+            }
+            if n < 1024 || n > MAX_BULK_CAP { fail ConfigError { message: "Invalid --max-bulk-size '$raw'. Use 1024..$MAX_BULK_CAP." } }
+            cfg.limits.bulk_limit = n
+            i += 2
+        } else if flag == "--max-req-size" {
+            if i + 1 >= args.len() { fail ConfigError { message: "Missing value for --max-req-size." } }
+            let raw = args[i + 1]
+            let n = try { parse_memory_bytes(raw)? } catch {
+                std.Malformed { .. } => fail ConfigError { message: "Invalid --max-req-size '$raw'." },
+                std.Overflow {} => fail ConfigError { message: "Invalid --max-req-size '$raw'." },
+            }
+            if n < 4096 || n > 67108864 { fail ConfigError { message: "Invalid --max-req-size '$raw'. Use 4096..67108864." } }
+            cfg.limits.req_limit = n
+            cfg.limits.reply_limit = n
+            cfg.limits.tx_bytes = n
+            i += 2
+        } else if flag == "--pubsub-buffer" {
+            if i + 1 >= args.len() { fail ConfigError { message: "Missing value for --pubsub-buffer." } }
+            let raw = args[i + 1]
+            let n = try { parse_memory_bytes(raw)? } catch {
+                std.Malformed { .. } => fail ConfigError { message: "Invalid --pubsub-buffer '$raw'." },
+                std.Overflow {} => fail ConfigError { message: "Invalid --pubsub-buffer '$raw'." },
+            }
+            if n < 4096 || n > 67108864 { fail ConfigError { message: "Invalid --pubsub-buffer '$raw'. Use 4096..67108864." } }
+            cfg.limits.pubsub_limit = n
+            i += 2
+        } else if flag == "--timeout" {
+            if i + 1 >= args.len() { fail ConfigError { message: "Missing value for --timeout." } }
+            let raw = args[i + 1]
+            let n = try { std.num.parse_u64(raw)? } catch {
+                std.Malformed { .. } => fail ConfigError { message: "Invalid --timeout '$raw'." },
+                std.Overflow {} => fail ConfigError { message: "Invalid --timeout '$raw'." },
+            }
+            if n > 86400 { fail ConfigError { message: "Invalid --timeout '$raw'. Use 0..86400." } }
+            cfg.idle_timeout_ms = (n * 1000).to_i64()
             i += 2
         } else {
             fail ConfigError { message: "Unknown option '$flag'. Run with --help for usage." }
@@ -147,6 +201,9 @@ priv fn parse_config_from_base(move base: Config, args: [str]) -> ConfigAction f
         }
         cfg.addr = "${final_host}:${final_port}"
     }
+    if cfg.limits.req_limit < cfg.limits.bulk_limit + 64 {
+        fail ConfigError { message: "Invalid --max-req-size. Must be at least max-bulk-size + 64." }
+    }
     .Run(move cfg)
 }
 
@@ -177,7 +234,7 @@ priv fn parse_config(args: [str]) -> ConfigAction needs { std.sys.Env } fails { 
     }
     if std.sys.Env.var_non_empty("X2B_EVICTION") is .Some(raw) {
         let .Some(p) = parse_eviction_policy(raw) else {
-            fail ConfigError { message: "Invalid X2B_EVICTION '$raw'. Use noeviction, allkeys-lru, volatile-lru, or volatile-ttl." }
+            fail ConfigError { message: "Invalid X2B_EVICTION '$raw'. Use noeviction, allkeys-lru, volatile-lru, allkeys-lfu, volatile-lfu, allkeys-random, volatile-random, or volatile-ttl." }
         }
         base.eviction = p
     }
@@ -192,6 +249,48 @@ priv fn parse_config(args: [str]) -> ConfigAction needs { std.sys.Env } fails { 
     }
     if std.sys.Env.var_non_empty("X2B_PASSWORD") is .Some(pw) {
         base.password = pw
+    }
+    if std.sys.Env.var_non_empty("X2B_MAX_ARGS") is .Some(raw) {
+        let n = try { std.num.parse_u64(raw)? } catch {
+            std.Malformed { .. } => fail ConfigError { message: "Invalid X2B_MAX_ARGS '$raw'." },
+            std.Overflow {} => fail ConfigError { message: "Invalid X2B_MAX_ARGS '$raw'." },
+        }
+        if n < 16 || n > 65536 { fail ConfigError { message: "Invalid X2B_MAX_ARGS '$raw'. Use 16..65536." } }
+        base.limits.arg_limit = n
+    }
+    if std.sys.Env.var_non_empty("X2B_MAX_BULK_SIZE") is .Some(raw) {
+        let n = try { parse_memory_bytes(raw)? } catch {
+            std.Malformed { .. } => fail ConfigError { message: "Invalid X2B_MAX_BULK_SIZE '$raw'." },
+            std.Overflow {} => fail ConfigError { message: "Invalid X2B_MAX_BULK_SIZE '$raw'." },
+        }
+        if n < 1024 || n > MAX_BULK_CAP { fail ConfigError { message: "Invalid X2B_MAX_BULK_SIZE '$raw'. Use 1024..$MAX_BULK_CAP." } }
+        base.limits.bulk_limit = n
+    }
+    if std.sys.Env.var_non_empty("X2B_MAX_REQ_SIZE") is .Some(raw) {
+        let n = try { parse_memory_bytes(raw)? } catch {
+            std.Malformed { .. } => fail ConfigError { message: "Invalid X2B_MAX_REQ_SIZE '$raw'." },
+            std.Overflow {} => fail ConfigError { message: "Invalid X2B_MAX_REQ_SIZE '$raw'." },
+        }
+        if n < 4096 || n > 67108864 { fail ConfigError { message: "Invalid X2B_MAX_REQ_SIZE '$raw'. Use 4096..67108864." } }
+        base.limits.req_limit = n
+        base.limits.reply_limit = n
+        base.limits.tx_bytes = n
+    }
+    if std.sys.Env.var_non_empty("X2B_PUBSUB_BUFFER") is .Some(raw) {
+        let n = try { parse_memory_bytes(raw)? } catch {
+            std.Malformed { .. } => fail ConfigError { message: "Invalid X2B_PUBSUB_BUFFER '$raw'." },
+            std.Overflow {} => fail ConfigError { message: "Invalid X2B_PUBSUB_BUFFER '$raw'." },
+        }
+        if n < 4096 || n > 67108864 { fail ConfigError { message: "Invalid X2B_PUBSUB_BUFFER '$raw'. Use 4096..67108864." } }
+        base.limits.pubsub_limit = n
+    }
+    if std.sys.Env.var_non_empty("X2B_TIMEOUT") is .Some(raw) {
+        let n = try { std.num.parse_u64(raw)? } catch {
+            std.Malformed { .. } => fail ConfigError { message: "Invalid X2B_TIMEOUT '$raw'." },
+            std.Overflow {} => fail ConfigError { message: "Invalid X2B_TIMEOUT '$raw'." },
+        }
+        if n > 86400 { fail ConfigError { message: "Invalid X2B_TIMEOUT '$raw'. Use 0..86400." } }
+        base.idle_timeout_ms = (n * 1000).to_i64()
     }
     parse_config_from_base(move base, args)?
 }
@@ -217,10 +316,21 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net,
             aof_disabled()
         }
         defer aof_close(move aof)
+        let bg: Option<AsyncAof> = if aof_enabled(aof) && cfg.aof_sync is .EverySec {
+            provide { std.sys.Threads.Live } {
+                async_aof_start()
+            }
+        } else {
+            .None
+        }
+        if bg is .Some(_) { aof.async_mode = true }
+        defer async_aof_opt_stop(move bg, mut aof)
         store.max_memory = cfg.max_memory
         let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
-        serve(listener, move store, mut aof, cfg.max_clients, signals, cfg.force_poll, cfg.password)?
+        serve(listener, move store, mut aof, mut bg, cfg.max_clients, signals, cfg.force_poll, cfg.password, cfg.limits, cfg.idle_timeout_ms)?
+        let final_bg = std.mem.replace(mut bg, .None)
+        async_aof_opt_stop(move final_bg, mut aof)
         aof_finish(mut aof)?
         0
     } catch {
@@ -254,7 +364,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net,
 test "parse_config applies CLI flags over defaults and rejects invalid input" {
     let ver = parse_config_from_base(Config {}, ["--version"])?
     assert match ver {
-        .PrintAndExit(s) => s == "x2b 0.6.0",
+        .PrintAndExit(s) => s == "x2b 0.7.0",
         .Run(_) => false,
     }
     let h = parse_config_from_base(Config {}, ["-h"])?
@@ -272,6 +382,10 @@ test "parse_config applies CLI flags over defaults and rejects invalid input" {
         "--maxmemory-policy", "allkeys-lru",
         "--maxclients", "256",
         "--requirepass", "s3cr3t",
+        "--max-args", "256",
+        "--max-bulk-size", "256K",
+        "--max-req-size", "1M",
+        "--pubsub-buffer", "128K",
         "--poll",
     ])?
     match run {
@@ -284,11 +398,32 @@ test "parse_config applies CLI flags over defaults and rejects invalid input" {
             assert cfg.eviction is .AllKeysLru
             assert cfg.max_clients == 256
             assert cfg.password == "s3cr3t"
+            assert cfg.limits.arg_limit == 256
+            assert cfg.limits.bulk_limit == 262144
+            assert cfg.limits.req_limit == 1048576
+            assert cfg.limits.reply_limit == 1048576
+            assert cfg.limits.tx_bytes == 1048576
+            assert cfg.limits.pubsub_limit == 131072
             assert cfg.force_poll
         },
         .PrintAndExit(_) => assert false,
     }
-    let bad_flags: Vec<Vec<str>> = [["--nope"], ["--port", "0"], ["--port"], ["--maxclients", "0"], ["--maxclients", "1048576"], ["--aof-sync", "bad"], ["--requirepass"]]
+    let bad_flags: Vec<Vec<str>> = [
+        ["--nope"],
+        ["--port", "0"],
+        ["--port"],
+        ["--maxclients", "0"],
+        ["--maxclients", "1048576"],
+        ["--aof-sync", "bad"],
+        ["--requirepass"],
+        ["--max-args", "8"],
+        ["--max-args", "70000"],
+        ["--max-bulk-size", "512"],
+        ["--max-bulk-size", "3M"],
+        ["--max-req-size", "1024"],
+        ["--max-bulk-size", "1M", "--max-req-size", "512K"],
+        ["--pubsub-buffer", "512"],
+    ]
     for args in bad_flags {
         let failed = try {
             let _ = parse_config_from_base(Config {}, args)?

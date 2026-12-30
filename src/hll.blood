@@ -1,0 +1,434 @@
+namespace x2b
+
+priv const HLL_REGISTERS: u64 = 16384
+priv const HLL_SPARSE_MAX: u64 = 512
+priv const HLL_OVERHEAD: u64 = 64
+priv const HLL_SEED: u64 = 0xadc83b19u64
+priv const HLL_ALPHA_M_SQ: f64 = 193632089.38343018 // (0.7213 / (1.0 + 1.079 / 16384.0)) * 16384.0 * 16384.0
+
+struct HllVal {
+    is_dense: bool = false,
+    sparse: Vec<u32> = [],
+    dense: Vec<u8> = [],
+    byte_cost: u64 = HLL_OVERHEAD,
+}
+
+@inline
+priv fn hll_recompute_cost(mut h: HllVal) {
+    h.byte_cost = if h.is_dense {
+        HLL_OVERHEAD + h.dense.len()
+    } else {
+        HLL_OVERHEAD + h.sparse.len() * 4
+    }
+}
+
+fn hll_reset(mut h: HllVal) {
+    h.is_dense = false
+    h.sparse = []
+    h.dense = []
+    h.byte_cost = HLL_OVERHEAD
+}
+
+fn hll_allocated_bytes(h: HllVal) -> u64 {
+    h.sparse.cap() * 4 + h.dense.cap()
+}
+
+fn hll_clone(src: HllVal) -> HllVal {
+    if src.is_dense {
+        let dense: Vec<u8> = Vec.with_capacity_u8(HLL_REGISTERS)
+        dense.push_bytes(src.dense)
+        HllVal { is_dense: true, sparse: [], dense: move dense, byte_cost: HLL_OVERHEAD + HLL_REGISTERS }
+    } else {
+        let sparse: Vec<u32> = Vec.with_capacity(src.sparse.len())
+        for entry in src.sparse {
+            sparse.push(entry)
+        }
+        let cost = HLL_OVERHEAD + sparse.len() * 4
+        HllVal { is_dense: false, sparse: move sparse, dense: [], byte_cost: cost }
+    }
+}
+
+@overflow(wrap)
+priv fn hll_murmur64a(data: [u8]) -> u64 {
+    let m: u64 = 0xc6a4a7935bd1e995u64
+    let r: u64 = 47u64
+    let len = data.len()
+    let h = HLL_SEED ^ (len * m)
+    let blocks = len / 8
+    for i in 0..blocks {
+        let k = std.bytes.load_u64_le(data, i * 8)
+        k = k * m
+        k = k ^ (k >> r)
+        k = k * m
+        h = h ^ k
+        h = h * m
+    }
+    let tail_off = blocks * 8
+    let rem = len - tail_off
+    if rem >= 7 { h = h ^ (data[tail_off + 6].to_u64() << 48) }
+    if rem >= 6 { h = h ^ (data[tail_off + 5].to_u64() << 40) }
+    if rem >= 5 { h = h ^ (data[tail_off + 4].to_u64() << 32) }
+    if rem >= 4 { h = h ^ (data[tail_off + 3].to_u64() << 24) }
+    if rem >= 3 { h = h ^ (data[tail_off + 2].to_u64() << 16) }
+    if rem >= 2 { h = h ^ (data[tail_off + 1].to_u64() << 8) }
+    if rem >= 1 {
+        h = h ^ data[tail_off].to_u64()
+        h = h * m
+    }
+    h = h ^ (h >> r)
+    h = h * m
+    h = h ^ (h >> r)
+    h
+}
+
+@inline
+priv fn hll_pat_len(elem: [u8]) -> (u64, u8) {
+    let hash = hll_murmur64a(elem)
+    let reg = hash & 0x3fffu64
+    let bits = (hash >> 14) | (1u64 << 50)
+    let run = std.u64.trailing_zeros(bits) + 1
+    (reg, run.to_u8())
+}
+
+priv fn hll_promote_dense(mut h: HllVal) {
+    if h.is_dense { return }
+    let dense: Vec<u8> = Vec.filled(HLL_REGISTERS, 0u8)
+    for entry in h.sparse {
+        let reg = (entry >> 8).to_u64()
+        let val = (entry & 0xffu32).to_u8()
+        if val > dense[reg] {
+            dense[reg] = val
+        }
+    }
+    h.sparse = []
+    h.dense = move dense
+    h.is_dense = true
+    hll_recompute_cost(mut h)
+}
+
+priv fn hll_set_reg(mut h: HllVal, reg: u64, val: u8) -> bool {
+    if h.is_dense {
+        if val > h.dense[reg] {
+            h.dense[reg] = val
+            return true
+        }
+        return false
+    }
+    let lo: u64 = 0
+    let hi: u64 = h.sparse.len()
+    let target_reg = reg.to_u32()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let mid_reg = h.sparse[mid] >> 8
+        if mid_reg < target_reg {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo < h.sparse.len() && (h.sparse[lo] >> 8) == target_reg {
+        let cur = (h.sparse[lo] & 0xffu32).to_u8()
+        if val > cur {
+            h.sparse[lo] = (target_reg << 8) | val.to_u32()
+            return true
+        }
+        return false
+    }
+    if h.sparse.len() >= HLL_SPARSE_MAX {
+        hll_promote_dense(mut h)
+        h.dense[reg] = val
+        return true
+    }
+    let n = h.sparse.len()
+    h.sparse.push(0u32)
+    let j = n
+    while j > lo {
+        h.sparse[j] = h.sparse[j - 1]
+        j -= 1
+    }
+    h.sparse[lo] = (target_reg << 8) | val.to_u32()
+    hll_recompute_cost(mut h)
+    true
+}
+
+fn hll_add(mut h: HllVal, elem: [u8]) -> bool {
+    let (reg, val) = hll_pat_len(elem)
+    hll_set_reg(mut h, reg, val)
+}
+
+fn hll_merge_into(mut dst: HllVal, src: HllVal) {
+    if src.is_dense {
+        hll_promote_dense(mut dst)
+        let i: u64 = 0
+        while i + 32 <= HLL_REGISTERS {
+            let a = std.simd.u8x32.load_slice(dst.dense, i)
+            let b = std.simd.u8x32.load_slice(src.dense, i)
+            let m = std.simd.u8x32.max(a, b)
+            std.simd.u8x32.store_slice(m, mut dst.dense, i)
+            i += 32
+        }
+        while i < HLL_REGISTERS {
+            if src.dense[i] > dst.dense[i] {
+                dst.dense[i] = src.dense[i]
+            }
+            i += 1
+        }
+    } else {
+        for entry in src.sparse {
+            let reg = (entry >> 8).to_u64()
+            let val = (entry & 0xffu32).to_u8()
+            let _ = hll_set_reg(mut dst, reg, val)
+        }
+    }
+}
+
+fn hll_count(h: HllVal) -> u64 {
+    let sum: f64 = 0.0
+    let zero_regs: u64 = 0
+    if h.is_dense {
+        for i in 0..HLL_REGISTERS {
+            let v = h.dense[i]
+            if v == 0u8 {
+                zero_regs += 1
+                sum += 1.0
+            } else {
+                let p = (1u64 << v.to_u64()).to_f64()
+                sum += 1.0 / p
+            }
+        }
+    } else {
+        zero_regs = HLL_REGISTERS - h.sparse.len()
+        sum = zero_regs.to_f64()
+        for entry in h.sparse {
+            let v = (entry & 0xffu32).to_u64()
+            let p = (1u64 << v).to_f64()
+            sum += 1.0 / p
+        }
+    }
+    if sum <= 0.0 { return 0 }
+    let est = HLL_ALPHA_M_SQ / sum
+    if est <= 2.5 * HLL_REGISTERS.to_f64() && zero_regs > 0 {
+        est = HLL_REGISTERS.to_f64() * std.f64.ln(HLL_REGISTERS.to_f64() / zero_regs.to_f64())
+    }
+    (est + 0.5).to_u64()
+}
+
+fn hll_encode_payload(h: HllVal, mut out: std.bytes.Bytes) {
+    if h.is_dense {
+        out.push_bytes(h.dense)
+    } else {
+        for entry in h.sparse {
+            out.push_u32_le(entry)
+        }
+    }
+}
+
+fn hll_decode_payload(is_dense: bool, payload: [u8]) -> Option<HllVal> {
+    if is_dense {
+        if payload.len() != HLL_REGISTERS { return .None }
+        for b in payload {
+            if b > 51u8 { return .None }
+        }
+        let dense: Vec<u8> = Vec.with_capacity_u8(HLL_REGISTERS)
+        dense.push_bytes(payload)
+        .Some(HllVal { is_dense: true, sparse: [], dense: move dense, byte_cost: HLL_OVERHEAD + HLL_REGISTERS })
+    } else {
+        if payload.len() % 4 != 0 { return .None }
+        let n = payload.len() / 4
+        if n > HLL_SPARSE_MAX { return .None }
+        let sparse: Vec<u32> = Vec.with_capacity(n)
+        let prev_reg: u64 = 0
+        for i in 0..n {
+            let entry = std.bytes.load_u32_le(payload, i * 4)
+            let reg = (entry >> 8).to_u64()
+            let val = entry & 0xffu32
+            if reg >= HLL_REGISTERS || val > 51u32 || (i > 0 && reg <= prev_reg) { return .None }
+            prev_reg = reg
+            sparse.push(entry)
+        }
+        let cost = HLL_OVERHEAD + n * 4
+        .Some(HllVal { is_dense: false, sparse: move sparse, dense: [], byte_cost: cost })
+    }
+}
+
+@cold
+fn exec_hll_cmd(
+    mut store: Store,
+    mut aof: Aof,
+    cmd: Cmd,
+    bytes: [u8],
+    spans: [Span],
+    now_ms: i64,
+    mut out: std.bytes.Bytes,
+) fails { OutOfMemory, WrongType } {
+    let count = spans.len()
+    match cmd {
+        .Pfadd => {
+            if count < 2 { return wrong_arity(mut out, "pfadd") }
+            let key = arg(bytes, spans, 1)
+            let existing = lookup(mut store, key, now_ms)
+            let is_new = existing is .None
+            let changed = false
+            if existing is .Some(idx) {
+                if !(entry_kind(store, idx) is .Hll) { fail WrongType {} }
+                if count > 2 && store.max_memory > 0 {
+                    let h0 = store.hlls[store.entries[idx].val_word]
+                    let est: u64 = 0
+                    if !h0.is_dense {
+                        let new_regs: u64 = 0
+                        let seen: Vec<u64> = Vec.with_capacity(count - 2)
+                        for i in 2..count {
+                            let (reg, _) = hll_pat_len(arg(bytes, spans, i))
+                            let dup = for sr in seen {
+                                if sr == reg { break true }
+                            } else { false }
+                            if dup { continue }
+                            let target_reg = reg.to_u32()
+                            let lo: u64 = 0
+                            let hi: u64 = h0.sparse.len()
+                            while lo < hi {
+                                let mid = lo + (hi - lo) / 2
+                                if (h0.sparse[mid] >> 8) < target_reg { lo = mid + 1 } else { hi = mid }
+                            }
+                            let already = lo < h0.sparse.len() && (h0.sparse[lo] >> 8) == target_reg
+                            if !already {
+                                seen.push(reg)
+                                new_regs += 1
+                            }
+                        }
+                        if new_regs > 0 {
+                            let cur_bytes = h0.sparse.len() * 4
+                            if h0.sparse.len() + new_regs > HLL_SPARSE_MAX {
+                                est = if HLL_REGISTERS > cur_bytes { HLL_REGISTERS - cur_bytes } else { 0 }
+                            } else {
+                                est = new_regs * 4
+                            }
+                        }
+                    }
+                    if est > 0 {
+                        ensure_memory(mut store, mut aof, est, now_ms, true, key)?
+                    }
+                }
+                let .Some(idx2) = lookup(mut store, key, now_ms) else {
+                    number(mut out, 0)
+                    return
+                }
+                let hid = store.entries[idx2].val_word
+                let old_cost = store.hlls[hid].byte_cost
+                for i in 2..count {
+                    if hll_add(mut store.hlls[hid], arg(bytes, spans, i)) {
+                        changed = true
+                    }
+                }
+                adjust_used_bytes(mut store, old_cost, store.hlls[hid].byte_cost)
+            } else {
+                let h = HllVal {}
+                for i in 2..count {
+                    let _ = hll_add(mut h, arg(bytes, spans, i))
+                }
+                let cost = h.byte_cost
+                if store.max_memory > 0 {
+                    ensure_memory(mut store, mut aof, ENTRY_OVERHEAD + key.len() + cost, now_ms, false, "")?
+                }
+                let hid = alloc_hll_slot(mut store, move h)
+                let _ = insert_raw_entry(mut store, key, .Hll, hid.to_u64(), cost, NO_EXPIRY, now_ms)
+                changed = true
+            }
+            if is_new {
+                let wrap_tx = !aof.in_tx && aof_enabled(aof)
+                if wrap_tx { aof_tx_begin(mut aof) }
+                defer if wrap_tx { aof_tx_commit(mut aof) }
+                aof_del(mut aof, key)
+                if count > 2 {
+                    for i in 2..count {
+                        aof_pfadd(mut aof, key, arg(bytes, spans, i))
+                    }
+                } else {
+                    aof_pfset(mut aof, key, false, [])
+                }
+            } else if count > 2 && changed {
+                let wrap_tx = !aof.in_tx && aof_enabled(aof) && count > 3
+                if wrap_tx { aof_tx_begin(mut aof) }
+                defer if wrap_tx { aof_tx_commit(mut aof) }
+                for i in 2..count {
+                    aof_pfadd(mut aof, key, arg(bytes, spans, i))
+                }
+            }
+            if changed { note_key_mutated(mut store, key) }
+            number(mut out, if changed { 1 } else { 0 })
+        },
+        .Pfcount => {
+            if count < 2 { return wrong_arity(mut out, "pfcount") }
+            if count == 2 {
+                let key = arg(bytes, spans, 1)
+                let .Some(idx) = lookup(mut store, key, now_ms) else {
+                    number(mut out, 0)
+                    return
+                }
+                if !(entry_kind(store, idx) is .Hll) { fail WrongType {} }
+                number(mut out, hll_count(store.hlls[store.entries[idx].val_word]).to_i64())
+                return
+            }
+            let merged = HllVal {}
+            for i in 1..count {
+                let key = arg(bytes, spans, i)
+                if lookup(mut store, key, now_ms) is .Some(idx) {
+                    if !(entry_kind(store, idx) is .Hll) { fail WrongType {} }
+                    hll_merge_into(mut merged, store.hlls[store.entries[idx].val_word])
+                }
+            }
+            number(mut out, hll_count(merged).to_i64())
+        },
+        .Pfmerge => {
+            if count < 2 { return wrong_arity(mut out, "pfmerge") }
+            let dst = arg(bytes, spans, 1)
+            let merged = HllVal {}
+            let dst_existing: Option<u64> = lookup(mut store, dst, now_ms)
+            let dst_is_new = dst_existing is .None
+            let old_dst_cost: u64 = match dst_existing {
+                .Some(didx) => {
+                    if !(entry_kind(store, didx) is .Hll) { fail WrongType {} }
+                    entry_bytes_in_store(store, didx)
+                },
+                .None => 0,
+            }
+            for i in 1..count {
+                let key = arg(bytes, spans, i)
+                if lookup(mut store, key, now_ms) is .Some(idx) {
+                    if !(entry_kind(store, idx) is .Hll) { fail WrongType {} }
+                    hll_merge_into(mut merged, store.hlls[store.entries[idx].val_word])
+                }
+            }
+            let cost = merged.byte_cost
+            let new_dst_bytes = ENTRY_OVERHEAD + dst.len() + cost
+            if store.max_memory > 0 && new_dst_bytes > old_dst_cost {
+                ensure_memory(mut store, mut aof, new_dst_bytes - old_dst_cost, now_ms, !dst_is_new, dst)?
+            }
+            let is_dense = merged.is_dense
+            let raw = std.bytes.Bytes.new()
+            hll_encode_payload(merged, mut raw)
+            if lookup(mut store, dst, now_ms) is .Some(idx) {
+                if !(entry_kind(store, idx) is .Hll) { fail WrongType {} }
+                let hid = store.entries[idx].val_word
+                let old_cost = store.hlls[hid].byte_cost
+                store.hlls[hid] = move merged
+                adjust_used_bytes(mut store, old_cost, cost)
+            } else {
+                let hid = alloc_hll_slot(mut store, move merged)
+                let _ = insert_raw_entry(mut store, dst, .Hll, hid.to_u64(), cost, NO_EXPIRY, now_ms)
+            }
+            if dst_is_new {
+                let wrap_tx = !aof.in_tx && aof_enabled(aof)
+                if wrap_tx { aof_tx_begin(mut aof) }
+                defer if wrap_tx { aof_tx_commit(mut aof) }
+                aof_del(mut aof, dst)
+                aof_pfset(mut aof, dst, is_dense, raw)
+            } else {
+                aof_pfset(mut aof, dst, is_dense, raw)
+            }
+            note_key_mutated(mut store, dst)
+            out.push_str("+OK\r\n")
+        },
+        _ => out.push_str("-ERR unknown command\r\n"),
+    }
+}

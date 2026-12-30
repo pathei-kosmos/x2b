@@ -26,9 +26,14 @@ priv const TAG_ZADD: u8 = 23u8
 priv const TAG_ZREM: u8 = 24u8
 priv const TAG_TX_BEGIN: u8 = 25u8
 priv const TAG_TX_END: u8 = 26u8
+priv const TAG_HEXPIRE: u8 = 27u8
+priv const TAG_HPERSIST: u8 = 28u8
+priv const TAG_LINSERT: u8 = 29u8
+priv const TAG_PFADD: u8 = 30u8
+priv const TAG_PFSET: u8 = 31u8
 priv const LEN_MASK: u32 = 0x003fffffu32
 priv const LEN_TAG_SHIFT: u32 = 22u32
-priv const MAX_RECORD_LEN: u64 = 5 + (ARG_LIMIT - 1) * (4 + BULK_LIMIT)
+priv const MAX_RECORD_LEN: u64 = LEN_MASK.to_u64()
 priv const MAX_TX_RECORD_LEN: u64 = LEN_MASK.to_u64()
 priv const SYNC_INTERVAL_MS: i64 = 1000
 const DEFAULT_AUTO_COMPACT_BYTES: u64 = 67108864
@@ -61,6 +66,14 @@ linear struct Aof {
     dirty: bool,
     in_tx: bool,
     tx_buf: std.bytes.Bytes,
+    rewriting: bool = false,
+    rewrite_buf: std.bytes.Bytes = std.bytes.Bytes.new(),
+    bg_sync_inflight: bool = false,
+    bg_compact_inflight: bool = false,
+    async_mode: bool = false,
+    write_seq: u64 = 0,
+    sync_seq: u64 = 0,
+    compact_retry_at_ms: i64 = 0,
 }
 
 priv fn push_header(mut out: std.bytes.Bytes) {
@@ -312,11 +325,50 @@ priv fn encode_mset(mut buf: std.bytes.Bytes, bytes: [u8], spans: [Span]) {
 
 fn aof_mset(mut aof: Aof, bytes: [u8], spans: [Span]) {
     if !aof_enabled(aof) { return }
+    let body_len: u64 = 5
+    let i: u64 = 1
+    while i < spans.len() {
+        body_len += 8 + arg(bytes, spans, i).len() + arg(bytes, spans, i + 1).len()
+        i += 2
+    }
+    if body_len > MAX_RECORD_LEN {
+        let wrap_tx = !aof.in_tx
+        if wrap_tx { aof_tx_begin(mut aof) }
+        defer if wrap_tx { aof_tx_commit(mut aof) }
+        let j: u64 = 1
+        while j < spans.len() {
+            aof_put(mut aof, arg(bytes, spans, j), arg(bytes, spans, j + 1), NO_EXPIRY)
+            j += 2
+        }
+        return
+    }
     if aof.in_tx {
         encode_mset(mut aof.tx_buf, bytes, spans)
     } else {
         encode_mset(mut aof.pending, bytes, spans)
     }
+}
+
+fn aof_mdel(mut aof: Aof, bytes: [u8], key_spans: [Span]) {
+    if !aof_enabled(aof) || key_spans.is_empty() { return }
+    let body_len: u64 = 5
+    for sp in key_spans {
+        body_len += 4 + (sp.end - sp.start)
+    }
+    if body_len > MAX_RECORD_LEN {
+        let wrap_tx = !aof.in_tx
+        if wrap_tx { aof_tx_begin(mut aof) }
+        defer if wrap_tx { aof_tx_commit(mut aof) }
+        for sp in key_spans {
+            aof_del(mut aof, bytes[sp.start..sp.end])
+        }
+        return
+    }
+    let start = aof_mdel_begin(mut aof)
+    for sp in key_spans {
+        aof_mdel_key(mut aof, bytes[sp.start..sp.end])
+    }
+    aof_mdel_finish(mut aof, start, key_spans.len())
 }
 
 fn aof_mdel_begin(mut aof: Aof) -> u64 {
@@ -527,6 +579,50 @@ fn aof_zadd(mut aof: Aof, key: [u8], member: [u8], score: f64) {
     else { encode_zadd(mut aof.pending, key, member, score) }
 }
 
+priv fn encode_hexpire(mut buf: std.bytes.Bytes, key: [u8], field: [u8], abs_ms: i64) {
+    let start = buf.len()
+    buf.push_u64_le(0u64)
+    buf.push_byte(TAG_HEXPIRE)
+    buf.push_u32_le(key.len().to_u32())
+    buf.push_u32_le(field.len().to_u32())
+    buf.push_u64_le(abs_ms.to_u64())
+    buf.push_bytes(key)
+    buf.push_bytes(field)
+    finish_record(mut buf, start)
+}
+
+priv fn encode_linsert(mut buf: std.bytes.Bytes, key: [u8], pivot: [u8], elem: [u8], before: bool) {
+    let start = buf.len()
+    buf.push_u64_le(0u64)
+    buf.push_byte(TAG_LINSERT)
+    buf.push_byte(if before { 1u8 } else { 0u8 })
+    buf.push_u32_le(key.len().to_u32())
+    buf.push_u32_le(pivot.len().to_u32())
+    buf.push_u32_le(elem.len().to_u32())
+    buf.push_bytes(key)
+    buf.push_bytes(pivot)
+    buf.push_bytes(elem)
+    finish_record(mut buf, start)
+}
+
+fn aof_hexpire(mut aof: Aof, key: [u8], field: [u8], abs_ms: i64) {
+    if !aof_enabled(aof) { return }
+    if aof.in_tx { encode_hexpire(mut aof.tx_buf, key, field, abs_ms) }
+    else { encode_hexpire(mut aof.pending, key, field, abs_ms) }
+}
+
+fn aof_hpersist(mut aof: Aof, key: [u8], field: [u8]) {
+    if !aof_enabled(aof) { return }
+    if aof.in_tx { encode_k1_tag(mut aof.tx_buf, TAG_HPERSIST, key, field) }
+    else { encode_k1_tag(mut aof.pending, TAG_HPERSIST, key, field) }
+}
+
+fn aof_linsert(mut aof: Aof, key: [u8], pivot: [u8], elem: [u8], before: bool) {
+    if !aof_enabled(aof) { return }
+    if aof.in_tx { encode_linsert(mut aof.tx_buf, key, pivot, elem, before) }
+    else { encode_linsert(mut aof.pending, key, pivot, elem, before) }
+}
+
 fn aof_zrem(mut aof: Aof, key: [u8], member: [u8]) {
     if !aof_enabled(aof) { return }
     if aof.in_tx { encode_k1_tag(mut aof.tx_buf, TAG_ZREM, key, member) }
@@ -648,7 +744,7 @@ priv fn validate_inner_record(body: [u8]) fails { CorruptLog } {
         let fl = std.bytes.load_u32_le(body, 5).to_u64()
         let vl = std.bytes.load_u32_le(body, 9).to_u64()
         if rec_len != 13 + kl + fl + vl { fail CorruptLog { reason: "malformed AOF record" } }
-    } else if tag == TAG_HDEL || tag == TAG_LPUSH || tag == TAG_RPUSH || tag == TAG_SADD || tag == TAG_SREM || tag == TAG_ZREM {
+    } else if tag == TAG_HDEL || tag == TAG_LPUSH || tag == TAG_RPUSH || tag == TAG_SADD || tag == TAG_SREM || tag == TAG_ZREM || tag == TAG_PFADD {
         if rec_len < 9 { fail CorruptLog { reason: "malformed AOF record" } }
         let kl = std.bytes.load_u32_le(body, 1).to_u64()
         let al = std.bytes.load_u32_le(body, 5).to_u64()
@@ -676,6 +772,30 @@ priv fn validate_inner_record(body: [u8]) fails { CorruptLog } {
         let kl = std.bytes.load_u32_le(body, 1).to_u64()
         let ml = std.bytes.load_u32_le(body, 5).to_u64()
         if rec_len != 17 + kl + ml { fail CorruptLog { reason: "malformed AOF record" } }
+    } else if tag == TAG_HEXPIRE {
+        if rec_len < 17 { fail CorruptLog { reason: "malformed AOF record" } }
+        let kl = std.bytes.load_u32_le(body, 1).to_u64()
+        let fl = std.bytes.load_u32_le(body, 5).to_u64()
+        if rec_len != 17 + kl + fl { fail CorruptLog { reason: "malformed AOF record" } }
+    } else if tag == TAG_HPERSIST {
+        if rec_len < 9 { fail CorruptLog { reason: "malformed AOF record" } }
+        let kl = std.bytes.load_u32_le(body, 1).to_u64()
+        let fl = std.bytes.load_u32_le(body, 5).to_u64()
+        if rec_len != 9 + kl + fl { fail CorruptLog { reason: "malformed AOF record" } }
+    } else if tag == TAG_LINSERT {
+        if rec_len < 14 { fail CorruptLog { reason: "malformed AOF record" } }
+        let kl = std.bytes.load_u32_le(body, 2).to_u64()
+        let pl = std.bytes.load_u32_le(body, 6).to_u64()
+        let el = std.bytes.load_u32_le(body, 10).to_u64()
+        if rec_len != 14 + kl + pl + el { fail CorruptLog { reason: "malformed AOF record" } }
+    } else if tag == TAG_PFSET {
+        if rec_len < 10 { fail CorruptLog { reason: "malformed AOF record" } }
+        let is_dense = body[1]
+        let kl = std.bytes.load_u32_le(body, 2).to_u64()
+        let pl = std.bytes.load_u32_le(body, 6).to_u64()
+        if (is_dense != 0u8 && is_dense != 1u8) || rec_len != 10 + kl + pl {
+            fail CorruptLog { reason: "malformed AOF record" }
+        }
     } else {
         fail CorruptLog { reason: "malformed AOF record" }
     }
@@ -804,9 +924,104 @@ priv fn apply_inner_record(body: [u8], mut store: Store, mono_now_ms: i64, wall_
     } else if tag == TAG_ZREM {
         let kl = std.bytes.load_u32_le(body, 1).to_u64()
         let _ = try { zset_rem_member(mut store, body[9..9 + kl], body[9 + kl..rec_len], NO_EXPIRY)? } catch { WrongType {} => fail CorruptLog { reason: "type mismatch in AOF" } }
+    } else if tag == TAG_HEXPIRE {
+        let kl = std.bytes.load_u32_le(body, 1).to_u64()
+        let abs_ms = std.bytes.load_u64_le(body, 9).to_i64()
+        let key = body[17..17 + kl]
+        let field = body[17 + kl..rec_len]
+        let deadline = mono_from_abs(mono_now_ms, wall_now_ms, abs_ms) ?? expired_at
+        try {
+            let _ = hash_set_field_expiry(mut store, key, field, deadline, NO_EXPIRY)?
+        } catch {
+            WrongType {} => fail CorruptLog { reason: "type mismatch in AOF" },
+            OutOfMemory {} => fail CorruptLog { reason: "arena limit in AOF" },
+        }
+    } else if tag == TAG_HPERSIST {
+        let kl = std.bytes.load_u32_le(body, 1).to_u64()
+        let key = body[9..9 + kl]
+        let field = body[9 + kl..rec_len]
+        try {
+            let _ = hash_set_field_expiry(mut store, key, field, NO_EXPIRY, NO_EXPIRY)?
+        } catch {
+            WrongType {} => fail CorruptLog { reason: "type mismatch in AOF" },
+            OutOfMemory {} => fail CorruptLog { reason: "arena limit in AOF" },
+        }
+    } else if tag == TAG_LINSERT {
+        let before = (body[1] & 1u8) != 0u8
+        let kl = std.bytes.load_u32_le(body, 2).to_u64()
+        let pl = std.bytes.load_u32_le(body, 6).to_u64()
+        let key = body[14..14 + kl]
+        let pivot = body[14 + kl..14 + kl + pl]
+        let elem = body[14 + kl + pl..rec_len]
+        try {
+            let _ = list_apply_insert(mut store, key, pivot, elem, before, NO_EXPIRY)?
+        } catch {
+            WrongType {} => fail CorruptLog { reason: "type mismatch in AOF" },
+            OutOfMemory {} => fail CorruptLog { reason: "arena limit in AOF" },
+        }
+    } else if tag == TAG_PFADD {
+        let kl = std.bytes.load_u32_le(body, 1).to_u64()
+        let key = body[9..9 + kl]
+        let elem = body[9 + kl..rec_len]
+        if lookup(mut store, key, NO_EXPIRY) is .Some(idx) {
+            if !(entry_kind(store, idx) is .Hll) { fail CorruptLog { reason: "type mismatch in AOF" } }
+            let hid = store.entries[idx].val_word
+            let old_cost = store.hlls[hid].byte_cost
+            let _ = hll_add(mut store.hlls[hid], elem)
+            adjust_used_bytes(mut store, old_cost, store.hlls[hid].byte_cost)
+        } else {
+            let h = HllVal {}
+            let _ = hll_add(mut h, elem)
+            let cost = h.byte_cost
+            let hid = alloc_hll_slot(mut store, move h)
+            let _ = insert_raw_entry(mut store, key, .Hll, hid.to_u64(), cost, NO_EXPIRY, NO_EXPIRY)
+        }
+    } else if tag == TAG_PFSET {
+        let is_dense = body[1] != 0u8
+        let kl = std.bytes.load_u32_le(body, 2).to_u64()
+        let key = body[10..10 + kl]
+        let payload = body[10 + kl..rec_len]
+        let .Some(h) = hll_decode_payload(is_dense, payload) else {
+            fail CorruptLog { reason: "malformed AOF record" }
+        }
+        let cost = h.byte_cost
+        if lookup(mut store, key, NO_EXPIRY) is .Some(idx) {
+            if !(entry_kind(store, idx) is .Hll) { fail CorruptLog { reason: "type mismatch in AOF" } }
+            let hid = store.entries[idx].val_word
+            let old_cost = store.hlls[hid].byte_cost
+            store.hlls[hid] = move h
+            adjust_used_bytes(mut store, old_cost, cost)
+        } else {
+            let hid = alloc_hll_slot(mut store, move h)
+            let _ = insert_raw_entry(mut store, key, .Hll, hid.to_u64(), cost, NO_EXPIRY, NO_EXPIRY)
+        }
     } else {
         fail CorruptLog { reason: "malformed AOF record" }
     }
+}
+
+priv fn encode_pfset(mut buf: std.bytes.Bytes, key: [u8], is_dense: bool, payload: [u8]) {
+    let start = buf.len()
+    buf.push_u64_le(0u64)
+    buf.push_byte(TAG_PFSET)
+    buf.push_byte(if is_dense { 1u8 } else { 0u8 })
+    buf.push_u32_le(key.len().to_u32())
+    buf.push_u32_le(payload.len().to_u32())
+    buf.push_bytes(key)
+    buf.push_bytes(payload)
+    finish_record(mut buf, start)
+}
+
+fn aof_pfadd(mut aof: Aof, key: [u8], elem: [u8]) {
+    if !aof_enabled(aof) { return }
+    if aof.in_tx { encode_k1_tag(mut aof.tx_buf, TAG_PFADD, key, elem) }
+    else { encode_k1_tag(mut aof.pending, TAG_PFADD, key, elem) }
+}
+
+fn aof_pfset(mut aof: Aof, key: [u8], is_dense: bool, payload: [u8]) {
+    if !aof_enabled(aof) { return }
+    if aof.in_tx { encode_pfset(mut aof.tx_buf, key, is_dense, payload) }
+    else { encode_pfset(mut aof.pending, key, is_dense, payload) }
 }
 
 priv fn validate_tx_stream(stream: [u8]) fails { CorruptLog } {
@@ -1000,6 +1215,9 @@ fn aof_open(
 fn aof_flush(mut aof: Aof, now_ms: i64) needs { std.sys.Fs } fails { AofError } {
     if aof.pending.is_empty() { return }
     if aof.fd is .Some(fd) {
+        if aof.rewriting {
+            aof.rewrite_buf.push_bytes(aof.pending)
+        }
         try { std.sys.Fs.write_all(fd, aof.pending)? } catch {
             err => {
                 // Drop the buffered slice so defer aof_close never re-writes a partial write.
@@ -1009,11 +1227,12 @@ fn aof_flush(mut aof: Aof, now_ms: i64) needs { std.sys.Fs } fails { AofError } 
             },
         }
         aof.file_bytes += aof.pending.len()
+        aof.write_seq += 1
         aof.pending.clear()
         if !(aof.sync is .No) {
             aof.dirty = true
         }
-        if aof.sync is .Always || (aof.sync is .EverySec && now_ms >= aof.last_sync_ms + SYNC_INTERVAL_MS) {
+        if !aof.async_mode && (aof.sync is .Always || (aof.sync is .EverySec && now_ms >= aof.last_sync_ms + SYNC_INTERVAL_MS)) {
             try { std.sys.Fs.sync(fd, .Ordered)? } catch {
                 err => fail AofError { message: err.kind.message() },
             }
@@ -1053,6 +1272,112 @@ priv fn open_compacted_tmp(base_path: str, mode: u32) -> (str, std.os.Fd) needs 
     fail std.sys.IoError { kind: .Exists, path: base_path.clone() }
 }
 
+priv fn aof_file_mode(aof: Aof) -> u32 needs { std.sys.Fs } {
+    if aof.fd is .Some(cur) {
+        let masked = try { (std.sys.Fs.stat_fd(cur)?.mode & 0x1ffu16).to_u32() } catch {
+            std.sys.IoError { .. } => 0u32,
+        }
+        if masked == 0u32 { 0x1a4u32 } else { masked }
+    } else {
+        0x1a4u32
+    }
+}
+
+priv fn encode_compacted_entry(mut buf: std.bytes.Bytes, store: Store, i: u64, mono_now_ms: i64, wall_now_ms: i64) {
+    let entry = store.entries[i]
+    let abs_exp = abs_from_mono(mono_now_ms, wall_now_ms, entry_expiry(store, i))
+    let key = entry_key(store, i)
+    let k = entry.meta.kind()
+    if k is .StrInt {
+        encode_put_i64(mut buf, key, entry_int(store, i), abs_exp)
+    } else if k is .StrBytes {
+        encode_put(mut buf, key, entry_bytes_val(store, i), abs_exp)
+    } else if k is .HashPacked {
+        let packed = pool_slice(store.pool, ref_from_word(entry.val_word))
+        let n = hash_packed_count(packed)
+        let pos: u64 = 2
+        for _ in 0..n {
+            let flen = std.bytes.load_u16_le(packed, pos).to_u64()
+            let vlen = std.bytes.load_u16_le(packed, pos + 2).to_u64()
+            let fs = pos + 4
+            let vs = fs + flen
+            let nx = vs + vlen
+            encode_kv_tag(mut buf, TAG_HSET, key, packed[fs..vs], packed[vs..nx])
+            pos = nx
+        }
+        if abs_exp != NO_EXPIRY { encode_expire(mut buf, key, abs_exp) }
+    } else if k is .Hash {
+        let h = store.hashes[entry.val_word]
+        let emitted: u64 = 0
+        for hi in 0..h.fields.len() {
+            if hash_val_field_is_expired(h, hi, mono_now_ms) { continue }
+            let fe = h.fields[hi]
+            let fb = h.data[fe.f_off.to_u64()..fe.f_off.to_u64() + fe.f_len.to_u64()]
+            let vb = h.data[fe.v_off.to_u64()..fe.v_off.to_u64() + fe.v_len.to_u64()]
+            encode_kv_tag(mut buf, TAG_HSET, key, fb, vb)
+            emitted += 1
+            let fexp = hash_val_field_expiry(h, hi)
+            if fexp != NO_EXPIRY {
+                let abs_fexp = abs_from_mono(mono_now_ms, wall_now_ms, fexp)
+                encode_hexpire(mut buf, key, fb, abs_fexp)
+            }
+        }
+        if emitted > 0 && abs_exp != NO_EXPIRY { encode_expire(mut buf, key, abs_exp) }
+    } else if k is .ListPacked {
+        let packed = pool_slice(store.pool, ref_from_word(entry.val_word))
+        let n = list_packed_count(packed)
+        let pos: u64 = 2
+        for _ in 0..n {
+            let len = std.bytes.load_u16_le(packed, pos).to_u64()
+            let s = pos + 2
+            let nx = s + len
+            encode_k1_tag(mut buf, TAG_RPUSH, key, packed[s..nx])
+            pos = nx
+        }
+        if abs_exp != NO_EXPIRY { encode_expire(mut buf, key, abs_exp) }
+    } else if k is .List {
+        let l = store.lists[entry.val_word]
+        for li in 0..list_val_len(l) {
+            if list_val_get(l, li) is .Some(elem) {
+                encode_k1_tag(mut buf, TAG_RPUSH, key, elem)
+            }
+        }
+        if abs_exp != NO_EXPIRY { encode_expire(mut buf, key, abs_exp) }
+    } else if k is .Set {
+        let s = store.sets[entry.val_word]
+        let tmp = std.bytes.Bytes.with_capacity(24)
+        for si in 0..set_val_len(s) {
+            encode_k1_tag(mut buf, TAG_SADD, key, set_val_member_at(s, si, mut tmp))
+        }
+        if abs_exp != NO_EXPIRY { encode_expire(mut buf, key, abs_exp) }
+    } else if k is .ZSet {
+        let z = store.zsets[entry.val_word]
+        for zi in 0..zset_val_len(z) {
+            let m = z.members[zi]
+            encode_zadd(mut buf, key, zmember_bytes(z, zi), m.score)
+        }
+        if abs_exp != NO_EXPIRY { encode_expire(mut buf, key, abs_exp) }
+    } else if k is .Hll {
+        let h = store.hlls[entry.val_word]
+        let raw = std.bytes.Bytes.new()
+        hll_encode_payload(h, mut raw)
+        encode_pfset(mut buf, key, h.is_dense, raw)
+        if abs_exp != NO_EXPIRY { encode_expire(mut buf, key, abs_exp) }
+    }
+}
+
+priv fn serialize_compacted_aof(store: Store, mono_now_ms: i64, wall_now_ms: i64) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    push_header(mut buf)
+    for i in 0..store_len(store) {
+        if entry_is_expired(store, i, mono_now_ms) { continue }
+        encode_compacted_entry(mut buf, store, i, mono_now_ms, wall_now_ms)
+    }
+    let out: Vec<u8> = Vec.with_capacity_u8(buf.len())
+    out.push_bytes(buf)
+    out
+}
+
 priv fn write_compacted_aof(
     tmp_path: str,
     target_path: str,
@@ -1069,86 +1394,9 @@ priv fn write_compacted_aof(
     let buf = std.bytes.Bytes.with_capacity(65536)
     push_header(mut buf)
     for i in 0..store_len(store) {
-        let entry = store.entries[i]
-        if expired(entry, mono_now_ms) { continue }
-        let abs_exp = abs_from_mono(mono_now_ms, wall_now_ms, entry.expires_at_ms)
-        let key = entry_key(store, i)
-        let k = entry.meta.kind()
-        if k is .StrInt {
-            encode_put_i64(mut buf, key, entry_int(store, i), abs_exp)
-        } else if k is .StrBytes {
-            encode_put(mut buf, key, entry_bytes_val(store, i), abs_exp)
-        } else if k is .HashPacked {
-            let packed = pool_slice(store.pool, ref_from_word(entry.val_word))
-            let n = hash_packed_count(packed)
-            let pos: u64 = 2
-            for _ in 0..n {
-                let flen = std.bytes.load_u16_le(packed, pos).to_u64()
-                let vlen = std.bytes.load_u16_le(packed, pos + 2).to_u64()
-                let fs = pos + 4
-                let vs = fs + flen
-                let nx = vs + vlen
-                encode_kv_tag(mut buf, TAG_HSET, key, packed[fs..vs], packed[vs..nx])
-                if buf.len() >= 32768 {
-                    std.sys.Fs.write_all(tmp_fd, buf)?
-                    written += buf.len()
-                    buf.clear()
-                }
-                pos = nx
-            }
-            if abs_exp != NO_EXPIRY { encode_expire(mut buf, key, abs_exp) }
-        } else if k is .Hash {
-            let h = store.hashes[entry.val_word]
-            for fe in h.fields {
-                let fb = h.data[fe.f_off.to_u64()..fe.f_off.to_u64() + fe.f_len.to_u64()]
-                let vb = h.data[fe.v_off.to_u64()..fe.v_off.to_u64() + fe.v_len.to_u64()]
-                encode_kv_tag(mut buf, TAG_HSET, key, fb, vb)
-                if buf.len() >= 32768 {
-                    std.sys.Fs.write_all(tmp_fd, buf)?
-                    written += buf.len()
-                    buf.clear()
-                }
-            }
-            if abs_exp != NO_EXPIRY { encode_expire(mut buf, key, abs_exp) }
-        } else if k is .List {
-            let l = store.lists[entry.val_word]
-            for li in 0..list_val_len(l) {
-                if list_val_get(l, li) is .Some(elem) {
-                    encode_k1_tag(mut buf, TAG_RPUSH, key, elem)
-                    if buf.len() >= 32768 {
-                        std.sys.Fs.write_all(tmp_fd, buf)?
-                        written += buf.len()
-                        buf.clear()
-                    }
-                }
-            }
-            if abs_exp != NO_EXPIRY { encode_expire(mut buf, key, abs_exp) }
-        } else if k is .Set {
-            let s = store.sets[entry.val_word]
-            let tmp = std.bytes.Bytes.with_capacity(24)
-            for si in 0..set_val_len(s) {
-                encode_k1_tag(mut buf, TAG_SADD, key, set_val_member_at(s, si, mut tmp))
-                if buf.len() >= 32768 {
-                    std.sys.Fs.write_all(tmp_fd, buf)?
-                    written += buf.len()
-                    buf.clear()
-                }
-            }
-            if abs_exp != NO_EXPIRY { encode_expire(mut buf, key, abs_exp) }
-        } else if k is .ZSet {
-            let z = store.zsets[entry.val_word]
-            for zi in 0..zset_val_len(z) {
-                let m = z.members[zi]
-                encode_zadd(mut buf, key, zmember_bytes(z, zi), m.score)
-                if buf.len() >= 32768 {
-                    std.sys.Fs.write_all(tmp_fd, buf)?
-                    written += buf.len()
-                    buf.clear()
-                }
-            }
-            if abs_exp != NO_EXPIRY { encode_expire(mut buf, key, abs_exp) }
-        }
-        if buf.len() >= 65536 {
+        if entry_is_expired(store, i, mono_now_ms) { continue }
+        encode_compacted_entry(mut buf, store, i, mono_now_ms, wall_now_ms)
+        if buf.len() >= 32768 {
             std.sys.Fs.write_all(tmp_fd, buf)?
             written += buf.len()
             buf.clear()
@@ -1166,14 +1414,7 @@ priv fn write_compacted_aof(
 
 fn aof_compact(mut aof: Aof, mut store: Store, mono_now_ms: i64, wall_now_ms: i64) needs { std.sys.Fs } fails { AofError } {
     if !aof_enabled(aof) { return }
-    let mode: u32 = if aof.fd is .Some(cur) {
-        let masked = try { (std.sys.Fs.stat_fd(cur)?.mode & 0x1ffu16).to_u32() } catch {
-            std.sys.IoError { .. } => 0u32,
-        }
-        if masked == 0u32 { 0x1a4u32 } else { masked }
-    } else {
-        0x1a4u32
-    }
+    let mode = aof_file_mode(aof)
     let (tmp_path, tmp_fd) = try {
         open_compacted_tmp(aof.path, mode)?
     } catch {
@@ -1921,10 +2162,9 @@ test "AOF replay handles mid-replay expiry, large transactions, WRONGTYPE isolat
         let aof_c2 = aof_open("sc_c.aof", .Always, 0, mut s_c2, 300, 1200)?
         defer aof_close(move aof_c2)
         let .Some(lc_idx) = lookup(mut s_c2, "lc", 300) else { assert false }
-        assert entry_kind(s_c2, lc_idx) is .List
-        let lc_val = s_c2.lists[s_c2.entries[lc_idx].val_word]
-        assert list_val_len(lc_val) == 1
-        let .Some(lc_first) = list_val_get(lc_val, 0) else { assert false }
+        assert entry_kind(s_c2, lc_idx) is .ListPacked
+        assert list_len_at(s_c2, lc_idx) == 1
+        let .Some(lc_first) = list_elem_at(s_c2, lc_idx, 0) else { assert false }
         assert std.bytes.eq(lc_first, "b")
         assert pttl(mut s_c2, "lc", 300) == -1
 
@@ -1999,10 +2239,10 @@ test "AOF replay handles mid-replay expiry, large transactions, WRONGTYPE isolat
 
         // HDEL, SREM, and ZREM WRONGTYPE errors must not leak aof.in_tx.
         // RPUSH->expire->GET->RPUSH and SET->expire->GET->SADD must replay cleanly.
-        let s_s3 = Store {}
-        let path_s3 = "s3_replay.aof"
+        let tx_store = Store {}
+        let tx_path = "tx_replay.aof"
         {
-            let aof = aof_open(path_s3, .Always, 0, mut s_s3, 100, 1000)?
+            let aof = aof_open(tx_path, .Always, 0, mut tx_store, 100, 1000)?
             defer aof_close(move aof)
             let sess = Session {}
             let ps = PubSub {}
@@ -2010,49 +2250,49 @@ test "AOF replay handles mid-replay expiry, large transactions, WRONGTYPE isolat
             let out = std.bytes.Bytes.new()
             let buf = std.bytes.Bytes.new()
             buf.push_str("SETskval")
-            execute(mut s_s3, mut sess, mut aof, mut ps, buf, [Span { start: 0, end: 3 }, Span { start: 3, end: 5 }, Span { start: 5, end: 8 }], 100, 900, ServerStats {}, mut ctrl, mut out)
+            execute(mut tx_store, mut sess, mut aof, mut ps, buf, [Span { start: 0, end: 3 }, Span { start: 3, end: 5 }, Span { start: 5, end: 8 }], 100, 900, ServerStats {}, mut ctrl, mut out)
             buf.clear(); buf.push_str("HDELskf1f2")
-            execute(mut s_s3, mut sess, mut aof, mut ps, buf, [Span { start: 0, end: 4 }, Span { start: 4, end: 6 }, Span { start: 6, end: 8 }, Span { start: 8, end: 10 }], 100, 900, ServerStats {}, mut ctrl, mut out)
+            execute(mut tx_store, mut sess, mut aof, mut ps, buf, [Span { start: 0, end: 4 }, Span { start: 4, end: 6 }, Span { start: 6, end: 8 }, Span { start: 8, end: 10 }], 100, 900, ServerStats {}, mut ctrl, mut out)
             assert !aof.in_tx
             buf.clear(); buf.push_str("SREMskm1m2")
-            execute(mut s_s3, mut sess, mut aof, mut ps, buf, [Span { start: 0, end: 4 }, Span { start: 4, end: 6 }, Span { start: 6, end: 8 }, Span { start: 8, end: 10 }], 100, 900, ServerStats {}, mut ctrl, mut out)
+            execute(mut tx_store, mut sess, mut aof, mut ps, buf, [Span { start: 0, end: 4 }, Span { start: 4, end: 6 }, Span { start: 6, end: 8 }, Span { start: 8, end: 10 }], 100, 900, ServerStats {}, mut ctrl, mut out)
             assert !aof.in_tx
             buf.clear(); buf.push_str("ZREMskz1z2")
-            execute(mut s_s3, mut sess, mut aof, mut ps, buf, [Span { start: 0, end: 4 }, Span { start: 4, end: 6 }, Span { start: 6, end: 8 }, Span { start: 8, end: 10 }], 100, 900, ServerStats {}, mut ctrl, mut out)
+            execute(mut tx_store, mut sess, mut aof, mut ps, buf, [Span { start: 0, end: 4 }, Span { start: 4, end: 6 }, Span { start: 6, end: 8 }, Span { start: 8, end: 10 }], 100, 900, ServerStats {}, mut ctrl, mut out)
             assert !aof.in_tx
             buf.clear(); buf.push_str("SETok1")
-            execute(mut s_s3, mut sess, mut aof, mut ps, buf, [Span { start: 0, end: 3 }, Span { start: 3, end: 5 }, Span { start: 5, end: 6 }], 100, 900, ServerStats {}, mut ctrl, mut out)
+            execute(mut tx_store, mut sess, mut aof, mut ps, buf, [Span { start: 0, end: 3 }, Span { start: 3, end: 5 }, Span { start: 5, end: 6 }], 100, 900, ServerStats {}, mut ctrl, mut out)
 
             // RPUSH -> PEXPIRE -> GET (expired) -> RPUSH
             buf.clear(); buf.push_str("RPUSHlra")
-            execute(mut s_s3, mut sess, mut aof, mut ps, buf, [Span { start: 0, end: 5 }, Span { start: 5, end: 7 }, Span { start: 7, end: 8 }], 100, 900, ServerStats {}, mut ctrl, mut out)
+            execute(mut tx_store, mut sess, mut aof, mut ps, buf, [Span { start: 0, end: 5 }, Span { start: 5, end: 7 }, Span { start: 7, end: 8 }], 100, 900, ServerStats {}, mut ctrl, mut out)
             buf.clear(); buf.push_str("PEXPIRElr50")
-            execute(mut s_s3, mut sess, mut aof, mut ps, buf, [Span { start: 0, end: 7 }, Span { start: 7, end: 9 }, Span { start: 9, end: 11 }], 100, 900, ServerStats {}, mut ctrl, mut out)
+            execute(mut tx_store, mut sess, mut aof, mut ps, buf, [Span { start: 0, end: 7 }, Span { start: 7, end: 9 }, Span { start: 9, end: 11 }], 100, 900, ServerStats {}, mut ctrl, mut out)
             buf.clear(); buf.push_str("GETlr")
-            execute(mut s_s3, mut sess, mut aof, mut ps, buf, [Span { start: 0, end: 3 }, Span { start: 3, end: 5 }], 200, 900, ServerStats {}, mut ctrl, mut out)
+            execute(mut tx_store, mut sess, mut aof, mut ps, buf, [Span { start: 0, end: 3 }, Span { start: 3, end: 5 }], 200, 900, ServerStats {}, mut ctrl, mut out)
             buf.clear(); buf.push_str("RPUSHlrb")
-            execute(mut s_s3, mut sess, mut aof, mut ps, buf, [Span { start: 0, end: 5 }, Span { start: 5, end: 7 }, Span { start: 7, end: 8 }], 200, 900, ServerStats {}, mut ctrl, mut out)
+            execute(mut tx_store, mut sess, mut aof, mut ps, buf, [Span { start: 0, end: 5 }, Span { start: 5, end: 7 }, Span { start: 7, end: 8 }], 200, 900, ServerStats {}, mut ctrl, mut out)
 
             // SET -> PEXPIRE -> GET (expired) -> SADD
             buf.clear(); buf.push_str("SETsrold")
-            execute(mut s_s3, mut sess, mut aof, mut ps, buf, [Span { start: 0, end: 3 }, Span { start: 3, end: 5 }, Span { start: 5, end: 8 }], 100, 900, ServerStats {}, mut ctrl, mut out)
+            execute(mut tx_store, mut sess, mut aof, mut ps, buf, [Span { start: 0, end: 3 }, Span { start: 3, end: 5 }, Span { start: 5, end: 8 }], 100, 900, ServerStats {}, mut ctrl, mut out)
             buf.clear(); buf.push_str("PEXPIREsr50")
-            execute(mut s_s3, mut sess, mut aof, mut ps, buf, [Span { start: 0, end: 7 }, Span { start: 7, end: 9 }, Span { start: 9, end: 11 }], 100, 900, ServerStats {}, mut ctrl, mut out)
+            execute(mut tx_store, mut sess, mut aof, mut ps, buf, [Span { start: 0, end: 7 }, Span { start: 7, end: 9 }, Span { start: 9, end: 11 }], 100, 900, ServerStats {}, mut ctrl, mut out)
             buf.clear(); buf.push_str("GETsr")
-            execute(mut s_s3, mut sess, mut aof, mut ps, buf, [Span { start: 0, end: 3 }, Span { start: 3, end: 5 }], 200, 900, ServerStats {}, mut ctrl, mut out)
+            execute(mut tx_store, mut sess, mut aof, mut ps, buf, [Span { start: 0, end: 3 }, Span { start: 3, end: 5 }], 200, 900, ServerStats {}, mut ctrl, mut out)
             buf.clear(); buf.push_str("SADDsrm1")
-            execute(mut s_s3, mut sess, mut aof, mut ps, buf, [Span { start: 0, end: 4 }, Span { start: 4, end: 6 }, Span { start: 6, end: 8 }], 200, 900, ServerStats {}, mut ctrl, mut out)
+            execute(mut tx_store, mut sess, mut aof, mut ps, buf, [Span { start: 0, end: 4 }, Span { start: 4, end: 6 }, Span { start: 6, end: 8 }], 200, 900, ServerStats {}, mut ctrl, mut out)
             aof_flush(mut aof, 200)?
         }
-        let s_s3r = Store {}
-        let aof_s3r = aof_open(path_s3, .Always, 0, mut s_s3r, 300, 1200)?
-        defer aof_close(move aof_s3r)
-        assert lookup(mut s_s3r, "ok", 300) is .Some(_)
-        let .Some(lr_idx) = lookup(mut s_s3r, "lr", 300) else { assert false }
-        assert list_val_len(s_s3r.lists[s_s3r.entries[lr_idx].val_word]) == 1
-        let .Some(sr_idx) = lookup(mut s_s3r, "sr", 300) else { assert false }
-        assert entry_kind(s_s3r, sr_idx) is .Set
-        assert set_val_len(s_s3r.sets[s_s3r.entries[sr_idx].val_word]) == 1
+        let replayed_store = Store {}
+        let replayed_aof = aof_open(tx_path, .Always, 0, mut replayed_store, 300, 1200)?
+        defer aof_close(move replayed_aof)
+        assert lookup(mut replayed_store, "ok", 300) is .Some(_)
+        let .Some(lr_idx) = lookup(mut replayed_store, "lr", 300) else { assert false }
+        assert list_len_at(replayed_store, lr_idx) == 1
+        let .Some(sr_idx) = lookup(mut replayed_store, "sr", 300) else { assert false }
+        assert entry_kind(replayed_store, sr_idx) is .Set
+        assert set_val_len(replayed_store.sets[replayed_store.entries[sr_idx].val_word]) == 1
 
         // aof_flush error clears pending and dirty (preventing double-write in defer aof_close)
         let s_err = Store {}
@@ -2068,5 +2308,38 @@ test "AOF replay handles mid-replay expiry, large transactions, WRONGTYPE isolat
         let failed = try { aof_flush(mut aof_err, 0)?; false } catch { AofError { .. } => true }
         assert failed
         assert aof_err.pending.is_empty() && !aof_err.dirty
+    }
+}
+
+test "oversized MSET exceeding MAX_RECORD_LEN replays atomically via TAG_TX_BEGIN and TAG_TX_END" {
+    provide { std.sys.MemFs() } {
+        let path = "big_mset.aof"
+        let s1 = Store {}
+        let big_val: Vec<u8> = Vec.filled(1048576, 'z')
+        {
+            let aof = aof_open(path, .Always, 0, mut s1, 0, 1000)?
+            defer aof_close(move aof)
+            let buf = std.bytes.Bytes.new()
+            let spans: Vec<Span> = []
+            buf.push_str("MSET")
+            spans.push(Span { start: 0, end: 4 })
+            for i in 0..5 {
+                let ks = buf.len()
+                buf.push_str("bm:$i")
+                spans.push(Span { start: ks, end: buf.len() })
+                let vs = buf.len()
+                buf.push_bytes(big_val)
+                spans.push(Span { start: vs, end: buf.len() })
+            }
+            aof_mset(mut aof, buf, spans)
+            aof_flush(mut aof, 0)?
+        }
+        let s2 = Store {}
+        let aof2 = aof_open(path, .Always, 0, mut s2, 0, 1000)?
+        defer aof_close(move aof2)
+        for i in 0..5 {
+            let .Some(idx) = lookup(mut s2, "bm:$i", 0) else { assert false }
+            assert entry_value_len(s2, idx) == 1048576
+        }
     }
 }

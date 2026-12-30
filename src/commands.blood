@@ -1,7 +1,6 @@
 namespace x2b
 
 const TX_MAX_CMDS: u64 = 1024
-const TX_MAX_BYTES: u64 = 1048576
 priv const WATCH_MAX_KEYS: u64 = 256
 
 @derive(Copy)
@@ -16,6 +15,8 @@ struct WatchedKey {
 struct ServerControl {
     shutdown_requested: bool = false,
     requirepass: str = "",
+    limits: Limits = Limits {},
+    idle_timeout_ms: i64 = 0,
 }
 
 struct Session {
@@ -24,6 +25,7 @@ struct Session {
     proto: Proto = .Resp2,
     closing: bool = false,
     authenticated: bool = true,
+    plain: bool = true,
     sub_count: u64 = 0,
     in_multi: bool = false,
     multi_dirty: bool = false,
@@ -52,12 +54,18 @@ priv fn session_clear_watches(mut store: Store, mut session: Session) {
     }
 }
 
+@inline
+fn session_refresh_plain(mut session: Session) {
+    session.plain = session.authenticated && session.sub_count == 0 && !session.in_multi
+}
+
 priv fn session_clear_tx(mut session: Session) {
     session.in_multi = false
     session.multi_dirty = false
     session.tx_buf.clear()
     session.tx_spans.clear()
     session.tx_cmd_ends.clear()
+    session_refresh_plain(mut session)
 }
 
 fn session_cleanup(mut store: Store, mut session: Session) {
@@ -186,9 +194,70 @@ priv enum Cmd {
     Punsubscribe,
     Publish,
     Pubsub,
-    // Auth & Reset
+    // Auth, Reset & Introspection
     Auth,
     Reset,
+    Object,
+    Memory,
+    // Keys & Strings
+    Copy,
+    RandomKey,
+    Touch,
+    // Hashes
+    Hstrlen,
+    HrandField,
+    HgetDel,
+    HgetEx,
+    HsetEx,
+    Hexpire,
+    Hpexpire,
+    HexpireAt,
+    HpexpireAt,
+    Httl,
+    Hpttl,
+    HexpireTime,
+    HpexpireTime,
+    Hpersist,
+    // Lists
+    LpushX,
+    RpushX,
+    Linsert,
+    Lpos,
+    Lmpop,
+    // Sets
+    Smove,
+    SinterCard,
+    SunionStore,
+    SinterStore,
+    SdiffStore,
+    // Sorted Sets
+    Zmscore,
+    ZrandMember,
+    ZremRangeByRank,
+    ZremRangeByScore,
+    ZlexCount,
+    ZrangeByLex,
+    ZrevRangeByLex,
+    ZremRangeByLex,
+    Zmpop,
+    Zunion,
+    Zinter,
+    Zdiff,
+    ZinterCard,
+    ZunionStore,
+    ZinterStore,
+    ZdiffStore,
+    ZrangeStore,
+    // HyperLogLog & Geo
+    Pfadd,
+    Pfcount,
+    Pfmerge,
+    Geoadd,
+    Geopos,
+    Geodist,
+    Geohash,
+    Geosearch,
+    GeosearchStore,
     Unknown,
 }
 
@@ -248,6 +317,9 @@ priv const CMD4_SPOP: u32 = 0x706f7073u32
 priv const CMD4_ZADD: u32 = 0x6464617au32
 priv const CMD4_ZREM: u32 = 0x6d65727au32
 priv const CMD4_AUTH: u32 = 0x68747561u32
+priv const CMD4_COPY: u32 = 0x79706f63u32
+priv const CMD4_LPOS: u32 = 0x736f706cu32
+priv const CMD4_HTTL: u32 = 0x6c747468u32
 
 @inline(always)
 @overflow(wrap)
@@ -302,6 +374,9 @@ priv fn classify_cold4(w: u32) -> Cmd {
     else if w == CMD4_ZADD { .Zadd }
     else if w == CMD4_ZREM { .Zrem }
     else if w == CMD4_AUTH { .Auth }
+    else if w == CMD4_COPY { .Copy }
+    else if w == CMD4_LPOS { .Lpos }
+    else if w == CMD4_HTTL { .Httl }
     else { .Unknown }
 }
 
@@ -331,6 +406,13 @@ priv fn classify_cold(b: [u8]) -> Cmd {
         else if eq_letters(b, "zscan") { .Zscan }
         else if eq_letters(b, "bitop") { .BitOp }
         else if eq_letters(b, "reset") { .Reset }
+        else if eq_letters(b, "touch") { .Touch }
+        else if eq_letters(b, "lmpop") { .Lmpop }
+        else if eq_letters(b, "zmpop") { .Zmpop }
+        else if eq_letters(b, "smove") { .Smove }
+        else if eq_letters(b, "zdiff") { .Zdiff }
+        else if eq_letters(b, "hpttl") { .Hpttl }
+        else if eq_letters(b, "pfadd") { .Pfadd }
         else { .Unknown }
     } else if n == 6 {
         if eq_letters(b, "select") { .Select }
@@ -358,6 +440,16 @@ priv fn classify_cold(b: [u8]) -> Cmd {
         else if eq_letters(b, "setbit") { .SetBit }
         else if eq_letters(b, "bitpos") { .BitPos }
         else if eq_letters(b, "pubsub") { .Pubsub }
+        else if eq_letters(b, "object") { .Object }
+        else if eq_letters(b, "memory") { .Memory }
+        else if eq_letters(b, "hgetex") { .HgetEx }
+        else if eq_letters(b, "hsetex") { .HsetEx }
+        else if eq_letters(b, "lpushx") { .LpushX }
+        else if eq_letters(b, "rpushx") { .RpushX }
+        else if eq_letters(b, "zunion") { .Zunion }
+        else if eq_letters(b, "zinter") { .Zinter }
+        else if eq_letters(b, "geoadd") { .Geoadd }
+        else if eq_letters(b, "geopos") { .Geopos }
         else { .Unknown }
     } else if n == 7 {
         if eq_letters(b, "pexpire") { .Pexpire }
@@ -372,6 +464,15 @@ priv fn classify_cold(b: [u8]) -> Cmd {
         else if eq_letters(b, "zpopmin") { .ZpopMin }
         else if eq_letters(b, "zpopmax") { .ZpopMax }
         else if eq_letters(b, "publish") { .Publish }
+        else if eq_letters(b, "hstrlen") { .Hstrlen }
+        else if eq_letters(b, "hgetdel") { .HgetDel }
+        else if eq_letters(b, "hexpire") { .Hexpire }
+        else if eq_letters(b, "linsert") { .Linsert }
+        else if eq_letters(b, "zmscore") { .Zmscore }
+        else if eq_letters(b, "pfcount") { .Pfcount }
+        else if eq_letters(b, "pfmerge") { .Pfmerge }
+        else if eq_letters(b, "geodist") { .Geodist }
+        else if eq_letters(b, "geohash") { .Geohash }
         else { .Unknown }
     } else if n == 8 {
         if eq_letters(b, "expireat") { .ExpireAt }
@@ -382,31 +483,63 @@ priv fn classify_cold(b: [u8]) -> Cmd {
         else if eq_letters(b, "smembers") { .Smembers }
         else if eq_letters(b, "zrevrank") { .Zrevrank }
         else if eq_letters(b, "bitcount") { .BitCount }
+        else if eq_letters(b, "hpexpire") { .Hpexpire }
+        else if eq_letters(b, "hpersist") { .Hpersist }
         else { .Unknown }
     } else if n == 9 {
         if eq_letters(b, "pexpireat") { .PexpireAt }
         else if eq_letters(b, "sismember") { .Sismember }
         else if eq_letters(b, "zrevrange") { .Zrevrange }
         else if eq_letters(b, "subscribe") { .Subscribe }
+        else if eq_letters(b, "randomkey") { .RandomKey }
+        else if eq_letters(b, "hexpireat") { .HexpireAt }
+        else if eq_letters(b, "zlexcount") { .ZlexCount }
+        else if eq_letters(b, "geosearch") { .Geosearch }
         else { .Unknown }
     } else if n == 10 {
         if eq_letters(b, "expiretime") { .ExpireTime }
         else if eq_letters(b, "smismember") { .Smismember }
         else if eq_letters(b, "psubscribe") { .Psubscribe }
+        else if eq_letters(b, "hrandfield") { .HrandField }
+        else if eq_letters(b, "hpexpireat") { .HpexpireAt }
+        else if eq_letters(b, "sintercard") { .SinterCard }
+        else if eq_letters(b, "sdiffstore") { .SdiffStore }
+        else if eq_letters(b, "zintercard") { .ZinterCard }
+        else if eq_letters(b, "zdiffstore") { .ZdiffStore }
         else { .Unknown }
     } else if n == 11 {
         if eq_letters(b, "pexpiretime") { .PexpireTime }
         else if eq_letters(b, "incrbyfloat") { .IncrByFloat }
         else if eq_letters(b, "srandmember") { .Srandmember }
         else if eq_letters(b, "unsubscribe") { .Unsubscribe }
+        else if eq_letters(b, "hexpiretime") { .HexpireTime }
+        else if eq_letters(b, "sunionstore") { .SunionStore }
+        else if eq_letters(b, "sinterstore") { .SinterStore }
+        else if eq_letters(b, "zrandmember") { .ZrandMember }
+        else if eq_letters(b, "zunionstore") { .ZunionStore }
+        else if eq_letters(b, "zinterstore") { .ZinterStore }
+        else if eq_letters(b, "zrangestore") { .ZrangeStore }
+        else if eq_letters(b, "zrangebylex") { .ZrangeByLex }
         else { .Unknown }
     } else if n == 12 {
         if eq_letters(b, "bgrewriteaof") { .Bgrewriteaof }
         else if eq_letters(b, "hincrbyfloat") { .HincrByFloat }
         else if eq_letters(b, "punsubscribe") { .Punsubscribe }
+        else if eq_letters(b, "hpexpiretime") { .HpexpireTime }
         else { .Unknown }
     } else if n == 13 {
         if eq_letters(b, "zrangebyscore") { .ZrangeByScore }
+        else { .Unknown }
+    } else if n == 14 {
+        if eq_letters(b, "zremrangebylex") { .ZremRangeByLex }
+        else if eq_letters(b, "zrevrangebylex") { .ZrevRangeByLex }
+        else if eq_letters(b, "geosearchstore") { .GeosearchStore }
+        else { .Unknown }
+    } else if n == 15 {
+        if eq_letters(b, "zremrangebyrank") { .ZremRangeByRank }
+        else { .Unknown }
+    } else if n == 16 {
+        if eq_letters(b, "zremrangebyscore") { .ZremRangeByScore }
         else { .Unknown }
     } else {
         .Unknown
@@ -531,6 +664,61 @@ priv fn cmd_name(cmd: Cmd) -> str {
         .Pubsub => "pubsub",
         .Auth => "auth",
         .Reset => "reset",
+        .Object => "object",
+        .Memory => "memory",
+        .Copy => "copy",
+        .RandomKey => "randomkey",
+        .Touch => "touch",
+        .Hstrlen => "hstrlen",
+        .HrandField => "hrandfield",
+        .HgetDel => "hgetdel",
+        .HgetEx => "hgetex",
+        .HsetEx => "hsetex",
+        .Hexpire => "hexpire",
+        .Hpexpire => "hpexpire",
+        .HexpireAt => "hexpireat",
+        .HpexpireAt => "hpexpireat",
+        .Httl => "httl",
+        .Hpttl => "hpttl",
+        .HexpireTime => "hexpiretime",
+        .HpexpireTime => "hpexpiretime",
+        .Hpersist => "hpersist",
+        .LpushX => "lpushx",
+        .RpushX => "rpushx",
+        .Linsert => "linsert",
+        .Lpos => "lpos",
+        .Lmpop => "lmpop",
+        .Smove => "smove",
+        .SinterCard => "sintercard",
+        .SunionStore => "sunionstore",
+        .SinterStore => "sinterstore",
+        .SdiffStore => "sdiffstore",
+        .Zmscore => "zmscore",
+        .ZrandMember => "zrandmember",
+        .ZremRangeByRank => "zremrangebyrank",
+        .ZremRangeByScore => "zremrangebyscore",
+        .ZlexCount => "zlexcount",
+        .ZrangeByLex => "zrangebylex",
+        .ZrevRangeByLex => "zrevrangebylex",
+        .ZremRangeByLex => "zremrangebylex",
+        .Zmpop => "zmpop",
+        .Zunion => "zunion",
+        .Zinter => "zinter",
+        .Zdiff => "zdiff",
+        .ZinterCard => "zintercard",
+        .ZunionStore => "zunionstore",
+        .ZinterStore => "zinterstore",
+        .ZdiffStore => "zdiffstore",
+        .ZrangeStore => "zrangestore",
+        .Pfadd => "pfadd",
+        .Pfcount => "pfcount",
+        .Pfmerge => "pfmerge",
+        .Geoadd => "geoadd",
+        .Geopos => "geopos",
+        .Geodist => "geodist",
+        .Geohash => "geohash",
+        .Geosearch => "geosearch",
+        .GeosearchStore => "geosearchstore",
         .Unknown => "unknown",
     }
 }
@@ -559,13 +747,15 @@ priv fn tx_arity_ok(cmd: Cmd, count: u64) -> bool {
     match cmd {
         .Ping => count == 1 || count == 2,
         .Echo | .Select | .Get | .Ttl | .Pttl | .ExpireTime | .PexpireTime | .Persist | .GetDel | .Strlen | .Incr | .Decr | .Type | .Keys => count == 2,
-        .Expire | .Pexpire | .ExpireAt | .PexpireAt | .Append | .SetNx | .IncrBy | .DecrBy | .IncrByFloat | .Rename | .RenameNx => count == 3,
+        .Expire | .Pexpire | .ExpireAt | .PexpireAt => count >= 3,
+        .Append | .SetNx | .IncrBy | .DecrBy | .IncrByFloat | .Rename | .RenameNx => count == 3,
         .GetRange | .SetRange => count == 4,
         .Set => count >= 3,
         .GetEx => count == 2 || count == 3 || count == 4,
         .Mget | .Del | .Unlink | .Exists => count >= 2,
         .Mset | .MsetNx => count >= 3 && count % 2 == 1,
-        .Dbsize | .Flushdb | .Bgrewriteaof | .Time | .Unwatch => count == 1,
+        .Dbsize | .Bgrewriteaof | .Time | .Unwatch | .RandomKey => count == 1,
+        .Flushdb => count == 1 || count == 2,
         .Info => count == 1 || count == 2,
         .Scan | .Client => count >= 2,
         .Hello => count >= 1,
@@ -591,6 +781,27 @@ priv fn tx_arity_ok(cmd: Cmd, count: u64) -> bool {
         .Pubsub => count >= 2,
         .Auth => count == 2 || count == 3,
         .Reset => count == 1,
+        .Object | .Memory => count >= 2,
+        .Copy => count == 3 || count == 4,
+        .Touch => count >= 2,
+        .Hstrlen => count == 3,
+        .HrandField | .ZrandMember => count == 2 || count == 3 || count == 4,
+        .HgetDel | .HgetEx | .Httl | .Hpttl | .HexpireTime | .HpexpireTime | .Hpersist => count >= 4,
+        .HsetEx | .Hexpire | .Hpexpire | .HexpireAt | .HpexpireAt => count >= 5,
+        .LpushX | .RpushX | .Zmscore => count >= 3,
+        .Linsert => count == 5,
+        .ZrangeStore => count >= 5,
+        .Lpos | .SinterCard | .ZinterCard => count >= 3,
+        .Lmpop | .Zmpop => count >= 4,
+        .Smove => count == 4,
+        .SunionStore | .SinterStore | .SdiffStore | .Zunion | .Zinter | .Zdiff => count >= 3,
+        .ZunionStore | .ZinterStore | .ZdiffStore => count >= 4,
+        .ZremRangeByRank | .ZremRangeByScore | .ZlexCount | .ZremRangeByLex => count == 4,
+        .ZrangeByLex | .ZrevRangeByLex => count >= 4,
+        .Pfadd | .Pfcount | .Pfmerge | .Geopos | .Geohash => count >= 2,
+        .Geoadd | .Geosearch => count >= 5,
+        .Geodist => count == 4 || count == 5,
+        .GeosearchStore => count >= 6,
         .Unknown => false,
     }
 }
@@ -601,6 +812,7 @@ priv fn queue_tx_command(
     cmd: Cmd,
     bytes: [u8],
     spans: [Span],
+    limits: Limits,
     mut out: std.bytes.Bytes,
 ) {
     if cmd is .Unknown {
@@ -632,7 +844,7 @@ priv fn queue_tx_command(
     for sp in spans {
         cmd_bytes += sp.end - sp.start
     }
-    if session.tx_cmd_ends.len() >= TX_MAX_CMDS || session.tx_buf.len() + cmd_bytes > TX_MAX_BYTES {
+    if session.tx_cmd_ends.len() >= TX_MAX_CMDS || session.tx_buf.len() + cmd_bytes > limits.tx_bytes {
         session.multi_dirty = true
         out.push_str("-ERR transaction queue limit exceeded\r\n")
         return
@@ -657,6 +869,46 @@ priv fn ct_eq(a: [u8], b: [u8]) -> bool {
     std.u64.black_box(diff.to_u64()) == 0u64
 }
 
+@cold
+priv fn execute_non_plain(
+    mut session: Session,
+    cmd: Cmd,
+    bytes: [u8],
+    spans: [Span],
+    limits: Limits,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    if !session.authenticated && !(cmd is .Auth || cmd is .Hello || cmd is .Quit) {
+        out.push_str("-NOAUTH Authentication required.\r\n")
+        return false
+    }
+    if session.sub_count > 0 && session.proto is .Resp2 {
+        let allowed = cmd is .Subscribe || cmd is .Unsubscribe || cmd is .Psubscribe || cmd is .Punsubscribe || cmd is .Ping || cmd is .Quit || cmd is .Reset
+        if !allowed {
+            out.push_str("-ERR Can't execute '${cmd_name(cmd)}': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context\r\n")
+            return false
+        }
+        if cmd is .Ping {
+            if spans.len() > 2 {
+                wrong_arity(mut out, "ping")
+                return false
+            }
+            out.push_str("*2\r\n$4\r\npong\r\n")
+            if spans.len() == 2 {
+                bulk(mut out, arg(bytes, spans, 1))
+            } else {
+                out.push_str("$0\r\n\r\n")
+            }
+            return false
+        }
+    }
+    if session.in_multi && !(cmd is .Exec || cmd is .Discard || cmd is .Quit || cmd is .Reset) {
+        queue_tx_command(mut session, cmd, bytes, spans, limits, mut out)
+        return false
+    }
+    true
+}
+
 fn execute(
     mut store: Store,
     mut session: Session,
@@ -671,33 +923,10 @@ fn execute(
     mut out: std.bytes.Bytes,
 ) {
     let cmd = classify(arg(bytes, spans, 0))
-    if !session.authenticated && !(cmd is .Auth || cmd is .Hello || cmd is .Quit) {
-        out.push_str("-NOAUTH Authentication required.\r\n")
-        return
-    }
-    if session.sub_count > 0 && session.proto is .Resp2 {
-        let allowed = cmd is .Subscribe || cmd is .Unsubscribe || cmd is .Psubscribe || cmd is .Punsubscribe || cmd is .Ping || cmd is .Quit || cmd is .Reset
-        if !allowed {
-            out.push_str("-ERR Can't execute '${cmd_name(cmd)}': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context\r\n")
+    if !session.plain {
+        if !execute_non_plain(mut session, cmd, bytes, spans, ctrl.limits, mut out) {
             return
         }
-        if cmd is .Ping {
-            if spans.len() > 2 {
-                wrong_arity(mut out, "ping")
-                return
-            }
-            out.push_str("*2\r\n$4\r\npong\r\n")
-            if spans.len() == 2 {
-                bulk(mut out, arg(bytes, spans, 1))
-            } else {
-                out.push_str("$0\r\n\r\n")
-            }
-            return
-        }
-    }
-    if session.in_multi && !(cmd is .Exec || cmd is .Discard || cmd is .Quit || cmd is .Reset) {
-        queue_tx_command(mut session, cmd, bytes, spans, mut out)
-        return
     }
     try {
         command(mut store, mut session, mut aof, mut pubsub, cmd, bytes, spans, now_ms, wall_offset_ms, stats, mut ctrl, mut out)?
@@ -711,6 +940,7 @@ fn execute(
     }
 }
 
+@inline(always)
 priv fn command(
     mut store: Store,
     mut session: Session,
@@ -729,7 +959,10 @@ priv fn command(
     match cmd {
         .Get => {
             if count != 2 { return wrong_arity(mut out, "get") }
-            if lookup(mut store, arg(bytes, spans, 1), now_ms) is .Some(i) {
+            let key = arg(bytes, spans, 1)
+            let h32 = hash_key(store.sip_key, key)
+            if lookup_slot_with_hash(mut store, key, now_ms, h32) is .Some(found) {
+                let i = found.entry
                 if !entry_is_string(store, i) { fail WrongType {} }
                 write_bulk_value(store, i, mut out)
             } else {
@@ -740,11 +973,11 @@ priv fn command(
             if count == 3 {
                 let key = arg(bytes, spans, 1)
                 let value = arg(bytes, spans, 2)
+                let h32 = hash_key(store.sip_key, key)
                 if store.max_memory > 0 {
-                    let h32 = hash_key(store.sip_key, key)
                     let existing: Option<u64> = match table_find_entry(store, key, h32) {
                         .Some(found) => {
-                            if expired(store.entries[found.entry], now_ms) {
+                            if entry_is_expired(store, found.entry, now_ms) {
                                 remove_slot(mut store, found.entry, found.slot)
                                 maybe_shrink(mut store)
                                 .None
@@ -756,10 +989,8 @@ priv fn command(
                     }
                     let delta = entry_growth_bytes(store, existing, key, value.len())
                     ensure_memory(mut store, mut aof, delta, now_ms, existing is .Some(_), key)?
-                    set_with_hash(mut store, key, value, NO_EXPIRY, now_ms, h32)
-                } else {
-                    set(mut store, key, value, NO_EXPIRY, now_ms)
                 }
+                set_with_hash(mut store, key, value, NO_EXPIRY, now_ms, h32)
                 if aof_enabled(aof) {
                     aof_put(mut aof, key, value, NO_EXPIRY)
                 }
@@ -771,11 +1002,12 @@ priv fn command(
         .Incr | .Decr => {
             if count != 2 { return wrong_arity(mut out, cmd_name(cmd)) }
             let key = arg(bytes, spans, 1)
-            if store.max_memory > 0 && lookup(mut store, key, now_ms) is .None {
+            let h32 = hash_key(store.sip_key, key)
+            if store.max_memory > 0 && lookup_slot_with_hash(mut store, key, now_ms, h32) is .None {
                 ensure_memory(mut store, mut aof, ENTRY_OVERHEAD + key.len(), now_ms, false, "")?
             }
             let delta: i64 = if cmd is .Decr { -1 } else { 1 }
-            let res = add(mut store, key, delta, false, now_ms)?
+            let res = add_with_hash(mut store, key, delta, false, now_ms, h32)?
             if aof_enabled(aof) {
                 aof_put_i64(mut aof, key, res.value, wall_expiry(res.expires_at_ms, wall_offset_ms))
             }
@@ -795,7 +1027,8 @@ priv fn command(
         .Del | .Exists => {
             if count == 2 {
                 let key = arg(bytes, spans, 1)
-                let found: i64 = if lookup_slot(mut store, key, now_ms) is .Some(slot_info) {
+                let h32 = hash_key(store.sip_key, key)
+                let found: i64 = if lookup_slot_with_hash(mut store, key, now_ms, h32) is .Some(slot_info) {
                     if cmd is .Del {
                         remove_slot_and_shrink(mut store, slot_info.entry, slot_info.slot)
                         aof_del(mut aof, key)
@@ -1034,36 +1267,62 @@ priv fn cold_command(
             if count != 2 { return wrong_arity(mut out, cmd_name(cmd)) }
             number(mut out, pttl(mut store, arg(bytes, spans, 1), now_ms))
         },
-        .Expire | .Pexpire => {
-            if count != 3 { return wrong_arity(mut out, cmd_name(cmd)) }
+        .Expire | .Pexpire | .ExpireAt | .PexpireAt => {
+            if count < 3 { return wrong_arity(mut out, cmd_name(cmd)) }
             let key = arg(bytes, spans, 1)
-            let unit_ms: i64 = if cmd is .Expire { 1000 } else { 1 }
-            match expire(mut store, key, integer(arg(bytes, spans, 2))?, unit_ms, now_ms, wall_offset_ms)? {
-                .Missing => number(mut out, 0),
-                .Deleted => {
-                    aof_del(mut aof, key)
-                    number(mut out, 1)
-                },
-                .Updated(end) => {
-                    aof_expire(mut aof, key, wall_expiry(end, wall_offset_ms))
-                    number(mut out, 1)
-                },
+            let is_abs = cmd is .ExpireAt || cmd is .PexpireAt
+            let unit_ms: i64 = if cmd is .Expire || cmd is .ExpireAt { 1000 } else { 1 }
+            let val = integer(arg(bytes, spans, 2))?
+            let flag_nx = false
+            let flag_xx = false
+            let flag_gt = false
+            let flag_lt = false
+            for i in 3..count {
+                let opt = arg(bytes, spans, i)
+                if eq_letters(opt, "nx") { flag_nx = true }
+                else if eq_letters(opt, "xx") { flag_xx = true }
+                else if eq_letters(opt, "gt") { flag_gt = true }
+                else if eq_letters(opt, "lt") { flag_lt = true }
+                else {
+                    out.push_str("-ERR Unsupported option\r\n")
+                    return
+                }
             }
-        },
-        .ExpireAt | .PexpireAt => {
-            if count != 3 { return wrong_arity(mut out, cmd_name(cmd)) }
-            let key = arg(bytes, spans, 1)
-            let unit_ms: i64 = if cmd is .ExpireAt { 1000 } else { 1 }
-            match expire_at(mut store, key, integer(arg(bytes, spans, 2))?, unit_ms, now_ms, wall_offset_ms)? {
-                .Missing => number(mut out, 0),
-                .Deleted => {
-                    aof_del(mut aof, key)
-                    number(mut out, 1)
-                },
-                .Updated(end) => {
-                    aof_expire(mut aof, key, wall_expiry(end, wall_offset_ms))
-                    number(mut out, 1)
-                },
+            if flag_nx && (flag_xx || flag_gt || flag_lt) {
+                out.push_str("-ERR NX and XX, GT or LT options at the same time are not compatible\r\n")
+                return
+            }
+            if flag_gt && flag_lt {
+                out.push_str("-ERR GT and LT options at the same time are not compatible\r\n")
+                return
+            }
+            let end = if is_abs {
+                abs_deadline_checked(now_ms, val, unit_ms, wall_offset_ms)?
+            } else {
+                deadline_checked(now_ms, val, unit_ms, wall_offset_ms)?
+            }
+            let .Some(found) = lookup_slot(mut store, key, now_ms) else {
+                number(mut out, 0)
+                return
+            }
+            let cur_exp = entry_expiry(store, found.entry)
+            let ok = true
+            if flag_nx && cur_exp != NO_EXPIRY { ok = false }
+            if flag_xx && cur_exp == NO_EXPIRY { ok = false }
+            if flag_gt && (cur_exp == NO_EXPIRY || end <= cur_exp) { ok = false }
+            if flag_lt && (cur_exp != NO_EXPIRY && end >= cur_exp) { ok = false }
+            if !ok {
+                number(mut out, 0)
+                return
+            }
+            if end <= now_ms {
+                remove_slot_and_shrink(mut store, found.entry, found.slot)
+                aof_del(mut aof, key)
+                number(mut out, 1)
+            } else {
+                set_entry_expiry(mut store, found.entry, end)
+                aof_expire(mut aof, key, wall_expiry(end, wall_offset_ms))
+                number(mut out, 1)
             }
         },
         .ExpireTime => {
@@ -1164,7 +1423,7 @@ priv fn cold_command(
             if lookup(mut store, key, now_ms) is .Some(idx) {
                 if !entry_is_string(store, idx) { fail WrongType {} }
                 let old_len = entry_value_len(store, idx)
-                if suffix.len() > BULK_LIMIT || old_len > BULK_LIMIT - suffix.len() {
+                if suffix.len() > ctrl.limits.bulk_limit || old_len > ctrl.limits.bulk_limit - suffix.len() {
                     out.push_str("-ERR value exceeds limit\r\n")
                     return
                 }
@@ -1304,8 +1563,7 @@ priv fn cold_command(
                 while store.ctrl[s] != 0u8 {
                     let idx = store.slots[s].to_u64()
                     if (entry_hash_lo(store, idx) & mask) == bucket {
-                        let e = store.entries[idx]
-                        if e.expires_at_ms == NO_EXPIRY || now_ms < e.expires_at_ms {
+                        if !entry_is_expired(store, idx, now_ms) && !(store.expiring_hashes > 0 && hash_all_fields_expired(store, idx, now_ms)) {
                             let key = entry_key(store, idx)
                             if !has_match || glob_match(pat, key) {
                                 if seen_in_bucket < bucket_skip {
@@ -1314,7 +1572,7 @@ priv fn cold_command(
                                     inspected += 1
                                     let klen = key.len()
                                     let key_resp_len = 1 + u64_digits(klen) + 2 + klen + 2
-                                    if 40 + encoded_len + key_resp_len > MAX_REPLY {
+                                    if 40 + encoded_len + key_resp_len > ctrl.limits.reply_limit {
                                         if before_matched > 0 {
                                             items.truncate(before_items_len)
                                             encoded_len = before_encoded_len
@@ -1365,7 +1623,7 @@ priv fn cold_command(
                     total += 5
                 }
             }
-            if total > MAX_REPLY {
+            if total > ctrl.limits.reply_limit {
                 out.push_str("-ERR reply exceeds limit\r\n")
                 return
             }
@@ -1405,9 +1663,8 @@ priv fn cold_command(
         .Del | .Unlink | .Exists => {
             if count < 2 { return wrong_arity(mut out, cmd_name(cmd)) }
             let found: i64 = 0
-            let mdel_start: u64 = 0
-            let mdel_active = false
             let record_del = !(cmd is .Exists) && aof_enabled(aof)
+            let deleted_spans: Vec<Span> = []
             for i in 1..count {
                 let key = arg(bytes, spans, i)
                 if lookup_slot(mut store, key, now_ms) is .Some(slot_info) {
@@ -1415,17 +1672,13 @@ priv fn cold_command(
                     if !(cmd is .Exists) {
                         remove_slot_and_shrink(mut store, slot_info.entry, slot_info.slot)
                         if record_del {
-                            if !mdel_active {
-                                mdel_start = aof_mdel_begin(mut aof)
-                                mdel_active = true
-                            }
-                            aof_mdel_key(mut aof, key)
+                            deleted_spans.push(spans[i])
                         }
                     }
                 }
             }
-            if mdel_active {
-                aof_mdel_finish(mut aof, mdel_start, found.to_u64())
+            if !deleted_spans.is_empty() {
+                aof_mdel(mut aof, bytes, deleted_spans)
             }
             number(mut out, found)
         },
@@ -1445,13 +1698,79 @@ priv fn cold_command(
         },
         .Dbsize => {
             if count != 1 { return wrong_arity(mut out, cmd_name(cmd)) }
-            number(mut out, store_len(store).to_i64())
+            number(mut out, live_key_count(store, now_ms).to_i64())
         },
         .Flushdb => {
-            if count != 1 { return wrong_arity(mut out, cmd_name(cmd)) }
+            if count != 1 && count != 2 { return wrong_arity(mut out, cmd_name(cmd)) }
+            if count == 2 {
+                let opt = arg(bytes, spans, 1)
+                if !eq_letters(opt, "async") && !eq_letters(opt, "sync") {
+                    fail SyntaxError {}
+                }
+            }
             clear(mut store)
             aof_clear(mut aof)
             out.push_str("+OK\r\n")
+        },
+        .RandomKey => {
+            if count != 1 { return wrong_arity(mut out, "randomkey") }
+            let picked: Option<u64> = .None
+            for _ in 0..8 {
+                let n = store_len(store)
+                if n == 0 { break }
+                store.evict_rng = xorshift64(store.evict_rng)
+                let cand = store.evict_rng % n
+                if entry_is_expired(store, cand, now_ms) || (store.expiring_hashes > 0 && hash_all_fields_expired(store, cand, now_ms)) {
+                    remove_at_and_shrink(mut store, cand)
+                    continue
+                }
+                picked = .Some(cand)
+                break
+            }
+            if picked is .None {
+                let i = store_len(store)
+                while i > 0 {
+                    i -= 1
+                    if entry_is_expired(store, i, now_ms) || (store.expiring_hashes > 0 && hash_all_fields_expired(store, i, now_ms)) {
+                        remove_at_and_shrink(mut store, i)
+                    } else {
+                        picked = .Some(i)
+                        break
+                    }
+                }
+            }
+            match picked {
+                .Some(idx) => bulk(mut out, entry_key(store, idx)),
+                .None => write_null(mut out, session.proto),
+            }
+        },
+        .Touch => {
+            if count < 2 { return wrong_arity(mut out, "touch") }
+            let touched: i64 = 0
+            for i in 1..count {
+                if lookup(mut store, arg(bytes, spans, i), now_ms) is .Some(_) {
+                    touched += 1
+                }
+            }
+            number(mut out, touched)
+        },
+        .Copy => {
+            if count != 3 && count != 4 { return wrong_arity(mut out, "copy") }
+            let replace = false
+            if count == 4 {
+                if eq_letters(arg(bytes, spans, 3), "replace") {
+                    replace = true
+                } else {
+                    fail SyntaxError {}
+                }
+            }
+            let src = arg(bytes, spans, 1)
+            let dst = arg(bytes, spans, 2)
+            match copy_key_cmd(mut store, mut aof, src, dst, replace, now_ms, wall_offset_ms)? {
+                .Copied => number(mut out, 1),
+                .Skipped => number(mut out, 0),
+                .SameKey => out.push_str("-ERR source and destination objects are the same\r\n"),
+            }
         },
         .Bgrewriteaof => {
             if count != 1 { return wrong_arity(mut out, cmd_name(cmd)) }
@@ -1469,15 +1788,15 @@ priv fn cold_command(
             let all = count == 1 || eq_letters(arg(bytes, spans, 1), "all") || eq_letters(arg(bytes, spans, 1), "default") || eq_letters(arg(bytes, spans, 1), "everything")
             let sec: [u8] = if count == 2 { arg(bytes, spans, 1) } else { "" }
             if all {
-                info.push_str("# Server\r\nredis_version:0.6.0\r\nx2b_version:0.6.0\r\nuptime_in_seconds:${stats.uptime_s}\r\n\r\n# Clients\r\nconnected_clients:${stats.clients}\r\n\r\n# Memory\r\nused_memory:${store.used_bytes}\r\nmaxmemory:${store.max_memory}\r\nmaxmemory_policy:${eviction_policy_name(store.eviction)}\r\nevicted_keys:${store.evicted_keys}\r\n\r\n# Keyspace\r\ndb0:keys=${store_len(store)}\r\n\r\n# Persistence\r\naof_enabled:${aof_flag}\r\naof_current_size:${aof.file_bytes}\r\n")
+                info.push_str("# Server\r\nredis_version:0.7.0\r\nx2b_version:0.7.0\r\nuptime_in_seconds:${stats.uptime_s}\r\n\r\n# Clients\r\nconnected_clients:${stats.clients}\r\n\r\n# Memory\r\nused_memory:${store.used_bytes}\r\nused_memory_allocated:${store_allocated_bytes(store)}\r\nmaxmemory:${store.max_memory}\r\nmaxmemory_policy:${eviction_policy_name(store.eviction)}\r\nevicted_keys:${store.evicted_keys}\r\n\r\n# Keyspace\r\ndb0:keys=${live_key_count(store, now_ms)}\r\n\r\n# Persistence\r\naof_enabled:${aof_flag}\r\naof_current_size:${aof.file_bytes}\r\n")
             } else if eq_letters(sec, "server") {
-                info.push_str("# Server\r\nredis_version:0.6.0\r\nx2b_version:0.6.0\r\nuptime_in_seconds:${stats.uptime_s}\r\n")
+                info.push_str("# Server\r\nredis_version:0.7.0\r\nx2b_version:0.7.0\r\nuptime_in_seconds:${stats.uptime_s}\r\n")
             } else if eq_letters(sec, "clients") {
                 info.push_str("# Clients\r\nconnected_clients:${stats.clients}\r\n")
             } else if eq_letters(sec, "memory") {
-                info.push_str("# Memory\r\nused_memory:${store.used_bytes}\r\nmaxmemory:${store.max_memory}\r\nmaxmemory_policy:${eviction_policy_name(store.eviction)}\r\nevicted_keys:${store.evicted_keys}\r\n")
+                info.push_str("# Memory\r\nused_memory:${store.used_bytes}\r\nused_memory_allocated:${store_allocated_bytes(store)}\r\nmaxmemory:${store.max_memory}\r\nmaxmemory_policy:${eviction_policy_name(store.eviction)}\r\nevicted_keys:${store.evicted_keys}\r\n")
             } else if eq_letters(sec, "keyspace") {
-                info.push_str("# Keyspace\r\ndb0:keys=${store_len(store)}\r\n")
+                info.push_str("# Keyspace\r\ndb0:keys=${live_key_count(store, now_ms)}\r\n")
             } else if eq_letters(sec, "persistence") {
                 info.push_str("# Persistence\r\naof_enabled:${aof_flag}\r\naof_current_size:${aof.file_bytes}\r\n")
             }
@@ -1522,13 +1841,12 @@ priv fn cold_command(
             let matched: u64 = 0
             let encoded_len: u64 = 0
             for i in 0..store_len(store) {
-                let e = store.entries[i]
-                if e.expires_at_ms == NO_EXPIRY || now_ms < e.expires_at_ms {
+                if !entry_is_expired(store, i, now_ms) && !(store.expiring_hashes > 0 && hash_all_fields_expired(store, i, now_ms)) {
                     let key = entry_key(store, i)
                     if glob_match(pat, key) {
                         let klen = key.len()
                         let key_resp_len = 1 + u64_digits(klen) + 2 + klen + 2
-                        if 32 + encoded_len + key_resp_len > MAX_REPLY {
+                        if 32 + encoded_len + key_resp_len > ctrl.limits.reply_limit {
                             out.push_str("-ERR reply exceeds limit\r\n")
                             return
                         }
@@ -1670,7 +1988,7 @@ priv fn cold_command(
             }
             let offset = offset_raw.to_u64()
             let val = arg(bytes, spans, 3)
-            if offset > BULK_LIMIT || val.len() > BULK_LIMIT - offset {
+            if offset > ctrl.limits.bulk_limit || val.len() > ctrl.limits.bulk_limit - offset {
                 out.push_str("-ERR string exceeds maximum allowed size\r\n")
                 return
             }
@@ -1761,6 +2079,7 @@ priv fn cold_command(
             } else {
                 session_clear_tx(mut session)
                 session.in_multi = true
+                session_refresh_plain(mut session)
                 out.push_str("+OK\r\n")
             }
         },
@@ -1810,16 +2129,23 @@ priv fn cold_command(
             let ncmds = tx_ends.len()
             let exec_out_start = out.len()
             out.push_str("*$ncmds\r\n")
+            let reply_overflow = false
+            let discard_out = std.bytes.Bytes.new()
             aof_tx_begin(mut aof)
             defer aof_tx_commit(mut aof)
             let s0: u64 = 0
             for ci in 0..ncmds {
                 let s1 = tx_ends[ci]
-                execute(mut store, mut session, mut aof, mut pubsub, tx_buf, tx_spans[s0..s1], now_ms, wall_offset_ms, stats, mut ctrl, mut out)
-                if out.len() - exec_out_start > OUTPUT_LIMIT {
-                    out.truncate(exec_out_start)
-                    out.push_str("-ERR reply exceeds limit\r\n")
-                    break
+                if !reply_overflow {
+                    execute(mut store, mut session, mut aof, mut pubsub, tx_buf, tx_spans[s0..s1], now_ms, wall_offset_ms, stats, mut ctrl, mut out)
+                    if out.len() - exec_out_start > ctrl.limits.reply_limit {
+                        out.truncate(exec_out_start)
+                        out.push_str("-ERR reply exceeds limit\r\n")
+                        reply_overflow = true
+                    }
+                } else {
+                    discard_out.clear()
+                    execute(mut store, mut session, mut aof, mut pubsub, tx_buf, tx_spans[s0..s1], now_ms, wall_offset_ms, stats, mut ctrl, mut discard_out)
                 }
                 s0 = s1
             }
@@ -1837,6 +2163,7 @@ priv fn cold_command(
             }
             if ok {
                 session.authenticated = true
+                session_refresh_plain(mut session)
                 out.push_str("+OK\r\n")
             } else {
                 out.push_str("-WRONGPASS invalid username-password pair or user is disabled.\r\n")
@@ -1852,11 +2179,80 @@ priv fn cold_command(
             pubsub_drop_pending_for(mut pubsub, session.id)
             session.sub_count = 0
             session.authenticated = ctrl.requirepass.is_empty()
+            session_refresh_plain(mut session)
             out.push_str("+RESET\r\n")
         },
-        .GetBit | .SetBit | .BitCount | .BitPos | .BitOp => exec_bitmap_cmd(mut store, mut aof, cmd, bytes, spans, now_ms, wall_offset_ms, mut out)?,
-        .Subscribe | .Unsubscribe | .Psubscribe | .Punsubscribe | .Publish | .Pubsub => exec_pubsub_cmd(mut pubsub, mut session, cmd, bytes, spans, mut out),
-        _ => exec_collection_cmd(mut store, session, mut aof, cmd, bytes, spans, now_ms, mut out)?,
+        .Object => {
+            if count < 2 { return wrong_arity(mut out, "object") }
+            let sub = arg(bytes, spans, 1)
+            if eq_letters(sub, "encoding") {
+                if count != 3 { return wrong_arity(mut out, "object|encoding") }
+                if lookup_no_touch(mut store, arg(bytes, spans, 2), now_ms) is .Some(idx) {
+                    let e = store.entries[idx]
+                    let enc = match e.meta.kind() {
+                        .StrInt => "int",
+                        .StrBytes => if ref_from_word(e.val_word).len() <= 44 { "embstr" } else { "raw" },
+                        .Hll => "raw",
+                        .HashPacked | .ListPacked => "listpack",
+                        .Hash => "hashtable",
+                        .List => "quicklist",
+                        .Set => if store.sets[e.val_word].is_intset { "intset" } else { "hashtable" },
+                        .ZSet => "skiplist",
+                    }
+                    bulk(mut out, enc)
+                } else {
+                    write_null(mut out, session.proto)
+                }
+            } else if eq_letters(sub, "freq") {
+                if count != 3 { return wrong_arity(mut out, "object|freq") }
+                if !is_lfu_policy(store.eviction) {
+                    out.push_str("-ERR An LFU maxmemory policy is not selected, access frequency not tracked. Please note that when switching between policies at runtime LRU and LFU data will take some time to adjust.\r\n")
+                    return
+                }
+                if lookup_no_touch(mut store, arg(bytes, spans, 2), now_ms) is .Some(idx) {
+                    number(mut out, lfu_decayed_counter(store.entries[idx].meta.access(), now_ms).to_i64())
+                } else {
+                    write_null(mut out, session.proto)
+                }
+            } else if eq_letters(sub, "idletime") {
+                if count != 3 { return wrong_arity(mut out, "object|idletime") }
+                if is_lfu_policy(store.eviction) {
+                    out.push_str("-ERR An LFU maxmemory policy is selected, idle time not tracked. Please note that when switching between policies at runtime LRU and LFU data will take some time to adjust.\r\n")
+                    return
+                }
+                if lookup_no_touch(mut store, arg(bytes, spans, 2), now_ms) is .Some(idx) {
+                    number(mut out, (lru_age(now_ms, store.entries[idx].meta.access()) * 8 / 1000).to_i64())
+                } else {
+                    write_null(mut out, session.proto)
+                }
+            } else if short_label(sub) is .Some(raw_sub) {
+                out.push_str("-ERR unknown subcommand '$raw_sub'. Try OBJECT HELP.\r\n")
+            } else {
+                out.push_str("-ERR unknown subcommand. Try OBJECT HELP.\r\n")
+            }
+        },
+        .Memory => {
+            if count < 2 { return wrong_arity(mut out, "memory") }
+            let sub = arg(bytes, spans, 1)
+            if eq_letters(sub, "usage") {
+                if count != 3 { return wrong_arity(mut out, "memory|usage") }
+                if lookup_no_touch(mut store, arg(bytes, spans, 2), now_ms) is .Some(idx) {
+                    number(mut out, entry_bytes_in_store(store, idx).to_i64())
+                } else {
+                    write_null(mut out, session.proto)
+                }
+            } else if short_label(sub) is .Some(raw_sub) {
+                out.push_str("-ERR unknown subcommand '$raw_sub'. Try MEMORY HELP.\r\n")
+            } else {
+                out.push_str("-ERR unknown subcommand. Try MEMORY HELP.\r\n")
+            }
+        },
+        .GetBit | .SetBit | .BitCount | .BitPos | .BitOp => exec_bitmap_cmd(mut store, mut aof, cmd, bytes, spans, now_ms, wall_offset_ms, ctrl.limits, mut out)?,
+        .Pfadd | .Pfcount | .Pfmerge => exec_hll_cmd(mut store, mut aof, cmd, bytes, spans, now_ms, mut out)?,
+        .Geoadd | .Geopos | .Geodist | .Geohash | .Geosearch | .GeosearchStore => exec_geo_cmd(mut store, session, mut aof, cmd, bytes, spans, now_ms, ctrl.limits, mut out)?,
+        .Subscribe | .Unsubscribe | .Psubscribe | .Punsubscribe | .Publish | .Pubsub => exec_pubsub_cmd(mut pubsub, mut session, cmd, bytes, spans, ctrl.limits, mut out),
+        .Hstrlen | .HrandField | .HgetDel | .HgetEx | .HsetEx | .Hexpire | .Hpexpire | .HexpireAt | .HpexpireAt | .Httl | .Hpttl | .HexpireTime | .HpexpireTime | .Hpersist | .LpushX | .RpushX | .Linsert | .Lpos | .Lmpop | .Smove | .SinterCard | .SunionStore | .SinterStore | .SdiffStore | .Zmscore | .ZrandMember | .ZremRangeByRank | .ZremRangeByScore | .ZlexCount | .ZrangeByLex | .ZrevRangeByLex | .ZremRangeByLex | .Zmpop | .Zunion | .Zinter | .Zdiff | .ZinterCard | .ZunionStore | .ZinterStore | .ZdiffStore | .ZrangeStore => exec_extra_cmd(mut store, session, mut aof, cmd, bytes, spans, now_ms, wall_offset_ms, ctrl.limits, mut out)?,
+        _ => exec_collection_cmd(mut store, session, mut aof, cmd, bytes, spans, now_ms, wall_offset_ms, ctrl.limits, mut out)?,
     }
 }
 
@@ -2069,6 +2465,7 @@ priv fn hello(mut session: Session, ctrl: ServerControl, bytes: [u8], spans: [Sp
     }
     if auth_ok {
         session.authenticated = true
+        session_refresh_plain(mut session)
     }
     session.proto = target_proto
     if pending_name is .Some(idx) {
@@ -2076,7 +2473,7 @@ priv fn hello(mut session: Session, ctrl: ServerControl, bytes: [u8], spans: [Sp
     }
     let pnum: i64 = if session.proto is .Resp3 { 3 } else { 2 }
     write_map_header(mut out, 7, session.proto)
-    out.push_str("$6\r\nserver\r\n$3\r\nx2b\r\n$7\r\nversion\r\n$5\r\n0.6.0\r\n$5\r\nproto\r\n:$pnum\r\n$2\r\nid\r\n")
+    out.push_str("$6\r\nserver\r\n$3\r\nx2b\r\n$7\r\nversion\r\n$5\r\n0.7.0\r\n$5\r\nproto\r\n:$pnum\r\n$2\r\nid\r\n")
     number(mut out, session.id.to_i64())
     out.push_str("$4\r\nmode\r\n$10\r\nstandalone\r\n$4\r\nrole\r\n$6\r\nmaster\r\n$7\r\nmodules\r\n*0\r\n")
 }

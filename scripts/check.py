@@ -138,7 +138,7 @@ def check_x2b(sock, reader):
     items = [read_item() for _ in range(14)]
     info = dict(zip(items[::2], items[1::2], strict=True))
     assert info[b"server"] == b"x2b", info
-    assert info[b"version"] == b"0.6.0", info
+    assert info[b"version"] == b"0.7.0", info
     assert info[b"proto"] == 2, info
     assert info[b"mode"] == b"standalone", info
     assert info[b"role"] == b"master", info
@@ -282,7 +282,7 @@ def check_x2b(sock, reader):
     sock.sendall(frame(b"MGET", b"big64k"))
     assert reply(reader) == b"*1\r\n$65536\r\n" + payload + b"\r\n"
     sock.sendall(frame(b"MGET", b"big64k", b"big64k"))
-    assert reply(reader) == b"-ERR reply exceeds limit\r\n"
+    assert reply(reader) == b"*2\r\n$65536\r\n" + payload + b"\r\n$65536\r\n" + payload + b"\r\n"
 
     slow = socket.create_connection(sock.getpeername(), timeout=3)
     slow.sendall(frame(b"GET", b"big64k") * 8)
@@ -293,7 +293,7 @@ def check_x2b(sock, reader):
 
     oversized = socket.create_connection(sock.getpeername(), timeout=3)
     try:
-        oversized.sendall(b"*1\r\n$65536\r\n" + b"a" * 200000)
+        oversized.sendall(b"*1\r\n$2097152\r\n" + b"a" * 200000)
         oversized.settimeout(2)
         # Server must close the connection without blocking the main client.
         try:
@@ -381,47 +381,47 @@ def check_x2b(sock, reader):
     assert reply(reader) == b":3\r\n"
 
     # Edge-case compatibility checks
-    sock.sendall(frame(b"HSET", b"s1:h", b"f", b"v"))
+    sock.sendall(frame(b"HSET", b"edge:h", b"f", b"v"))
     assert reply(reader) == b":1\r\n"
-    sock.sendall(frame(b"SET", b"s1:h", b"x", b"GET"))
+    sock.sendall(frame(b"SET", b"edge:h", b"x", b"GET"))
     assert reply(reader).startswith(b"-WRONGTYPE")
-    sock.sendall(frame(b"HGET", b"s1:h", b"f"))
+    sock.sendall(frame(b"HGET", b"edge:h", b"f"))
     assert reply(reader) == b"$1\r\nv\r\n"
-    sock.sendall(frame(b"ZADD", b"s1:missing_z", b"XX", b"1", b"a"))
+    sock.sendall(frame(b"ZADD", b"edge:missing_z", b"XX", b"1", b"a"))
     assert reply(reader) == b":0\r\n"
-    sock.sendall(frame(b"EXISTS", b"s1:missing_z"))
+    sock.sendall(frame(b"EXISTS", b"edge:missing_z"))
     assert reply(reader) == b":0\r\n"
-    sock.sendall(frame(b"ZADD", b"s1:z", b"GT", b"LT", b"1", b"a"))
+    sock.sendall(frame(b"ZADD", b"edge:z", b"GT", b"LT", b"1", b"a"))
     assert reply(reader).startswith(b"-ERR")
-    sock.sendall(frame(b"SET", b"s1:s", b"ok"))
+    sock.sendall(frame(b"SET", b"edge:s", b"ok"))
     assert reply(reader) == b"+OK\r\n"
-    sock.sendall(frame(b"MGET", b"s1:s", b"s1:nope", b"s1:h"))
+    sock.sendall(frame(b"MGET", b"edge:s", b"edge:nope", b"edge:h"))
     assert reply(reader) == b"*3\r\n$2\r\nok\r\n$-1\r\n$-1\r\n"
-    sock.sendall(frame(b"SETRANGE", b"s1:empty_k", b"6", b""))
+    sock.sendall(frame(b"SETRANGE", b"edge:empty_k", b"6", b""))
     assert reply(reader) == b":0\r\n"
-    sock.sendall(frame(b"EXISTS", b"s1:empty_k"))
+    sock.sendall(frame(b"EXISTS", b"edge:empty_k"))
     assert reply(reader) == b":0\r\n"
-    sock.sendall(frame(b"INCRBYFLOAT", b"s1:flt", b"1.0000000000004"))
+    sock.sendall(frame(b"INCRBYFLOAT", b"edge:flt", b"1.0000000000004"))
     assert reply(reader) == b"$15\r\n1.0000000000004\r\n"
     sock.sendall(frame(b"MULTI"))
     assert reply(reader) == b"+OK\r\n"
-    sock.sendall(frame(b"SUBSCRIBE", b"s1:ch"))
+    sock.sendall(frame(b"SUBSCRIBE", b"edge:ch"))
     assert reply(reader).startswith(b"-ERR")
     sock.sendall(frame(b"EXEC"))
     assert reply(reader).startswith(b"-EXECABORT")
-    sock.sendall(frame(b"ZADD", b"s1:zr", b"1.5", b"a", b"2", b"b"))
+    sock.sendall(frame(b"ZADD", b"edge:zr", b"1.5", b"a", b"2", b"b"))
     assert reply(reader) == b":2\r\n"
     sock.sendall(frame(b"HELLO", b"3"))
     assert reader.readline() == b"%7\r\n"
     for _ in range(14):
         reply(reader)
-    sock.sendall(frame(b"ZRANGE", b"s1:zr", b"0", b"-1", b"WITHSCORES"))
+    sock.sendall(frame(b"ZRANGE", b"edge:zr", b"0", b"-1", b"WITHSCORES"))
     assert reply(reader) == b"*2\r\n*2\r\n$1\r\na\r\n,1.5\r\n*2\r\n$1\r\nb\r\n,2\r\n"
     sock.sendall(frame(b"HELLO", b"2"))
     assert reader.readline() == b"*14\r\n"
     for _ in range(14):
         reply(reader)
-    sock.sendall(frame(b"DEL", b"s1:h", b"s1:s", b"s1:flt", b"s1:zr"))
+    sock.sendall(frame(b"DEL", b"edge:h", b"edge:s", b"edge:flt", b"edge:zr"))
     assert reply(reader) == b":4\r\n"
 
 
@@ -727,29 +727,29 @@ def check_aof():
             assert reply(reader) == b"$4\r\nkeep\r\n"
 
         # Durable WRONGTYPE isolation and expiry-recreate AOF replay.
-        s3_aof = os.path.join(directory, "s3.aof")
-        with server(False, env={"X2B_AOF": s3_aof, "X2B_AOF_SYNC": "always"}) as (sock, reader, _):
-            sock.sendall(frame(b"SET", b"s3str", b"v"))
+        dur_aof = os.path.join(directory, "dur.aof")
+        with server(False, env={"X2B_AOF": dur_aof, "X2B_AOF_SYNC": "always"}) as (sock, reader, _):
+            sock.sendall(frame(b"SET", b"dur_str", b"v"))
             assert reply(reader) == b"+OK\r\n"
-            sock.sendall(frame(b"HDEL", b"s3str", b"f1", b"f2"))
+            sock.sendall(frame(b"HDEL", b"dur_str", b"f1", b"f2"))
             assert reply(reader).startswith(b"-WRONGTYPE")
-            sock.sendall(frame(b"SET", b"s3after", b"ok"))
+            sock.sendall(frame(b"SET", b"dur_after", b"ok"))
             assert reply(reader) == b"+OK\r\n"
-            sock.sendall(frame(b"SET", b"s3x", b"old"))
+            sock.sendall(frame(b"SET", b"dur_x", b"old"))
             assert reply(reader) == b"+OK\r\n"
-            sock.sendall(frame(b"PEXPIRE", b"s3x", b"100"))
+            sock.sendall(frame(b"PEXPIRE", b"dur_x", b"100"))
             assert reply(reader) == b":1\r\n"
             time.sleep(0.18)
-            sock.sendall(frame(b"GET", b"s3x"))
+            sock.sendall(frame(b"GET", b"dur_x"))
             assert reply(reader) == b"$-1\r\n"
-            sock.sendall(frame(b"SADD", b"s3x", b"m1"))
+            sock.sendall(frame(b"SADD", b"dur_x", b"m1"))
             assert reply(reader) == b":1\r\n"
-        with server(False, env={"X2B_AOF": s3_aof, "X2B_AOF_SYNC": "always"}) as (sock, reader, _):
-            sock.sendall(frame(b"GET", b"s3after"))
+        with server(False, env={"X2B_AOF": dur_aof, "X2B_AOF_SYNC": "always"}) as (sock, reader, _):
+            sock.sendall(frame(b"GET", b"dur_after"))
             assert reply(reader) == b"$2\r\nok\r\n"
-            sock.sendall(frame(b"TYPE", b"s3x"))
+            sock.sendall(frame(b"TYPE", b"dur_x"))
             assert reply(reader) == b"+set\r\n"
-            sock.sendall(frame(b"SCARD", b"s3x"))
+            sock.sendall(frame(b"SCARD", b"dur_x"))
             assert reply(reader) == b":1\r\n"
 
         process = start(_clean_env())
@@ -888,12 +888,173 @@ def check_auth():
                     reply(reader)
                 sock.sendall(frame(b"PING"))
                 assert reply(reader) == b"+PONG\r\n"
+        # Pre-auth strict bounds close connections sending >10 args or >16 KiB bulk before AUTH.
+        with socket.create_connection(("127.0.0.1", 6383), timeout=5) as sock:
+            sock.sendall(b"*11\r\n" + b"$1\r\na\r\n" * 11)
+            assert sock.recv(64) == b""
+        with socket.create_connection(("127.0.0.1", 6383), timeout=5) as sock:
+            sock.sendall(b"*1\r\n$17000\r\n")
+            assert sock.recv(64) == b""
     finally:
         if proc.poll() is None:
             os.killpg(proc.pid, signal.SIGTERM)
             proc.wait()
         if srv_pid is not None and srv_pid != proc.pid:
             _wait_for_pid_exit(srv_pid)
+
+
+def check_wave3_and_limits():
+    def run_cmds(is_redis):
+        with server(is_redis) as (sock, reader, _):
+            out = []
+            cmds = [
+                frame(b"FLUSHDB", b"ASYNC"),
+                frame(b"SET", b"ek", b"val"),
+                frame(b"OBJECT", b"ENCODING", b"ek"),
+                frame(b"PEXPIRE", b"ek", b"1000", b"XX"),
+                frame(b"PEXPIRE", b"ek", b"1000", b"NX"),
+                frame(b"PEXPIRE", b"ek", b"500", b"GT"),
+                frame(b"PEXPIRE", b"ek", b"3000", b"GT"),
+                frame(b"PEXPIRE", b"ek", b"5000", b"LT"),
+                frame(b"PEXPIRE", b"ek", b"1500", b"XX", b"LT"),
+                frame(b"PEXPIRE", b"ek", b"1000", b"NX", b"XX"),
+                frame(b"PEXPIRE", b"ek", b"1000", b"GT", b"LT"),
+                frame(b"COPY", b"ek", b"ek2"),
+                frame(b"COPY", b"ek", b"ek2"),
+                frame(b"COPY", b"ek", b"ek2", b"REPLACE"),
+                frame(b"TOUCH", b"ek", b"ek2", b"missing"),
+                frame(b"HSETEX", b"h", b"FNX", b"EX", b"60", b"FIELDS", b"2", b"a", b"alpha", b"b", b"beta"),
+                frame(b"HSTRLEN", b"h", b"a"),
+                frame(b"HPERSIST", b"h", b"FIELDS", b"1", b"b"),
+                frame(b"HTTL", b"h", b"FIELDS", b"2", b"b", b"missing"),
+                frame(b"HGETDEL", b"h", b"FIELDS", b"1", b"b"),
+                frame(b"LPUSHX", b"no_list", b"x"),
+                frame(b"RPUSH", b"l", b"a", b"c", b"a", b"d"),
+                frame(b"LPUSHX", b"l", b"z"),
+                frame(b"RPUSHX", b"l", b"e"),
+                frame(b"LINSERT", b"l", b"BEFORE", b"c", b"b"),
+                frame(b"LPOS", b"l", b"a", b"COUNT", b"0"),
+                frame(b"LMPOP", b"2", b"empty", b"l", b"RIGHT", b"COUNT", b"2"),
+                frame(b"SADD", b"sa", b"1", b"2", b"3"),
+                frame(b"SADD", b"sb", b"2", b"3", b"4"),
+                frame(b"SMOVE", b"sa", b"sc", b"1"),
+                frame(b"SINTERCARD", b"2", b"sa", b"sb", b"LIMIT", b"1"),
+                frame(b"SUNIONSTORE", b"su", b"sa", b"sb", b"sc"),
+                frame(b"SINTERSTORE", b"si", b"sa", b"sb"),
+                frame(b"SDIFFSTORE", b"sd", b"sb", b"sa"),
+                frame(b"ZADD", b"z1", b"0", b"a", b"0", b"b", b"0", b"c", b"0", b"d"),
+                frame(b"ZMSCORE", b"z1", b"a", b"nope", b"d"),
+                frame(b"ZLEXCOUNT", b"z1", b"[b", b"[d"),
+                frame(b"ZRANGE", b"z1", b"[b", b"[c", b"BYLEX"),
+                frame(b"ZRANGEBYLEX", b"z1", b"(a", b"[c"),
+                frame(b"ZRANGESTORE", b"zs", b"z1", b"[b", b"[c", b"BYLEX"),
+                frame(b"ZREMRANGEBYLEX", b"z1", b"(b", b"[d"),
+                frame(b"ZADD", b"za", b"1", b"x", b"2", b"y", b"3", b"z"),
+                frame(b"ZADD", b"zb", b"10", b"y", b"20", b"z", b"30", b"w"),
+                frame(b"ZINTERCARD", b"2", b"za", b"zb", b"LIMIT", b"1"),
+                frame(b"ZUNION", b"2", b"za", b"zb", b"WEIGHTS", b"2", b"1", b"WITHSCORES"),
+                frame(b"ZINTER", b"2", b"za", b"zb", b"AGGREGATE", b"MAX", b"WITHSCORES"),
+                frame(b"ZDIFF", b"2", b"za", b"zb"),
+                frame(b"ZMPOP", b"2", b"missing", b"za", b"MAX", b"COUNT", b"1"),
+                frame(b"ZREMRANGEBYRANK", b"zb", b"0", b"0"),
+                frame(b"ZREMRANGEBYSCORE", b"zb", b"25", b"100"),
+                frame(b"PFADD", b"pf1", b"a", b"b", b"c"),
+                frame(b"PFCOUNT", b"pf1"),
+                frame(b"PFMERGE", b"pf2", b"pf1"),
+                frame(b"PFCOUNT", b"pf2"),
+                frame(b"GEOADD", b"geo", b"13.361389", b"38.115556", b"Palermo", b"15.087269", b"37.502669", b"Catania"),
+                frame(b"GEOHASH", b"geo", b"Palermo", b"Catania"),
+                frame(b"GEODIST", b"geo", b"Palermo", b"Catania", b"km"),
+                frame(b"GEOSEARCH", b"geo", b"FROMLONLAT", b"15", b"37", b"BYRADIUS", b"200", b"km", b"ASC"),
+                frame(b"GEOSEARCHSTORE", b"gnear", b"geo", b"FROMLONLAT", b"15", b"37", b"BYRADIUS", b"100", b"km", b"STOREDIST"),
+            ]
+            for c in cmds:
+                sock.sendall(c)
+                out.append(reply(reader))
+            # Check MEMORY USAGE, RANDOMKEY, HRANDFIELD, ZRANDMEMBER, GEOPOS shape.
+            sock.sendall(frame(b"MEMORY", b"USAGE", b"ek"))
+            mem_r = reply(reader)
+            assert mem_r.startswith(b":") and int(mem_r[1:-2]) > 0, mem_r
+            sock.sendall(frame(b"RANDOMKEY"))
+            assert reply(reader).startswith(b"$")
+            sock.sendall(frame(b"HRANDFIELD", b"h", b"1", b"WITHVALUES"))
+            assert reply(reader).startswith(b"*2\r\n")
+            sock.sendall(frame(b"ZRANDMEMBER", b"zs", b"1", b"WITHSCORES"))
+            assert reply(reader).startswith(b"*2\r\n")
+            sock.sendall(frame(b"GEOPOS", b"geo", b"Palermo"))
+            assert reply(reader).startswith(b"*1\r\n*2\r\n")
+            if not is_redis:
+                big = b"Z" * 1048576
+                sock.sendall(frame(b"SET", b"big1m", big))
+                assert reply(reader) == b"+OK\r\n"
+                sock.sendall(frame(b"GET", b"big1m"))
+                assert reply(reader) == b"$1048576\r\n" + big + b"\r\n"
+                pairs = []
+                for i in range(100):
+                    pairs.extend([b"m%d" % i, b"v%d" % i])
+                sock.sendall(frame(b"MSET", *pairs))
+                assert reply(reader) == b"+OK\r\n"
+                sock.sendall(frame(b"GET", b"m99"))
+                assert reply(reader) == b"$3\r\nv99\r\n"
+            return out
+
+    expected = run_cmds(True)
+    actual = run_cmds(False)
+    for i, (exp, obs) in enumerate(zip(expected, actual, strict=True)):
+        if exp.startswith(b"-ERR ") and obs.startswith(b"-ERR "):
+            continue
+        assert exp == obs, (i, exp, obs)
+
+
+def check_async_aof():
+    with tempfile.TemporaryDirectory() as tmp:
+        aof_path = os.path.join(tmp, "async.aof")
+        proc = subprocess.Popen(
+            ["blood", "run", "--release", "--", "--port", "6384", "--aof", aof_path, "--aof-sync", "everysec"],
+            start_new_session=True,
+            stdout=subprocess.DEVNULL,
+            env=_clean_env(),
+        )
+        srv_pid = None
+        try:
+            srv_pid = _wait_for_port(proc, 6384)
+            with socket.create_connection(("127.0.0.1", 6384), timeout=5) as sock:
+                with sock.makefile("rb") as reader:
+                    for i in range(100):
+                        sock.sendall(frame(b"SET", b"ak:%d" % i, b"av:%d" % i))
+                        assert reply(reader) == b"+OK\r\n"
+                    sock.sendall(frame(b"BGREWRITEAOF"))
+                    assert reply(reader).startswith(b"+")
+                    time.sleep(1.3)
+                    sock.sendall(frame(b"SET", b"ak:after", b"ok"))
+                    assert reply(reader) == b"+OK\r\n"
+        finally:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGTERM)
+                proc.wait()
+            if srv_pid is not None and srv_pid != proc.pid:
+                _wait_for_pid_exit(srv_pid)
+        proc2 = subprocess.Popen(
+            ["blood", "run", "--release", "--", "--port", "6384", "--aof", aof_path, "--aof-sync", "everysec"],
+            start_new_session=True,
+            stdout=subprocess.DEVNULL,
+            env=_clean_env(),
+        )
+        srv_pid2 = None
+        try:
+            srv_pid2 = _wait_for_port(proc2, 6384)
+            with socket.create_connection(("127.0.0.1", 6384), timeout=5) as sock:
+                with sock.makefile("rb") as reader:
+                    sock.sendall(frame(b"GET", b"ak:50"))
+                    assert reply(reader) == b"$5\r\nav:50\r\n"
+                    sock.sendall(frame(b"GET", b"ak:after"))
+                    assert reply(reader) == b"$2\r\nok\r\n"
+        finally:
+            if proc2.poll() is None:
+                os.killpg(proc2.pid, signal.SIGTERM)
+                proc2.wait()
+            if srv_pid2 is not None and srv_pid2 != proc2.pid:
+                _wait_for_pid_exit(srv_pid2)
 
 
 if __name__ == "__main__":
@@ -906,4 +1067,6 @@ if __name__ == "__main__":
     check_memory()
     check_pubsub()
     check_auth()
-    print(f"{len(actual)} replies matched Redis, 64 KiB binary, slow consumer, FD recovery, AOF crash/compaction, SIGTERM flush, X2B_ADDR, maxmemory/eviction, pub/sub, and auth passed")
+    check_wave3_and_limits()
+    check_async_aof()
+    print(f"{len(actual)} replies matched Redis, 64 KiB binary, slow consumer, FD recovery, AOF crash/compaction, async AOF/BGREWRITEAOF, SIGTERM flush, X2B_ADDR, maxmemory/eviction, pub/sub, auth/pre-auth bounds, 1 MiB/200-arg limits, and extended differential checks passed")

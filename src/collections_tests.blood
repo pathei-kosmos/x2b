@@ -127,7 +127,7 @@ test "ZSets split B-tree blocks past 256 items, break ties lex, and obey ZADD fl
         assert run_command(mut store, 0, ["ZADD", "zb", "$i", "m$i"]) == ":1\r\n"
     }
     let .Some(zidx) = lookup(mut store, "zb", 0) else { assert false; return }
-    assert store.zsets[store.entries[zidx].val_word].blocks.len() >= 2
+    assert zset_val_is_tree(store.zsets[store.entries[zidx].val_word])
     assert run_command(mut store, 0, ["ZCARD", "zb"]) == ":300\r\n"
     assert run_command(mut store, 0, ["ZPOPMIN", "zb"]) == "*2\r\n$2\r\nm0\r\n$1\r\n0\r\n"
     assert run_command(mut store, 0, ["ZPOPMAX", "zb"]) == "*2\r\n$4\r\nm299\r\n$3\r\n299\r\n"
@@ -235,15 +235,15 @@ test "collections track ghost bytes, enforce maxmemory, match Redis compatibilit
     assert z_idx is .Some(_)
     if z_idx is .Some(zi) {
         let z = zs.zsets[zs.entries[zi].val_word]
-        assert z.blocks.len() >= 2
+        assert zset_val_is_tree(z)
         let rids: Vec<u32> = []
-        zset_val_range_by_rank(z, 120, 15, false, ZSET_MAX_RANGE_ITEMS, mut rids)
+        zset_val_range_by_rank(z, 120, 15, false, 1000, mut rids)
         assert rids.len() == 15
-        zset_val_range_by_rank(z, 0, 10, true, ZSET_MAX_RANGE_ITEMS, mut rids)
+        zset_val_range_by_rank(z, 0, 10, true, 1000, mut rids)
         assert rids.len() == 10
         assert z.members[rids[0].to_u64()].score == 399.0
         assert zset_val_count(z, ScoreBound { val: 10.0, exclusive: false }, ScoreBound { val: 389.0, exclusive: false }) == 380
-        zset_val_range_by_score(z, ScoreBound { val: 100.0, exclusive: false }, ScoreBound { val: 300.0, exclusive: false }, true, 5, 10, ZSET_MAX_RANGE_ITEMS, mut rids)
+        zset_val_range_by_score(z, ScoreBound { val: 100.0, exclusive: false }, ScoreBound { val: 300.0, exclusive: false }, true, 5, 10, 1000, mut rids)
         assert rids.len() == 10
         assert z.members[rids[0].to_u64()].score == 295.0
     }
@@ -252,7 +252,7 @@ test "collections track ghost bytes, enforce maxmemory, match Redis compatibilit
         let _ = zset_rem_member(mut zs, "bigz", "m:$i", 0)?
     }
     if lookup(mut zs, "bigz", 0) is .Some(zi2) {
-        assert zs.zsets[zs.entries[zi2].val_word].blocks.len() == 1
+        assert !zset_val_is_tree(zs.zsets[zs.entries[zi2].val_word])
         assert zset_val_len(zs.zsets[zs.entries[zi2].val_word]) == 20
     }
 
@@ -319,18 +319,19 @@ test "ring-buffer ListVal, tight maxmemory, reply-limit pre-checks, RESP3 ZPOP, 
     assert mm.used_bytes <= mm.max_memory
 
     // LPOP/SPOP/ZPOP reply-limit pre-check leaves collections intact.
+    let small_lim = Limits { arg_limit: 64, bulk_limit: 65536, req_limit: 131072, reply_limit: 65600, tx_bytes: 131072, pubsub_limit: 524288 }
     let ps = Store {}
     let v36k: Vec<u8> = Vec.filled(36864, 'a')
-    assert run_command(mut ps, 0, ["RPUSH", "bigpop", v36k, v36k]) == ":2\r\n"
-    assert run_command(mut ps, 0, ["LPOP", "bigpop", "2"]) == "-ERR reply exceeds limit\r\n"
-    assert run_command(mut ps, 0, ["LLEN", "bigpop"]) == ":2\r\n"
+    assert run_session_limits(mut ps, mut Session {}, 0, small_lim, ["RPUSH", "bigpop", v36k, v36k]) == ":2\r\n"
+    assert run_session_limits(mut ps, mut Session {}, 0, small_lim, ["LPOP", "bigpop", "2"]) == "-ERR reply exceeds limit\r\n"
+    assert run_session_limits(mut ps, mut Session {}, 0, small_lim, ["LLEN", "bigpop"]) == ":2\r\n"
     let v36kb: Vec<u8> = Vec.filled(36864, 'b')
-    assert run_command(mut ps, 0, ["SADD", "bigspop", v36k, v36kb]) == ":2\r\n"
-    assert run_command(mut ps, 0, ["SPOP", "bigspop", "2"]) == "-ERR reply exceeds limit\r\n"
-    assert run_command(mut ps, 0, ["SCARD", "bigspop"]) == ":2\r\n"
-    assert run_command(mut ps, 0, ["ZADD", "bigzpop", "1", v36k, "2", v36kb]) == ":2\r\n"
-    assert run_command(mut ps, 0, ["ZPOPMIN", "bigzpop", "2"]) == "-ERR reply exceeds limit\r\n"
-    assert run_command(mut ps, 0, ["ZCARD", "bigzpop"]) == ":2\r\n"
+    assert run_session_limits(mut ps, mut Session {}, 0, small_lim, ["SADD", "bigspop", v36k, v36kb]) == ":2\r\n"
+    assert run_session_limits(mut ps, mut Session {}, 0, small_lim, ["SPOP", "bigspop", "2"]) == "-ERR reply exceeds limit\r\n"
+    assert run_session_limits(mut ps, mut Session {}, 0, small_lim, ["SCARD", "bigspop"]) == ":2\r\n"
+    assert run_session_limits(mut ps, mut Session {}, 0, small_lim, ["ZADD", "bigzpop", "1", v36k, "2", v36kb]) == ":2\r\n"
+    assert run_session_limits(mut ps, mut Session {}, 0, small_lim, ["ZPOPMIN", "bigzpop", "2"]) == "-ERR reply exceeds limit\r\n"
+    assert run_session_limits(mut ps, mut Session {}, 0, small_lim, ["ZCARD", "bigzpop"]) == ":2\r\n"
 
     // RESP3 ZPOPMIN/ZPOPMAX emit nested *2 pairs.
     let s3 = Session { proto: .Resp3 }
@@ -350,4 +351,123 @@ test "ring-buffer ListVal, tight maxmemory, reply-limit pre-checks, RESP3 ZPOP, 
     assert run_command(mut ps, 0, ["HSET", "hbig", v36k, v36kb]) == ":1\r\n"
     let hs = run_command(mut ps, 0, ["HSCAN", "hbig", "0", "COUNT", "1"])
     assert hs.starts_with("*2\r\n$1\r\n0\r\n*2\r\n$36864\r\n")
+}
+
+test "ZSet B+ tree ranks, counts, in-place updates, shuffles, and demotion" {
+    let store = Store {}
+    // Insert 2,000 shuffled items into a ZSet to exercise multi-level B+ tree splits.
+    let n: u64 = 2000
+    for i in 0..n {
+        let perm = (i * 997 + 13) % n
+        let _ = zset_add_member(mut store, "bt", "m:$perm", perm.to_f64(), ZAddFlags {}, 0)?
+    }
+    let .Some(zi) = lookup(mut store, "bt", 0) else { assert false; return }
+    assert zset_val_is_tree(store.zsets[store.entries[zi].val_word])
+    assert run_command(mut store, 0, ["ZCARD", "bt"]) == ":2000\r\n"
+    assert run_command(mut store, 0, ["ZRANK", "bt", "m:0"]) == ":0\r\n"
+    assert run_command(mut store, 0, ["ZRANK", "bt", "m:1234"]) == ":1234\r\n"
+    assert run_command(mut store, 0, ["ZREVRANK", "bt", "m:1999"]) == ":0\r\n"
+    assert run_command(mut store, 0, ["ZCOUNT", "bt", "100", "599"]) == ":500\r\n"
+    assert run_command(mut store, 0, ["ZCOUNT", "bt", "(100", "(599"]) == ":498\r\n"
+    assert run_command(mut store, 0, ["ZRANGE", "bt", "500", "502"]) == "*3\r\n$5\r\nm:500\r\n$5\r\nm:501\r\n$5\r\nm:502\r\n"
+    assert run_command(mut store, 0, ["ZRANGE", "bt", "500", "505", "BYSCORE", "LIMIT", "2", "2"]) == "*2\r\n$5\r\nm:502\r\n$5\r\nm:503\r\n"
+
+    // In-place score update keeps rank and order exact.
+    assert run_command(mut store, 0, ["ZADD", "bt", "CH", "500.5", "m:500"]) == ":1\r\n"
+    assert run_command(mut store, 0, ["ZRANK", "bt", "m:500"]) == ":500\r\n"
+    assert run_command(mut store, 0, ["ZSCORE", "bt", "m:500"]) == "$5\r\n500.5\r\n"
+
+    // Cross-leaf update moves element accurately.
+    assert run_command(mut store, 0, ["ZADD", "bt", "CH", "1999.5", "m:500"]) == ":1\r\n"
+    assert run_command(mut store, 0, ["ZRANK", "bt", "m:500"]) == ":1999\r\n"
+    assert run_command(mut store, 0, ["ZPOPMAX", "bt"]) == "*2\r\n$5\r\nm:500\r\n$6\r\n1999.5\r\n"
+    assert run_command(mut store, 0, ["ZPOPMIN", "bt"]) == "*2\r\n$3\r\nm:0\r\n$1\r\n0\r\n"
+
+    // Delete down below ZSET_DEMOTE and confirm demotion back to small mode.
+    for i in 1..1950 {
+        if i == 500 { continue }
+        let _ = zset_rem_member(mut store, "bt", "m:$i", 0)?
+    }
+    let .Some(zi2) = lookup(mut store, "bt", 0) else { assert false; return }
+    assert !zset_val_is_tree(store.zsets[store.entries[zi2].val_word])
+    assert zset_val_len(store.zsets[store.entries[zi2].val_word]) == 50
+    for i in 1950..2000 {
+        let _ = zset_rem_member(mut store, "bt", "m:$i", 0)?
+    }
+    assert store.used_bytes == 0
+}
+
+test "hybrid Lists (ListPacked, 2 KiB symmetric blocks, >254B items, TTL, demotion)" {
+    let store = Store {}
+    assert run_command(mut store, 0, ["RPUSH", "lp", "aaa", "bbb", "ccc"]) == ":3\r\n"
+    assert run_command(mut store, 0, ["OBJECT", "ENCODING", "lp"]) == "$8\r\nlistpack\r\n"
+    assert run_command(mut store, 0, ["PEXPIRE", "lp", "5000"]) == ":1\r\n"
+    // In-place same-length LSET keeps ListPacked and exact bytes.
+    let used0 = store.used_bytes
+    assert run_command(mut store, 10, ["LSET", "lp", "1", "BBB"]) == "+OK\r\n"
+    assert store.used_bytes == used0
+    assert run_command(mut store, 10, ["LINDEX", "lp", "1"]) == "$3\r\nBBB\r\n"
+
+    // Push past 32 items to promote ListPacked -> List (quicklist) while preserving TTL.
+    for i in 0..40 {
+        assert run_command(mut store, 10, ["RPUSH", "lp", "item$i"]) == ":${i + 4}\r\n"
+    }
+    assert run_command(mut store, 10, ["OBJECT", "ENCODING", "lp"]) == "$9\r\nquicklist\r\n"
+    assert pttl(mut store, "lp", 10) == 4990
+
+    // Push >254-byte items (5-byte outer length framing) on both front and back.
+    let big300: Vec<u8> = Vec.filled(300, 'q')
+    let big400: Vec<u8> = Vec.filled(400, 'w')
+    assert run_command(mut store, 10, ["LPUSH", "lp", big300]) == ":44\r\n"
+    assert run_command(mut store, 10, ["RPUSH", "lp", big400]) == ":45\r\n"
+    assert run_command(mut store, 10, ["LINDEX", "lp", "0"]).starts_with("$300\r\n")
+    assert run_command(mut store, 10, ["LINDEX", "lp", "-1"]).starts_with("$400\r\n")
+    assert run_command(mut store, 10, ["LPOP", "lp"]).starts_with("$300\r\n")
+    assert run_command(mut store, 10, ["RPOP", "lp"]).starts_with("$400\r\n")
+
+    // Trim down to <= 16 items & <= 1024 bytes -> demote back to ListPacked preserving TTL.
+    assert run_command(mut store, 10, ["LTRIM", "lp", "0", "4"]) == "+OK\r\n"
+    assert run_command(mut store, 10, ["OBJECT", "ENCODING", "lp"]) == "$8\r\nlistpack\r\n"
+    assert pttl(mut store, "lp", 10) == 4990
+    assert run_command(mut store, 10, ["LPOP", "lp", "5"]).starts_with("*5\r\n")
+    assert store.used_bytes == 0
+}
+
+test "Hash in-place/demotion and adaptive Set IntSet width progression/demotion" {
+    let store = Store {}
+    // Hash in-place update + promote + demote preserving TTL.
+    assert run_command(mut store, 0, ["HSET", "hh", "f0", "abcd"]) == ":1\r\n"
+    assert run_command(mut store, 0, ["PEXPIRE", "hh", "8000"]) == ":1\r\n"
+    let u0 = store.used_bytes
+    assert run_command(mut store, 5, ["HSET", "hh", "f0", "WXYZ"]) == ":0\r\n"
+    assert store.used_bytes == u0
+    for i in 1..40 {
+        let _ = run_command(mut store, 5, ["HSET", "hh", "f$i", "v$i"])
+    }
+    assert run_command(mut store, 5, ["OBJECT", "ENCODING", "hh"]) == "$9\r\nhashtable\r\n"
+    assert pttl(mut store, "hh", 5) == 7995
+    for i in 10..40 {
+        assert run_command(mut store, 5, ["HDEL", "hh", "f$i"]) == ":1\r\n"
+    }
+    assert run_command(mut store, 5, ["OBJECT", "ENCODING", "hh"]) == "$8\r\nlistpack\r\n"
+    assert pttl(mut store, "hh", 5) == 7995
+    assert run_command(mut store, 5, ["HGET", "hh", "f0"]) == "$4\r\nWXYZ\r\n"
+
+    // Set adaptive IntSet 2 -> 4 -> 8 -> promote -> demote back to tightest width.
+    assert run_command(mut store, 0, ["SADD", "is", "10", "-5"]) == ":2\r\n"
+    let .Some(si) = lookup(mut store, "is", 0) else { assert false; return }
+    assert store.sets[store.entries[si].val_word].int_width == 2u8
+    assert run_command(mut store, 0, ["SADD", "is", "100000"]) == ":1\r\n"
+    assert store.sets[store.entries[si].val_word].int_width == 4u8
+    assert run_command(mut store, 0, ["SADD", "is", "5000000000"]) == ":1\r\n"
+    assert store.sets[store.entries[si].val_word].int_width == 8u8
+    assert run_command(mut store, 0, ["SISMEMBER", "is", "100000"]) == ":1\r\n"
+    assert run_command(mut store, 0, ["SADD", "is", "nonint"]) == ":1\r\n"
+    assert !store.sets[store.entries[si].val_word].is_intset
+    assert run_command(mut store, 0, ["SREM", "is", "5000000000", "100000", "nonint"]) == ":3\r\n"
+    assert store.sets[store.entries[si].val_word].is_intset
+    assert store.sets[store.entries[si].val_word].int_width == 2u8
+    assert run_command(mut store, 0, ["SREM", "is", "10", "-5"]) == ":2\r\n"
+    assert run_command(mut store, 0, ["DEL", "hh"]) == ":1\r\n"
+    assert store.used_bytes == 0
 }
