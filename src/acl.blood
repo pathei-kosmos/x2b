@@ -19,7 +19,18 @@ priv const ACL_SERVER: u32 = 1u32 << 15
 priv const ACL_ADMIN: u32 = 1u32 << 16
 priv const ACL_DANGEROUS: u32 = 1u32 << 17
 priv const ACL_KEYSPACE: u32 = 1u32 << 18
-priv const ACL_ALL: u32 = 0x0007ffffu32
+priv const ACL_ARRAY: u32 = 1u32 << 19
+priv const ACL_ALL: u32 = 0x000fffffu32
+priv const ACL_LOG_MAX: u64 = 128
+
+struct AclLogEntry {
+    count: u64,
+    reason: str,
+    context: str,
+    object: str,
+    username: Vec<u8>,
+    ts_ms: i64,
+}
 
 struct AclUser {
     name: Vec<u8>,
@@ -40,6 +51,41 @@ struct AclState {
     enforce: bool = false,
     gen_key: [u8; 32] = [0u8; 32],
     gen_seq: u64 = 0,
+    log: Vec<AclLogEntry> = [],
+}
+
+priv fn acl_log_record(mut acl: AclState, reason: str, context: str, object: str, username: [u8], ts_ms: i64) {
+    if !acl.log.is_empty() {
+        let last = acl.log.len() - 1
+        let e = acl.log[last]
+        if e.reason == reason && e.context == context && e.object == object && std.bytes.eq(e.username, username) {
+            acl.log[last].count += 1
+            acl.log[last].ts_ms = ts_ms
+            return
+        }
+    }
+    if acl.log.len() >= ACL_LOG_MAX {
+        let kept: Vec<AclLogEntry> = Vec.with_capacity(ACL_LOG_MAX)
+        for i in 1..acl.log.len() {
+            kept.push(AclLogEntry {
+                count: acl.log[i].count,
+                reason: acl.log[i].reason.clone(),
+                context: acl.log[i].context.clone(),
+                object: acl.log[i].object.clone(),
+                username: acl.log[i].username.clone(),
+                ts_ms: acl.log[i].ts_ms,
+            })
+        }
+        acl.log = move kept
+    }
+    acl.log.push(AclLogEntry {
+        count: 1,
+        reason: reason.clone(),
+        context: context.clone(),
+        object: object.clone(),
+        username: username.to_vec(),
+        ts_ms,
+    })
 }
 
 priv fn acl_seed_rng(mut acl: AclState) -> bool needs { std.sys.Random } {
@@ -113,6 +159,7 @@ priv fn acl_cat_name_for_bit(bit: u32) -> str {
     else if bit == ACL_ADMIN { "admin" }
     else if bit == ACL_DANGEROUS { "dangerous" }
     else if bit == ACL_KEYSPACE { "keyspace" }
+    else if bit == ACL_ARRAY { "array" }
     else { "" }
 }
 
@@ -120,7 +167,7 @@ priv fn acl_append_cmd_spec(u: AclUser, mut out: std.bytes.Bytes, leading_space:
     let sp = if leading_space { " " } else { "" }
     if u.all_cmds { out.push_str("${sp}+@all") }
     else { out.push_str("${sp}-@all") }
-    for bi in 0..19 {
+    for bi in 0..20 {
         let bit = 1u32 << bi.to_u32()
         let cname = acl_cat_name_for_bit(bit)
         if !u.all_cmds && (u.allow_cats & bit) != 0u32 {
@@ -243,6 +290,7 @@ priv fn acl_cat_bit(cat: [u8]) -> Option<u32> {
     else if eq_letters(cat, "admin") { .Some(ACL_ADMIN) }
     else if eq_letters(cat, "dangerous") { .Some(ACL_DANGEROUS) }
     else if eq_letters(cat, "keyspace") { .Some(ACL_KEYSPACE) }
+    else if eq_letters(cat, "array") { .Some(ACL_ARRAY) }
     else { .None }
 }
 
@@ -268,6 +316,15 @@ priv fn acl_cmd_cats(cmd: Cmd) -> u32 {
         .Flushdb | .FlushAll | .SwapDb | .Shutdown | .Config | .Acl | .Monitor | .Slowlog | .Save | .BgSave => bits | ACL_SERVER | ACL_ADMIN | ACL_DANGEROUS,
         .Dbsize | .Info | .Time | .Command | .Bgrewriteaof | .Object | .Memory | .LastSave => bits | ACL_SERVER,
         .Eval | .EvalSha | .EvalRo | .EvalShaRo | .Script | .Function | .Fcall | .FcallRo => bits | ACL_SERVER | ACL_DANGEROUS,
+        .ArSet | .ArGet | .ArMset | .ArMget | .ArLen | .ArCount | .ArDel | .ArDelRange | .ArGetRange | .ArInsert | .ArLastItems | .ArScan | .ArSeek | .ArNext | .ArRing | .ArGrep | .ArInfo | .ArOp => bits | ACL_ARRAY,
+        .SaddEx | .Sexpire | .Spexpire | .SexpireAt | .SpexpireAt | .Sttl | .Spttl | .SexpireTime | .SpexpireTime | .Spersist => bits | ACL_SET,
+        .Increx => bits | ACL_STRING,
+        .LmoveM => bits | ACL_LIST,
+        .Zmove | .ZmoveMember | .Bzmove => bits | ACL_ZSET,
+        .Latency | .Hotkeys | .Module | .Cluster => bits | ACL_SERVER,
+        .Asking | .ReadOnly | .ReadWrite => bits | ACL_CONNECTION,
+        .RestoreAsking => bits | ACL_KEYSPACE | ACL_DANGEROUS,
+        .Debug => bits | ACL_SERVER | ACL_ADMIN | ACL_DANGEROUS,
         _ => bits,
     }
 }
@@ -349,8 +406,141 @@ priv fn acl_cat_names() -> Vec<str> {
     [
         "read", "write", "string", "list", "set", "hash", "sortedset",
         "stream", "geo", "bitmap", "hyperloglog", "vector", "pubsub",
-        "transaction", "connection", "server", "admin", "dangerous", "keyspace",
+        "transaction", "connection", "server", "admin", "dangerous", "keyspace", "array",
     ]
+}
+
+priv fn acl_format_file(acl: AclState) -> str fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    for u in acl.users {
+        out.push_bytes(acl_format_user_rule(u))
+        out.push_byte('\n')
+    }
+    out.to_str()?.clone()
+}
+
+priv fn acl_apply_tokens(mut draft: AclUser, tokens: [Vec<u8>]) -> Option<str> {
+    for i in 0..tokens.len() {
+        let tok = tokens[i]
+        if eq_letters(tok, "on") {
+            draft.enabled = true
+        } else if eq_letters(tok, "off") {
+            draft.enabled = false
+        } else if eq_letters(tok, "nopass") {
+            draft.nopass = true
+            draft.passwords.clear()
+        } else if eq_letters(tok, "resetpass") {
+            draft.nopass = false
+            draft.passwords.clear()
+        } else if eq_letters(tok, "allcommands") || eq_ascii_ci(tok, "+@all") {
+            draft.all_cmds = true
+            draft.allow_cats = ACL_ALL
+            draft.deny_cats = 0u32
+            draft.deny_cmds.clear()
+        } else if eq_letters(tok, "nocommands") || eq_ascii_ci(tok, "-@all") {
+            draft.all_cmds = false
+            draft.allow_cats = 0u32
+            draft.deny_cats = 0u32
+            draft.allow_cmds.clear()
+            draft.deny_cmds.clear()
+        } else if eq_letters(tok, "allkeys") || std.bytes.eq(tok, "~*") {
+            draft.all_keys = true
+            draft.key_patterns.clear()
+        } else if eq_letters(tok, "resetkeys") {
+            draft.all_keys = false
+            draft.key_patterns.clear()
+        } else if eq_letters(tok, "reset") {
+            let keep_name = draft.name.clone()
+            draft = AclUser { name: move keep_name, enabled: false }
+        } else if tok.len() > 1 && tok[0] == '>' {
+            let h = acl_sha256_hex(tok[1..tok.len()])
+            draft.nopass = false
+            let dup = for p in draft.passwords { if p == h { break true } } else { false }
+            if !dup { draft.passwords.push(move h) }
+        } else if tok.len() > 1 && tok[0] == '<' {
+            let h = acl_sha256_hex(tok[1..tok.len()])
+            let keep: u64 = 0
+            for j in 0..draft.passwords.len() {
+                if draft.passwords[j] != h {
+                    if keep != j { draft.passwords[keep] = draft.passwords[j].clone() }
+                    keep += 1
+                }
+            }
+            draft.passwords.truncate(keep)
+        } else if tok.len() > 1 && tok[0] == '#' {
+            let .Some(h) = acl_lower_hex_64(tok[1..tok.len()]) else {
+                return .Some("-ERR Invalid password hash\r\n")
+            }
+            draft.nopass = false
+            let dup = for p in draft.passwords { if p == h { break true } } else { false }
+            if !dup { draft.passwords.push(move h) }
+        } else if tok.len() > 1 && tok[0] == '~' {
+            draft.all_keys = false
+            draft.key_patterns.push(tok[1..tok.len()].to_vec())
+        } else if tok.len() > 2 && tok[0] == '+' && tok[1] == '@' {
+            let .Some(bit) = acl_cat_bit(tok[2..tok.len()]) else { return .Some("-ERR Unknown ACL category\r\n") }
+            draft.allow_cats = draft.allow_cats | bit
+            draft.deny_cats = draft.deny_cats & (ACL_ALL ^ bit)
+            acl_remove_cat_cmds(mut draft.deny_cmds, bit)
+        } else if tok.len() > 2 && tok[0] == '-' && tok[1] == '@' {
+            let .Some(bit) = acl_cat_bit(tok[2..tok.len()]) else { return .Some("-ERR Unknown ACL category\r\n") }
+            draft.deny_cats = draft.deny_cats | bit
+            draft.allow_cats = draft.allow_cats & (ACL_ALL ^ bit)
+            acl_remove_cat_cmds(mut draft.allow_cmds, bit)
+        } else if tok.len() > 1 && tok[0] == '+' {
+            let c = classify(tok[1..tok.len()])
+            if c is .Unknown { return .Some("-ERR Unknown command or category name in ACL SETUSER\r\n") }
+            acl_cmd_remove(mut draft.deny_cmds, c)
+            if !acl_cmd_in_list(draft.allow_cmds, c) { draft.allow_cmds.push(c) }
+        } else if tok.len() > 1 && tok[0] == '-' {
+            let c = classify(tok[1..tok.len()])
+            if c is .Unknown { return .Some("-ERR Unknown command or category name in ACL SETUSER\r\n") }
+            acl_cmd_remove(mut draft.allow_cmds, c)
+            if !acl_cmd_in_list(draft.deny_cmds, c) { draft.deny_cmds.push(c) }
+        } else {
+            return .Some("-ERR Error in ACL SETUSER modifier\r\n")
+        }
+    }
+    .None
+}
+
+priv fn acl_split_line_tokens(line: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let p: u64 = 0
+    while p < line.len() {
+        while p < line.len() && (line[p] == ' ' || line[p] == '\t' || line[p] == '\r') { p += 1 }
+        if p >= line.len() || line[p] == '#' { break }
+        let s = p
+        while p < line.len() && line[p] != ' ' && line[p] != '\t' && line[p] != '\r' { p += 1 }
+        if p > s { out.push(line[s..p].to_vec()) }
+    }
+    out
+}
+
+priv fn acl_load_from_text(mut acl: AclState, text: str) fails { ConfigError } {
+    let draft_users: Vec<AclUser> = []
+    let tb: [u8] = text
+    let lp: u64 = 0
+    while lp < tb.len() {
+        let le = lp
+        while le < tb.len() && tb[le] != '\n' { le += 1 }
+        let toks = acl_split_line_tokens(tb[lp..le])
+        lp = if le < tb.len() { le + 1 } else { le }
+        if toks.is_empty() { continue }
+        if toks.len() < 2 || !eq_letters(toks[0], "user") {
+            fail ConfigError { message: "Invalid ACL file line" }
+        }
+        let u = AclUser { name: toks[1].clone(), enabled: false }
+        let mods: Vec<Vec<u8>> = []
+        for ti in 2..toks.len() { mods.push(toks[ti].clone()) }
+        if acl_apply_tokens(mut u, mods) is .Some(_) {
+            fail ConfigError { message: "Invalid ACL rule in aclfile" }
+        }
+        draft_users.push(move u)
+    }
+    acl.users = move draft_users
+    acl_ensure_default(mut acl)
+    acl.enforce = true
 }
 
 priv fn acl_genpass(mut acl: AclState, wall_us: i64, bits: u64) -> std.bytes.Bytes {
@@ -433,88 +623,11 @@ priv fn exec_acl_cmd(
             .Some(i) => acl_clone_user(ctrl.acl.users[i]),
             .None => AclUser { name: uname.to_vec(), enabled: false },
         }
-        for i in 3..count {
-            let tok = arg(bytes, spans, i)
-            if eq_letters(tok, "on") {
-                draft.enabled = true
-            } else if eq_letters(tok, "off") {
-                draft.enabled = false
-            } else if eq_letters(tok, "nopass") {
-                draft.nopass = true
-                draft.passwords.clear()
-            } else if eq_letters(tok, "resetpass") {
-                draft.nopass = false
-                draft.passwords.clear()
-            } else if eq_letters(tok, "allcommands") || eq_ascii_ci(tok, "+@all") {
-                draft.all_cmds = true
-                draft.allow_cats = ACL_ALL
-                draft.deny_cats = 0u32
-                draft.deny_cmds.clear()
-            } else if eq_letters(tok, "nocommands") || eq_ascii_ci(tok, "-@all") {
-                draft.all_cmds = false
-                draft.allow_cats = 0u32
-                draft.deny_cats = 0u32
-                draft.allow_cmds.clear()
-                draft.deny_cmds.clear()
-            } else if eq_letters(tok, "allkeys") || std.bytes.eq(tok, "~*") {
-                draft.all_keys = true
-                draft.key_patterns.clear()
-            } else if eq_letters(tok, "resetkeys") {
-                draft.all_keys = false
-                draft.key_patterns.clear()
-            } else if eq_letters(tok, "reset") {
-                let keep_name = draft.name.clone()
-                draft = AclUser { name: move keep_name, enabled: false }
-            } else if tok.len() > 1 && tok[0] == '>' {
-                let h = acl_sha256_hex(tok[1..tok.len()])
-                draft.nopass = false
-                let dup = for p in draft.passwords { if p == h { break true } } else { false }
-                if !dup { draft.passwords.push(move h) }
-            } else if tok.len() > 1 && tok[0] == '<' {
-                let h = acl_sha256_hex(tok[1..tok.len()])
-                let keep: u64 = 0
-                for j in 0..draft.passwords.len() {
-                    if draft.passwords[j] != h {
-                        if keep != j { draft.passwords[keep] = draft.passwords[j].clone() }
-                        keep += 1
-                    }
-                }
-                draft.passwords.truncate(keep)
-            } else if tok.len() > 1 && tok[0] == '#' {
-                let .Some(h) = acl_lower_hex_64(tok[1..tok.len()]) else {
-                    out.push_str("-ERR Invalid password hash\r\n")
-                    return
-                }
-                draft.nopass = false
-                let dup = for p in draft.passwords { if p == h { break true } } else { false }
-                if !dup { draft.passwords.push(move h) }
-            } else if tok.len() > 1 && tok[0] == '~' {
-                draft.all_keys = false
-                draft.key_patterns.push(tok[1..tok.len()].to_vec())
-            } else if tok.len() > 2 && tok[0] == '+' && tok[1] == '@' {
-                let .Some(bit) = acl_cat_bit(tok[2..tok.len()]) else { out.push_str("-ERR Unknown ACL category\r\n"); return }
-                draft.allow_cats = draft.allow_cats | bit
-                draft.deny_cats = draft.deny_cats & (ACL_ALL ^ bit)
-                acl_remove_cat_cmds(mut draft.deny_cmds, bit)
-            } else if tok.len() > 2 && tok[0] == '-' && tok[1] == '@' {
-                let .Some(bit) = acl_cat_bit(tok[2..tok.len()]) else { out.push_str("-ERR Unknown ACL category\r\n"); return }
-                draft.deny_cats = draft.deny_cats | bit
-                draft.allow_cats = draft.allow_cats & (ACL_ALL ^ bit)
-                acl_remove_cat_cmds(mut draft.allow_cmds, bit)
-            } else if tok.len() > 1 && tok[0] == '+' {
-                let c = classify(tok[1..tok.len()])
-                if c is .Unknown { out.push_str("-ERR Unknown command or category name in ACL SETUSER\r\n"); return }
-                acl_cmd_remove(mut draft.deny_cmds, c)
-                if !acl_cmd_in_list(draft.allow_cmds, c) { draft.allow_cmds.push(c) }
-            } else if tok.len() > 1 && tok[0] == '-' {
-                let c = classify(tok[1..tok.len()])
-                if c is .Unknown { out.push_str("-ERR Unknown command or category name in ACL SETUSER\r\n"); return }
-                acl_cmd_remove(mut draft.allow_cmds, c)
-                if !acl_cmd_in_list(draft.deny_cmds, c) { draft.deny_cmds.push(c) }
-            } else {
-                out.push_str("-ERR Error in ACL SETUSER modifier\r\n")
-                return
-            }
+        let mods: Vec<Vec<u8>> = []
+        for i in 3..count { mods.push(arg(bytes, spans, i).to_vec()) }
+        if acl_apply_tokens(mut draft, mods) is .Some(err_msg) {
+            out.push_str(err_msg)
+            return
         }
         match existing_idx {
             .Some(i) => { ctrl.acl.users[i] = move draft },
@@ -522,6 +635,81 @@ priv fn exec_acl_cmd(
         }
         ctrl.acl.enforce = true
         out.push_str("+OK\r\n")
+    } else if eq_letters(sub, "save") {
+        if count != 2 { return wrong_arity(mut out, "acl|save") }
+        if ctrl.acl_file.is_empty() {
+            out.push_str("-ERR This server is not configured to use an ACL file.\r\n")
+            return
+        }
+        ctrl.acl_save_pending = true
+        out.push_str("+OK\r\n")
+    } else if eq_letters(sub, "load") {
+        if count != 2 { return wrong_arity(mut out, "acl|load") }
+        if ctrl.acl_file.is_empty() {
+            out.push_str("-ERR This server is not configured to use an ACL file.\r\n")
+            return
+        }
+        ctrl.acl_load_pending = true
+        out.push_str("+OK\r\n")
+    } else if eq_letters(sub, "log") {
+        if count > 3 { return wrong_arity(mut out, "acl|log") }
+        if count == 3 && eq_letters(arg(bytes, spans, 2), "reset") {
+            ctrl.acl.log.clear()
+            out.push_str("+OK\r\n")
+            return
+        }
+        let max_n = ctrl.acl.log.len()
+        if count == 3 {
+            let req = integer(arg(bytes, spans, 2))?
+            if req < 0 {
+                out.push_str("-ERR Count must be >= 0\r\n")
+                return
+            }
+            if req.to_u64() < max_n { max_n = req.to_u64() }
+        }
+        let now_ms_w = stats.wall_us / 1000
+        let out_start = out.len()
+        out.push_str("*$max_n\r\n")
+        for i in 0..max_n {
+            let idx = ctrl.acl.log.len() - 1 - i
+            let e = ctrl.acl.log[idx]
+            let age_s = if now_ms_w > e.ts_ms { (now_ms_w - e.ts_ms) / 1000 } else { 0 }
+            write_map_header(mut out, 6, session.proto)
+            out.push_str("$5\r\ncount\r\n")
+            number(mut out, e.count.to_i64())
+            out.push_str("$6\r\nreason\r\n")
+            bulk(mut out, e.reason)
+            out.push_str("$7\r\ncontext\r\n")
+            bulk(mut out, e.context)
+            out.push_str("$6\r\nobject\r\n")
+            bulk(mut out, e.object)
+            out.push_str("$8\r\nusername\r\n")
+            bulk(mut out, e.username)
+            out.push_str("$11\r\nage-seconds\r\n")
+            number(mut out, age_s)
+            if check_reply_limit(mut out, out_start, ctrl.limits.reply_limit) { return }
+        }
+    } else if eq_letters(sub, "dryrun") {
+        if count < 4 { return wrong_arity(mut out, "acl|dryrun") }
+        let uname = arg(bytes, spans, 2)
+        if acl_find_user(ctrl.acl, uname) is .None {
+            out.push_str("-ERR User not found\r\n")
+            return
+        }
+        let sub_cmd = classify(arg(bytes, spans, 3))
+        if sub_cmd is .Unknown {
+            out.push_str("-ERR Unknown command\r\n")
+            return
+        }
+        let sub_spans = spans[3..count]
+        let rc = acl_check_access(ctrl.acl, uname, sub_cmd, bytes, sub_spans)
+        if rc == 0 {
+            out.push_str("+OK\r\n")
+        } else if rc == 1 {
+            bulk(mut out, "This user has no permissions to run the '${cmd_name(sub_cmd)}' command")
+        } else {
+            bulk(mut out, "This user has no permissions to access one of the keys used as arguments")
+        }
     } else if eq_letters(sub, "deluser") {
         if count < 3 { return wrong_arity(mut out, "acl|deluser") }
         for i in 2..count {

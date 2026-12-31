@@ -1,0 +1,492 @@
+namespace x2b
+
+// Sparse chunked arrays store 64 logical indices per chunk sorted by base offset.
+// A 64-bit occupancy bitmap with hardware popcount maps logical offsets to dense slot indices,
+// avoiding wasted memory on huge sparse gaps (for example index 1000000).
+
+priv const ARRAY_CHUNK_SHIFT: u64 = 6
+priv const ARRAY_CHUNK_MASK: u64 = 63
+
+struct ArrayChunk {
+    base: u64,
+    mask: u64,
+    offs: Vec<u32> = [],
+    lens: Vec<u32> = [],
+    data: Vec<u8> = [],
+}
+
+struct ArrayVal {
+    chunks: Vec<ArrayChunk> = [],
+    length: u64 = 0,
+    count: u64 = 0,
+    cursor: i64 = 0,
+    byte_cost: u64 = 0,
+}
+
+@inline
+priv fn array_rank(mask: u64, rel: u64) -> u64 {
+    if rel == 0 { 0 } else { std.u64.popcount(mask & ((1u64 << rel) - 1u64)) }
+}
+
+priv fn array_reset(mut a: ArrayVal) {
+    a.chunks = []
+    a.length = 0
+    a.count = 0
+    a.cursor = 0
+    a.byte_cost = 0
+}
+
+priv fn array_chunk_clone(c: ArrayChunk) -> ArrayChunk {
+    ArrayChunk {
+        base: c.base,
+        mask: c.mask,
+        offs: c.offs.clone(),
+        lens: c.lens.clone(),
+        data: c.data.clone(),
+    }
+}
+
+priv fn array_clone(a: ArrayVal) -> ArrayVal {
+    let nc: Vec<ArrayChunk> = Vec.with_capacity(a.chunks.len())
+    for c in a.chunks {
+        nc.push(array_chunk_clone(c))
+    }
+    ArrayVal {
+        chunks: move nc,
+        length: a.length,
+        count: a.count,
+        cursor: a.cursor,
+        byte_cost: a.byte_cost,
+    }
+}
+
+priv fn array_recompute_cost(mut a: ArrayVal) {
+    if a.count == 0 {
+        a.length = 0
+        a.byte_cost = 0
+        return
+    }
+    let cost: u64 = COLL_OVERHEAD + a.chunks.len() * 32 + a.count * 8
+    let max_idx: u64 = 0
+    for c in a.chunks {
+        for l in c.lens { cost += l.to_u64() }
+        if c.mask != 0u64 {
+            let hi_bit = 63u64 - std.u64.leading_zeros(c.mask)
+            let idx = c.base + hi_bit
+            if idx > max_idx { max_idx = idx }
+        }
+    }
+    a.length = max_idx + 1
+    a.byte_cost = cost
+}
+
+fn array_allocated_bytes(a: ArrayVal) -> u64 {
+    let total = a.chunks.cap() * 64
+    for c in a.chunks {
+        total += c.offs.cap() * 4 + c.lens.cap() * 4 + c.data.cap()
+    }
+    total
+}
+
+priv fn array_find_chunk(a: ArrayVal, base: u64) -> (bool, u64) {
+    let lo: u64 = 0
+    let hi = a.chunks.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let b = a.chunks[mid].base
+        if b == base { return (true, mid) }
+        if b < base { lo = mid + 1 } else { hi = mid }
+    }
+    (false, lo)
+}
+
+priv fn array_chunk_compact(mut c: ArrayChunk) {
+    let live: u64 = 0
+    for l in c.lens { live += l.to_u64() }
+    let nd: Vec<u8> = Vec.with_capacity_u8(live)
+    for i in 0..c.offs.len() {
+        let o = c.offs[i].to_u64()
+        let l = c.lens[i].to_u64()
+        c.offs[i] = nd.len().to_u32()
+        nd.push_bytes(c.data[o..o + l])
+    }
+    c.data = move nd
+}
+
+priv fn array_chunk_compact_if_bloated(mut c: ArrayChunk) {
+    let live: u64 = 0
+    for l in c.lens { live += l.to_u64() }
+    if c.data.len() > 256 && live * 2 < c.data.len() {
+        array_chunk_compact(mut c)
+    }
+}
+
+priv fn array_set(mut a: ArrayVal, idx: u64, val: [u8]) -> bool {
+    let max_idx = std.i64.MAX.to_u64() - 1
+    if idx > max_idx || val.len() > ARENA_MAX_BYTES { return false }
+    let base = (idx >> ARRAY_CHUNK_SHIFT) << ARRAY_CHUNK_SHIFT
+    let rel = idx & ARRAY_CHUNK_MASK
+    let bit = 1u64 << rel
+    let (found, ci) = array_find_chunk(a, base)
+    if !found {
+        let c = ArrayChunk {
+            base,
+            mask: bit,
+            offs: [0u32],
+            lens: [val.len().to_u32()],
+            data: val.to_vec(),
+        }
+        a.chunks.push(ArrayChunk { base: 0, mask: 0u64 })
+        let j = a.chunks.len() - 1
+        while j > ci {
+            let moved = std.mem.replace(mut a.chunks[j - 1], ArrayChunk { base: 0, mask: 0u64 })
+            a.chunks[j] = move moved
+            j -= 1
+        }
+        a.chunks[ci] = move c
+        a.count += 1
+        if idx + 1 > a.length { a.length = idx + 1 }
+        a.byte_cost += (if a.count == 1 { COLL_OVERHEAD } else { 0 }) + 32 + 8 + val.len()
+        return true
+    }
+    let rank = array_rank(a.chunks[ci].mask, rel)
+    if (a.chunks[ci].mask & bit) != 0u64 {
+        let old_len = a.chunks[ci].lens[rank].to_u64()
+        let off = a.chunks[ci].offs[rank].to_u64()
+        if val.len() <= old_len {
+            for k in 0..val.len() { a.chunks[ci].data[off + k] = val[k] }
+            a.chunks[ci].lens[rank] = val.len().to_u32()
+        } else {
+            if a.chunks[ci].data.len() > ARENA_MAX_BYTES - val.len() {
+                array_chunk_compact(mut a.chunks[ci])
+                if a.chunks[ci].data.len() > ARENA_MAX_BYTES - val.len() { return false }
+            }
+            let noff = a.chunks[ci].data.len()
+            a.chunks[ci].data.push_bytes(val)
+            a.chunks[ci].offs[rank] = noff.to_u32()
+            a.chunks[ci].lens[rank] = val.len().to_u32()
+        }
+        array_chunk_compact_if_bloated(mut a.chunks[ci])
+        if a.byte_cost >= old_len { a.byte_cost = a.byte_cost - old_len + val.len() }
+        else { array_recompute_cost(mut a) }
+        return false
+    }
+    if a.chunks[ci].data.len() > ARENA_MAX_BYTES - val.len() {
+        array_chunk_compact(mut a.chunks[ci])
+        if a.chunks[ci].data.len() > ARENA_MAX_BYTES - val.len() { return false }
+    }
+    let noff = a.chunks[ci].data.len()
+    a.chunks[ci].data.push_bytes(val)
+    let n = a.chunks[ci].offs.len()
+    a.chunks[ci].offs.push(0u32)
+    a.chunks[ci].lens.push(0u32)
+    let j = n
+    while j > rank {
+        a.chunks[ci].offs[j] = a.chunks[ci].offs[j - 1]
+        a.chunks[ci].lens[j] = a.chunks[ci].lens[j - 1]
+        j -= 1
+    }
+    a.chunks[ci].offs[rank] = noff.to_u32()
+    a.chunks[ci].lens[rank] = val.len().to_u32()
+    a.chunks[ci].mask = a.chunks[ci].mask | bit
+    a.count += 1
+    if idx + 1 > a.length { a.length = idx + 1 }
+    a.byte_cost += 8 + val.len()
+    true
+}
+
+priv fn array_get(a: ArrayVal, idx: u64) -> Option<Vec<u8>> {
+    let base = (idx >> ARRAY_CHUNK_SHIFT) << ARRAY_CHUNK_SHIFT
+    let rel = idx & ARRAY_CHUNK_MASK
+    let (found, ci) = array_find_chunk(a, base)
+    if !found { return .None }
+    let c = a.chunks[ci]
+    let bit = 1u64 << rel
+    if (c.mask & bit) == 0u64 { return .None }
+    let rank = array_rank(c.mask, rel)
+    let off = c.offs[rank].to_u64()
+    let len = c.lens[rank].to_u64()
+    .Some(c.data[off..off + len].to_vec())
+}
+
+priv fn array_remove_chunk_at(mut a: ArrayVal, ci: u64) {
+    let last = a.chunks.len() - 1
+    for j in ci..last {
+        let moved = std.mem.replace(mut a.chunks[j + 1], ArrayChunk { base: 0, mask: 0u64 })
+        a.chunks[j] = move moved
+    }
+    a.chunks.truncate(last)
+}
+
+priv fn array_del(mut a: ArrayVal, idx: u64) -> bool {
+    let base = (idx >> ARRAY_CHUNK_SHIFT) << ARRAY_CHUNK_SHIFT
+    let rel = idx & ARRAY_CHUNK_MASK
+    let (found, ci) = array_find_chunk(a, base)
+    if !found { return false }
+    let bit = 1u64 << rel
+    if (a.chunks[ci].mask & bit) == 0u64 { return false }
+    let rank = array_rank(a.chunks[ci].mask, rel)
+    let n = a.chunks[ci].offs.len()
+    for j in rank..n - 1 {
+        a.chunks[ci].offs[j] = a.chunks[ci].offs[j + 1]
+        a.chunks[ci].lens[j] = a.chunks[ci].lens[j + 1]
+    }
+    a.chunks[ci].offs.truncate(n - 1)
+    a.chunks[ci].lens.truncate(n - 1)
+    a.chunks[ci].mask = a.chunks[ci].mask ^ bit
+    a.count -= 1
+    if a.chunks[ci].mask == 0u64 {
+        array_remove_chunk_at(mut a, ci)
+    } else {
+        array_chunk_compact_if_bloated(mut a.chunks[ci])
+    }
+    array_recompute_cost(mut a)
+    true
+}
+
+priv fn array_collect_all(a: ArrayVal) -> Vec<(u64, Vec<u8>)> {
+    let out: Vec<(u64, Vec<u8>)> = Vec.with_capacity(a.count)
+    for c in a.chunks {
+        let m = c.mask
+        let rank: u64 = 0
+        while m != 0u64 {
+            let tz = std.u64.trailing_zeros(m)
+            let off = c.offs[rank].to_u64()
+            let len = c.lens[rank].to_u64()
+            out.push((c.base + tz, c.data[off..off + len].to_vec()))
+            m = m & (m - 1u64)
+            rank += 1
+        }
+    }
+    out
+}
+
+priv fn array_del_range(mut a: ArrayVal, start: u64, end: u64, compact: bool) -> (u64, bool) {
+    if start > end || a.count == 0 { return (0, false) }
+    if start == 0 && end >= std.i64.MAX.to_u64() {
+        let deleted = a.count
+        a = ArrayVal { cursor: a.cursor }
+        return (deleted, deleted > 0)
+    }
+    if !compact {
+        let deleted: u64 = 0
+        let ci: u64 = 0
+        while ci < a.chunks.len() {
+            let c_base = a.chunks[ci].base
+            let c_end = c_base + 63
+            if c_end < start { ci += 1; continue }
+            if c_base > end { break }
+            let lo = if start > c_base { start - c_base } else { 0 }
+            let hi = if end < c_end { end - c_base } else { 63 }
+            let hi_mask = if hi == 63 { 0xffffffffffffffffu64 } else { (1u64 << (hi + 1)) - 1u64 }
+            let lo_mask = if lo == 0 { 0u64 } else { (1u64 << lo) - 1u64 }
+            let del_mask = a.chunks[ci].mask & (hi_mask ^ lo_mask)
+            if del_mask != 0u64 {
+                let keep_mask = a.chunks[ci].mask ^ del_mask
+                deleted += std.u64.popcount(del_mask)
+                if keep_mask == 0u64 {
+                    array_remove_chunk_at(mut a, ci)
+                    continue
+                }
+                let keep: u64 = 0
+                let m = a.chunks[ci].mask
+                let rank: u64 = 0
+                while m != 0u64 {
+                    let tz = std.u64.trailing_zeros(m)
+                    if (del_mask & (1u64 << tz)) == 0u64 {
+                        if keep != rank {
+                            a.chunks[ci].offs[keep] = a.chunks[ci].offs[rank]
+                            a.chunks[ci].lens[keep] = a.chunks[ci].lens[rank]
+                        }
+                        keep += 1
+                    }
+                    m = m & (m - 1u64)
+                    rank += 1
+                }
+                a.chunks[ci].offs.truncate(keep)
+                a.chunks[ci].lens.truncate(keep)
+                a.chunks[ci].mask = keep_mask
+                array_chunk_compact_if_bloated(mut a.chunks[ci])
+            }
+            ci += 1
+        }
+        if deleted > 0 {
+            a.count -= deleted
+            array_recompute_cost(mut a)
+        }
+        return (deleted, deleted > 0)
+    }
+    let shift = end - start + 1
+    let deleted: u64 = 0
+    let shifted = false
+    let prefix_end: u64 = 0
+    while prefix_end < a.chunks.len() && a.chunks[prefix_end].base + 63 < start {
+        prefix_end += 1
+    }
+    if prefix_end == a.chunks.len() { return (0, false) }
+    let tail_items: Vec<(u64, Vec<u8>)> = []
+    for ci in prefix_end..a.chunks.len() {
+        let c = a.chunks[ci]
+        let m = c.mask
+        let rank: u64 = 0
+        while m != 0u64 {
+            let tz = std.u64.trailing_zeros(m)
+            let idx = c.base + tz
+            let off = c.offs[rank].to_u64()
+            let len = c.lens[rank].to_u64()
+            if idx >= start && idx <= end {
+                deleted += 1
+            } else if idx > end {
+                tail_items.push((idx - shift, c.data[off..off + len].to_vec()))
+                shifted = true
+            } else {
+                tail_items.push((idx, c.data[off..off + len].to_vec()))
+            }
+            m = m & (m - 1u64)
+            rank += 1
+        }
+    }
+    if deleted == 0 && !shifted { return (0, false) }
+    a.chunks.truncate(prefix_end)
+    let rem_count: u64 = 0
+    for c in a.chunks { rem_count += std.u64.popcount(c.mask) }
+    a.count = rem_count
+    array_recompute_cost(mut a)
+    for (idx, val) in tail_items {
+        let _ = array_set(mut a, idx, val)
+    }
+    (deleted, true)
+}
+
+priv fn array_insert(mut a: ArrayVal, idx: u64, vals: [Vec<u8>]) {
+    if vals.is_empty() { return }
+    let max_idx = std.i64.MAX.to_u64() - 1
+    let shift = vals.len()
+    if idx > max_idx || shift > max_idx - idx + 1 { return }
+    let prefix_end: u64 = 0
+    while prefix_end < a.chunks.len() && a.chunks[prefix_end].base + 63 < idx {
+        prefix_end += 1
+    }
+    let tail_items: Vec<(u64, Vec<u8>)> = []
+    for ci in prefix_end..a.chunks.len() {
+        let c = a.chunks[ci]
+        let m = c.mask
+        let rank: u64 = 0
+        while m != 0u64 {
+            let tz = std.u64.trailing_zeros(m)
+            let i = c.base + tz
+            let off = c.offs[rank].to_u64()
+            let len = c.lens[rank].to_u64()
+            if i >= idx {
+                if shift <= max_idx - i {
+                    tail_items.push((i + shift, c.data[off..off + len].to_vec()))
+                }
+            } else {
+                tail_items.push((i, c.data[off..off + len].to_vec()))
+            }
+            m = m & (m - 1u64)
+            rank += 1
+        }
+    }
+    a.chunks.truncate(prefix_end)
+    let rem_count: u64 = 0
+    for c in a.chunks { rem_count += std.u64.popcount(c.mask) }
+    a.count = rem_count
+    array_recompute_cost(mut a)
+    for (i, v) in tail_items {
+        let _ = array_set(mut a, i, v)
+    }
+    for k in 0..vals.len() {
+        let _ = array_set(mut a, idx + k, vals[k])
+    }
+}
+
+priv fn array_count_range(a: ArrayVal, start: u64, end: u64) -> u64 {
+    if start > end || a.count == 0 { return 0 }
+    let cnt: u64 = 0
+    for c in a.chunks {
+        let c_end = c.base + 63
+        if c_end < start { continue }
+        if c.base > end { break }
+        if c.base >= start && c_end <= end {
+            cnt += std.u64.popcount(c.mask)
+        } else {
+            let lo = if start > c.base { start - c.base } else { 0 }
+            let hi = if end < c_end { end - c.base } else { 63 }
+            let hi_mask = if hi == 63 { 0xffffffffffffffffu64 } else { (1u64 << (hi + 1)) - 1u64 }
+            let lo_mask = if lo == 0 { 0u64 } else { (1u64 << lo) - 1u64 }
+            cnt += std.u64.popcount(c.mask & (hi_mask ^ lo_mask))
+        }
+    }
+    cnt
+}
+
+priv fn array_find_next_used(a: ArrayVal, start_idx: u64) -> Option<(u64, Vec<u8>)> {
+    let base = (start_idx >> ARRAY_CHUNK_SHIFT) << ARRAY_CHUNK_SHIFT
+    let (_, ci) = array_find_chunk(a, base)
+    while ci < a.chunks.len() {
+        let c = a.chunks[ci]
+        let m = if c.base == base {
+            let rel = start_idx & ARRAY_CHUNK_MASK
+            let lo_mask = if rel == 0 { 0u64 } else { (1u64 << rel) - 1u64 }
+            c.mask & (0xffffffffffffffffu64 ^ lo_mask)
+        } else {
+            c.mask
+        }
+        if m != 0u64 {
+            let tz = std.u64.trailing_zeros(m)
+            let rank = array_rank(c.mask, tz)
+            let off = c.offs[rank].to_u64()
+            let len = c.lens[rank].to_u64()
+            return .Some((c.base + tz, c.data[off..off + len].to_vec()))
+        }
+        ci += 1
+    }
+    .None
+}
+
+priv fn array_last_items(a: ArrayVal, limit: u64) -> Vec<(u64, Vec<u8>)> {
+    let out: Vec<(u64, Vec<u8>)> = []
+    if limit == 0 || a.count == 0 { return out }
+    let ci = a.chunks.len()
+    while ci > 0 && out.len() < limit {
+        ci -= 1
+        let c = a.chunks[ci]
+        let m = c.mask
+        while m != 0u64 && out.len() < limit {
+            let hi = 63u64 - std.u64.leading_zeros(m)
+            let rank = array_rank(c.mask, hi)
+            let off = c.offs[rank].to_u64()
+            let len = c.lens[rank].to_u64()
+            out.push((c.base + hi, c.data[off..off + len].to_vec()))
+            m = m ^ (1u64 << hi)
+        }
+    }
+    out
+}
+
+priv fn array_ring_push(mut a: ArrayVal, maxlen: u64, vals: [Vec<u8>]) -> u64 {
+    if maxlen == 0 { return 0 }
+    let cur = if a.cursor < 0 { 0 } else { a.cursor.to_u64() % maxlen }
+    for v in vals {
+        let _ = array_set(mut a, cur, v)
+        cur = (cur + 1) % maxlen
+    }
+    a.cursor = cur.to_i64()
+    cur
+}
+
+priv fn array_trim_range(mut a: ArrayVal, start: u64, end: u64) {
+    if start > end {
+        array_reset(mut a)
+        return
+    }
+    let items = array_collect_all(a)
+    let rebuilt = ArrayVal { cursor: a.cursor }
+    for (idx, val) in items {
+        if idx >= start && idx <= end {
+            let _ = array_set(mut rebuilt, idx, val)
+        }
+    }
+    a = move rebuilt
+}

@@ -1,0 +1,991 @@
+namespace x2b
+
+// List commands backed by packed BytePool records and chunked doubly linked ListVal.
+
+priv fn is_list(k: ValueKind) -> bool {
+    k is .List || k is .ListPacked
+}
+
+priv fn list_len_at(store: Store, idx: u64) -> u64 {
+    let e = store.entries[idx]
+    match e.meta.kind() {
+        .ListPacked => list_packed_count(pool_slice(store.pool, ref_from_word(e.val_word))),
+        .List => list_val_len(store.lists[e.val_word]),
+        _ => 0,
+    }
+}
+
+priv fn list_elem_at(store: Store, idx: u64, pos: u64) -> Option<[u8]> from { store } {
+    let e = store.entries[idx]
+    match e.meta.kind() {
+        .ListPacked => list_packed_get(pool_slice(store.pool, ref_from_word(e.val_word)), pos),
+        .List => list_val_get(store.lists[e.val_word], pos),
+        _ => .None,
+    }
+}
+
+priv fn list_can_fit_arena_at(store: Store, idx: u64, add_bytes: u64) -> bool {
+    if add_bytes > ARENA_MAX_BYTES { return false }
+    let e = store.entries[idx]
+    match e.meta.kind() {
+        .List => list_val_can_fit_arena(store.lists[e.val_word], add_bytes),
+        .ListPacked => ref_from_word(e.val_word).len() <= ARENA_MAX_BYTES - add_bytes,
+        _ => false,
+    }
+}
+
+priv fn list_push_one_with_hash(mut store: Store, key: [u8], h32: u64, elem: [u8], front: bool, now_ms: i64) -> u64 fails { WrongType, OutOfMemory } {
+    if table_find_entry(store, key, h32) is .Some(found) {
+        if entry_is_expired(store, found.entry, now_ms) {
+            remove_slot(mut store, found.entry, found.slot)
+        } else {
+            let idx = found.entry
+            let e = store.entries[idx]
+            let k = e.meta.kind()
+            if k is .ListPacked {
+                let old_ref = ref_from_word(e.val_word)
+                let old_len = old_ref.len()
+                if list_packed_can_push(pool_slice(store.pool, old_ref), elem) {
+                    if front {
+                        list_packed_push_front_into(pool_slice(store.pool, old_ref), elem, mut store.scratch)
+                    } else {
+                        list_packed_push_back_into(pool_slice(store.pool, old_ref), elem, mut store.scratch)
+                    }
+                    let new_ref = pool_overwrite(mut store.pool, old_ref, store.scratch)
+                    store.entries[idx].val_word = new_ref.raw
+                    touch_entry(mut store, idx, now_ms)
+                    adjust_used_bytes(mut store, old_len, new_ref.len())
+                    note_key_mutated(mut store, key)
+                    return list_packed_count(store.scratch)
+                }
+                let promoted = list_promote_from_packed(pool_slice(store.pool, old_ref))?
+                if front {
+                    list_val_push_front(mut promoted, elem)?
+                } else {
+                    list_val_push_back(mut promoted, elem)?
+                }
+                let new_cost = promoted.byte_cost
+                let new_len = list_val_len(promoted)
+                let lid = alloc_list_slot(mut store, move promoted)
+                pool_free(mut store.pool, old_ref)
+                store.entries[idx].val_word = lid.to_u64()
+                store.entries[idx].meta = store.entries[idx].meta.with_kind(.List, e.meta.access())
+                touch_entry(mut store, idx, now_ms)
+                adjust_used_bytes(mut store, old_len, new_cost)
+                note_key_mutated(mut store, key)
+                return new_len
+            } else if k is .List {
+                let lid = e.val_word
+                let old_cost = store.lists[lid].byte_cost
+                if front {
+                    list_val_push_front(mut store.lists[lid], elem)?
+                } else {
+                    list_val_push_back(mut store.lists[lid], elem)?
+                }
+                touch_entry(mut store, idx, now_ms)
+                adjust_used_bytes(mut store, old_cost, store.lists[lid].byte_cost)
+                note_key_mutated(mut store, key)
+                return list_val_len(store.lists[lid])
+            } else {
+                fail WrongType {}
+            }
+        }
+    }
+    if elem.len() <= 65535 && 4 + elem.len() <= LIST_PACKED_MAX_BYTES {
+        store.scratch.clear()
+        vec_push_u16_le(mut store.scratch, 1u16)
+        vec_push_u16_le(mut store.scratch, elem.len().to_u16())
+        store.scratch.push_bytes(elem)
+        let pref = pool_alloc(mut store.pool, store.scratch)
+        let _ = insert_raw_entry_with_hash(mut store, key, h32, .ListPacked, pref.raw, pref.len(), NO_EXPIRY, now_ms)
+        note_key_mutated(mut store, key)
+        1
+    } else {
+        let l = ListVal {}
+        if front {
+            list_val_push_front(mut l, elem)?
+        } else {
+            list_val_push_back(mut l, elem)?
+        }
+        let cost = l.byte_cost
+        let lid = alloc_list_slot(mut store, move l)
+        let _ = insert_raw_entry_with_hash(mut store, key, h32, .List, lid.to_u64(), cost, NO_EXPIRY, now_ms)
+        note_key_mutated(mut store, key)
+        1
+    }
+}
+
+priv fn list_push_one(mut store: Store, key: [u8], elem: [u8], front: bool, now_ms: i64) -> u64 fails { WrongType, OutOfMemory } {
+    let h32 = hash_key(store.sip_key, key)
+    list_push_one_with_hash(mut store, key, h32, elem, front, now_ms)?
+}
+
+priv fn list_maybe_demote(mut store: Store, idx: u64, lid: u64, old_cost: u64) {
+    if list_can_demote(store.lists[lid]) {
+        list_demote_into(store.lists[lid], mut store.scratch)
+        let pref = pool_alloc(mut store.pool, store.scratch)
+        list_val_reset(mut store.lists[lid])
+        store.free_lists.push(lid.to_u32())
+        store.entries[idx].val_word = pref.raw
+        store.entries[idx].meta = store.entries[idx].meta.with_kind(.ListPacked, store.entries[idx].meta.access())
+        adjust_used_bytes(mut store, old_cost, pref.len())
+    }
+}
+
+priv fn list_pop_one_with_hash(mut store: Store, key: [u8], h32: u64, front: bool, now_ms: i64) -> Option<Vec<u8>> fails { WrongType } {
+    let .Some(found) = lookup_slot_with_hash(mut store, key, now_ms, h32) else { return .None }
+    let idx = found.entry
+    let e = store.entries[idx]
+    let k = e.meta.kind()
+    if k is .ListPacked {
+        let old_ref = ref_from_word(e.val_word)
+        let old_len = old_ref.len()
+        let item = if front {
+            list_packed_pop_front_into(pool_slice(store.pool, old_ref), mut store.scratch)
+        } else {
+            list_packed_pop_back_into(pool_slice(store.pool, old_ref), mut store.scratch)
+        }
+        if item is .None { return .None }
+        let new_ref = pool_overwrite(mut store.pool, old_ref, store.scratch)
+        store.entries[idx].val_word = new_ref.raw
+        adjust_used_bytes(mut store, old_len, new_ref.len())
+        if list_packed_count(store.scratch) == 0 {
+            remove_slot_and_shrink(mut store, idx, found.slot)
+        } else {
+            note_key_mutated(mut store, key)
+        }
+        item
+    } else if k is .List {
+        let lid = e.val_word
+        let old_cost = store.lists[lid].byte_cost
+        let item = if front { list_val_pop_front(mut store.lists[lid]) } else { list_val_pop_back(mut store.lists[lid]) }
+        if item is .None { return .None }
+        let new_cost = store.lists[lid].byte_cost
+        adjust_used_bytes(mut store, old_cost, new_cost)
+        if list_val_len(store.lists[lid]) == 0 {
+            remove_slot_and_shrink(mut store, idx, found.slot)
+        } else {
+            list_maybe_demote(mut store, idx, lid, new_cost)
+            note_key_mutated(mut store, key)
+        }
+        item
+    } else {
+        fail WrongType {}
+    }
+}
+
+priv fn list_pop_one(mut store: Store, key: [u8], front: bool, now_ms: i64) -> Option<Vec<u8>> fails { WrongType } {
+    let h32 = hash_key(store.sip_key, key)
+    list_pop_one_with_hash(mut store, key, h32, front, now_ms)?
+}
+
+priv fn list_apply_set(mut store: Store, key: [u8], idx_raw: i64, elem: [u8], now_ms: i64) -> bool fails { WrongType, OutOfMemory } {
+    let .Some(found) = lookup_slot(mut store, key, now_ms) else { return false }
+    let idx = found.entry
+    let e = store.entries[idx]
+    let k = e.meta.kind()
+    if k is .ListPacked {
+        let old_ref = ref_from_word(e.val_word)
+        let old_len = old_ref.len()
+        let n = list_packed_count(pool_slice(store.pool, old_ref)).to_i64()
+        let pos = if idx_raw < 0 { n + idx_raw } else { idx_raw }
+        if pos < 0 || pos >= n { return false }
+        let .Some((d_off, d_len)) = list_packed_elem_span(pool_slice(store.pool, old_ref), pos.to_u64()) else { return false }
+        if elem.len() == d_len {
+            if d_len > 0 {
+                pool_copy_into(mut store.pool, old_ref, d_off, elem)
+            }
+            note_key_mutated(mut store, key)
+            return true
+        }
+        let projected = old_len - d_len + elem.len()
+        if elem.len() <= 65535 && projected <= LIST_PACKED_MAX_BYTES {
+            list_packed_set_into(pool_slice(store.pool, old_ref), pos.to_u64(), elem, mut store.scratch)
+            let new_ref = pool_overwrite(mut store.pool, old_ref, store.scratch)
+            store.entries[idx].val_word = new_ref.raw
+            adjust_used_bytes(mut store, old_len, new_ref.len())
+            note_key_mutated(mut store, key)
+            return true
+        }
+        let promoted = list_promote_from_packed(pool_slice(store.pool, old_ref))?
+        let ok = list_val_set(mut promoted, pos.to_u64(), elem)?
+        let new_cost = promoted.byte_cost
+        let lid = alloc_list_slot(mut store, move promoted)
+        pool_free(mut store.pool, old_ref)
+        store.entries[idx].val_word = lid.to_u64()
+        store.entries[idx].meta = store.entries[idx].meta.with_kind(.List, e.meta.access())
+        adjust_used_bytes(mut store, old_len, new_cost)
+        note_key_mutated(mut store, key)
+        ok
+    } else if k is .List {
+        let lid = e.val_word
+        let n = list_val_len(store.lists[lid]).to_i64()
+        let pos = if idx_raw < 0 { n + idx_raw } else { idx_raw }
+        if pos < 0 || pos >= n { return false }
+        let old_cost = store.lists[lid].byte_cost
+        let ok = list_val_set(mut store.lists[lid], pos.to_u64(), elem)?
+        let new_cost = store.lists[lid].byte_cost
+        adjust_used_bytes(mut store, old_cost, new_cost)
+        list_maybe_demote(mut store, idx, lid, new_cost)
+        note_key_mutated(mut store, key)
+        ok
+    } else {
+        fail WrongType {}
+    }
+}
+
+priv fn list_apply_trim(mut store: Store, key: [u8], start_raw: i64, stop_raw: i64, now_ms: i64) fails { WrongType } {
+    let .Some(found) = lookup_slot(mut store, key, now_ms) else { return }
+    let idx = found.entry
+    let e = store.entries[idx]
+    let k = e.meta.kind()
+    if !is_list(k) { fail WrongType {} }
+    let n = list_len_at(store, idx).to_i64()
+    let s = if start_raw < 0 { n + start_raw } else { start_raw }
+    let t = if stop_raw < 0 { n + stop_raw } else { stop_raw }
+    if s < 0 { s = 0 }
+    if t >= n { t = n - 1 }
+    if s > t || s >= n {
+        remove_slot_and_shrink(mut store, idx, found.slot)
+        return
+    }
+    if k is .ListPacked {
+        if s == 0 && t == n - 1 { return }
+        let old_ref = ref_from_word(e.val_word)
+        let old_len = old_ref.len()
+        list_packed_trim_into(pool_slice(store.pool, old_ref), s.to_u64(), (t + 1).to_u64(), mut store.scratch)
+        let new_ref = pool_overwrite(mut store.pool, old_ref, store.scratch)
+        store.entries[idx].val_word = new_ref.raw
+        adjust_used_bytes(mut store, old_len, new_ref.len())
+        note_key_mutated(mut store, key)
+    } else {
+        let lid = e.val_word
+        let old_cost = store.lists[lid].byte_cost
+        list_val_trim(mut store.lists[lid], s.to_u64(), (t + 1).to_u64())
+        let new_cost = store.lists[lid].byte_cost
+        adjust_used_bytes(mut store, old_cost, new_cost)
+        list_maybe_demote(mut store, idx, lid, new_cost)
+        note_key_mutated(mut store, key)
+    }
+}
+
+priv fn list_apply_rem(mut store: Store, key: [u8], count: i64, target: [u8], now_ms: i64) -> u64 fails { WrongType } {
+    let .Some(found) = lookup_slot(mut store, key, now_ms) else { return 0 }
+    let idx = found.entry
+    let e = store.entries[idx]
+    let k = e.meta.kind()
+    if k is .ListPacked {
+        let old_ref = ref_from_word(e.val_word)
+        let old_len = old_ref.len()
+        let removed = list_packed_rem_into(pool_slice(store.pool, old_ref), count, target, mut store.scratch)
+        if removed == 0 { return 0 }
+        let new_ref = pool_overwrite(mut store.pool, old_ref, store.scratch)
+        store.entries[idx].val_word = new_ref.raw
+        adjust_used_bytes(mut store, old_len, new_ref.len())
+        if list_packed_count(store.scratch) == 0 {
+            remove_slot_and_shrink(mut store, idx, found.slot)
+        } else {
+            note_key_mutated(mut store, key)
+        }
+        removed
+    } else if k is .List {
+        let lid = e.val_word
+        let old_cost = store.lists[lid].byte_cost
+        let removed = list_val_rem(mut store.lists[lid], count, target)
+        if removed == 0 { return 0 }
+        let new_cost = store.lists[lid].byte_cost
+        adjust_used_bytes(mut store, old_cost, new_cost)
+        if list_val_len(store.lists[lid]) == 0 {
+            remove_slot_and_shrink(mut store, idx, found.slot)
+        } else {
+            list_maybe_demote(mut store, idx, lid, new_cost)
+            note_key_mutated(mut store, key)
+        }
+        removed
+    } else {
+        fail WrongType {}
+    }
+}
+
+priv fn list_apply_move(mut store: Store, src: [u8], dst: [u8], from_left: bool, to_left: bool, now_ms: i64) -> Option<Vec<u8>> fails { WrongType, OutOfMemory } {
+    let .Some(src_found) = lookup_slot(mut store, src, now_ms) else { return .None }
+    let e = store.entries[src_found.entry]
+    let k = e.meta.kind()
+    if !is_list(k) { fail WrongType {} }
+    if std.bytes.eq(src, dst) {
+        let n = list_len_at(store, src_found.entry)
+        if n == 0 { return .None }
+        if from_left == to_left {
+            let pos = if from_left { 0 } else { n - 1 }
+            let elem = match list_elem_at(store, src_found.entry, pos) {
+                .Some(b) => b.to_vec(),
+                .None => return .None,
+            }
+            return .Some(move elem)
+        }
+        if n == 1 {
+            let elem = match list_elem_at(store, src_found.entry, 0) {
+                .Some(b) => b.to_vec(),
+                .None => return .None,
+            }
+            return .Some(move elem)
+        }
+        let .Some(elem) = list_pop_one(mut store, src, from_left, now_ms)? else { return .None }
+        let _ = list_push_one(mut store, src, elem, to_left, now_ms)?
+        return .Some(move elem)
+    }
+    if lookup(mut store, dst, now_ms) is .Some(didx) {
+        if !is_list(store.entries[didx].meta.kind()) { fail WrongType {} }
+    }
+    let .Some(elem) = list_pop_one(mut store, src, from_left, now_ms)? else { return .None }
+    let _ = list_push_one(mut store, dst, elem, to_left, now_ms)?
+    .Some(move elem)
+}
+
+priv fn list_apply_insert(mut store: Store, key: [u8], pivot: [u8], elem: [u8], before: bool, now_ms: i64) -> i64 fails { WrongType, OutOfMemory } {
+    let .Some(found) = lookup_slot(mut store, key, now_ms) else { return 0 }
+    let idx = found.entry
+    let e = store.entries[idx]
+    let k = e.meta.kind()
+    if k is .ListPacked {
+        let old_ref = ref_from_word(e.val_word)
+        let old_len = old_ref.len()
+        if list_packed_can_insert(pool_slice(store.pool, old_ref), elem) {
+            let res = list_packed_insert_into(pool_slice(store.pool, old_ref), pivot, elem, before, mut store.scratch)
+            if res < 0 { return -1 }
+            let new_ref = pool_overwrite(mut store.pool, old_ref, store.scratch)
+            store.entries[idx].val_word = new_ref.raw
+            adjust_used_bytes(mut store, old_len, new_ref.len())
+            touch_entry(mut store, idx, now_ms)
+            note_key_mutated(mut store, key)
+            return res
+        }
+        let promoted = list_promote_from_packed(pool_slice(store.pool, old_ref))?
+        let res = list_val_insert(mut promoted, pivot, elem, before)?
+        if res < 0 { return -1 }
+        let new_cost = promoted.byte_cost
+        let lid = alloc_list_slot(mut store, move promoted)
+        pool_free(mut store.pool, old_ref)
+        store.entries[idx].val_word = lid.to_u64()
+        store.entries[idx].meta = store.entries[idx].meta.with_kind(.List, e.meta.access())
+        adjust_used_bytes(mut store, old_len, new_cost)
+        touch_entry(mut store, idx, now_ms)
+        note_key_mutated(mut store, key)
+        res
+    } else if k is .List {
+        let lid = e.val_word
+        let old_cost = store.lists[lid].byte_cost
+        let res = list_val_insert(mut store.lists[lid], pivot, elem, before)?
+        if res < 0 { return -1 }
+        adjust_used_bytes(mut store, old_cost, store.lists[lid].byte_cost)
+        touch_entry(mut store, idx, now_ms)
+        note_key_mutated(mut store, key)
+        res
+    } else {
+        fail WrongType {}
+    }
+}
+
+
+@cold
+priv fn exec_list_cmd(
+    mut store: Store,
+    session: Session,
+    mut aof: Aof,
+    cmd: Cmd,
+    bytes: [u8],
+    spans: [Span],
+    now_ms: i64,
+    wall_offset_ms: i64,
+    limits: Limits,
+    mut out: std.bytes.Bytes,
+) fails { SyntaxError, InvalidInteger, OutOfMemory, WrongType } {
+    let count = spans.len()
+    let reply_limit = limits.reply_limit
+    let zset_max_range = reply_limit / 4 + 1
+    match cmd {
+        .Lpush | .Rpush => {
+            if count < 3 { return wrong_arity(mut out, cmd_name(cmd)) }
+            let key = arg(bytes, spans, 1)
+            let h32 = hash_key(store.sip_key, key)
+            let front = cmd is .Lpush
+            let existing: Option<u64> = match lookup_slot_with_hash(mut store, key, now_ms, h32) { .Some(f) => .Some(f.entry), .None => .None }
+            if existing is .Some(idx) && !is_list(entry_kind(store, idx)) { fail WrongType {} }
+            let add_bytes: u64 = 0
+            for i in 2..count { add_bytes += arg(bytes, spans, i).len() }
+            match existing {
+                .Some(idx) => {
+                    if !list_can_fit_arena_at(store, idx, add_bytes) { fail OutOfMemory {} }
+                },
+                .None => {
+                    if add_bytes > ARENA_MAX_BYTES { fail OutOfMemory {} }
+                },
+            }
+            if store.max_memory > 0 {
+                let est: u64 = (if existing is .None { ENTRY_OVERHEAD + COLL_OVERHEAD + key.len() } else { 0 }) + (count - 2) * 8 + add_bytes
+                ensure_memory(mut store, mut aof, est, now_ms, existing is .Some(_), key)?
+            }
+            let is_new = existing is .None
+            let wrap_tx = !aof.in_tx && aof_enabled(aof) && (count > 3 || is_new)
+            if wrap_tx { aof_tx_begin(mut aof) }
+            defer if wrap_tx { aof_tx_commit(mut aof) }
+            let emitted_del = false
+            let final_len: u64 = 0
+            let lpx_h32 = hash_key(store.sip_key, key)
+            for i in 2..count {
+                let elem = arg(bytes, spans, i)
+                final_len = list_push_one_with_hash(mut store, key, lpx_h32, elem, front, now_ms)?
+                if is_new && !emitted_del {
+                    aof_del(mut aof, key)
+                    emitted_del = true
+                }
+                if front { aof_lpush(mut aof, key, elem) } else { aof_rpush(mut aof, key, elem) }
+            }
+            number(mut out, final_len.to_i64())
+        },
+        .Lpop | .Rpop => {
+            if count != 2 && count != 3 { return wrong_arity(mut out, cmd_name(cmd)) }
+            let key = arg(bytes, spans, 1)
+            let h32 = hash_key(store.sip_key, key)
+            let front = cmd is .Lpop
+            let with_count = count == 3
+            let pop_n: u64 = if with_count {
+                let .Some(v) = parse_pop_count(bytes, spans, 2, mut out)? else { return }
+                v
+            } else { 1 }
+            let .Some(found) = lookup_slot_with_hash(mut store, key, now_ms, h32) else {
+                write_null(mut out, session.proto)
+                return
+            }
+            let idx = found.entry
+            if !is_list(entry_kind(store, idx)) { fail WrongType {} }
+            if !with_count {
+                if list_pop_one_with_hash(mut store, key, h32, front, now_ms)? is .Some(elem) {
+                    if front { aof_lpop(mut aof, key, 1) } else { aof_rpop(mut aof, key, 1) }
+                    bulk(mut out, elem)
+                } else {
+                    write_null(mut out, session.proto)
+                }
+            } else {
+                let n = list_len_at(store, idx)
+                let take = if pop_n < n { pop_n } else { n }
+                let total: u64 = 1 + u64_digits(take) + 2
+                for i in 0..take {
+                    let pos = if front { i } else { n - 1 - i }
+                    if list_elem_at(store, idx, pos) is .Some(elem) {
+                        total += bulk_resp_len(elem.len())
+                        if total > reply_limit {
+                            out.push_str("-ERR reply exceeds limit\r\n")
+                            return
+                        }
+                    }
+                }
+                let popped = std.bytes.Bytes.new()
+                let got: u64 = 0
+                for _ in 0..take {
+                    if list_pop_one_with_hash(mut store, key, h32, front, now_ms)? is .Some(elem) {
+                        bulk(mut popped, elem)
+                        got += 1
+                    } else {
+                        break
+                    }
+                }
+                if got > 0 {
+                    if front { aof_lpop(mut aof, key, got) } else { aof_rpop(mut aof, key, got) }
+                }
+                out.push_str("*$got\r\n")
+                out.push_bytes(popped)
+            }
+        },
+        .Llen => {
+            if count != 2 { return wrong_arity(mut out, "llen") }
+            let .Some(idx) = lookup(mut store, arg(bytes, spans, 1), now_ms) else {
+                number(mut out, 0)
+                return
+            }
+            if !is_list(entry_kind(store, idx)) { fail WrongType {} }
+            number(mut out, list_len_at(store, idx).to_i64())
+        },
+        .Lrange => {
+            if count != 4 { return wrong_arity(mut out, "lrange") }
+            let start_raw = integer(arg(bytes, spans, 2))?
+            let stop_raw = integer(arg(bytes, spans, 3))?
+            let .Some(idx) = lookup(mut store, arg(bytes, spans, 1), now_ms) else {
+                out.push_str("*0\r\n")
+                return
+            }
+            if !is_list(entry_kind(store, idx)) { fail WrongType {} }
+            let n = list_len_at(store, idx).to_i64()
+            let s = if start_raw < 0 { n + start_raw } else { start_raw }
+            let t = if stop_raw < 0 { n + stop_raw } else { stop_raw }
+            if s < 0 { s = 0 }
+            if t >= n { t = n - 1 }
+            if s > t || s >= n {
+                out.push_str("*0\r\n")
+                return
+            }
+            let out_start = out.len()
+            out.push_str("*${(t - s + 1).to_u64()}\r\n")
+            for i in s.to_u64()..(t + 1).to_u64() {
+                if list_elem_at(store, idx, i) is .Some(elem) {
+                    bulk(mut out, elem)
+                    if check_reply_limit(mut out, out_start, reply_limit) { return }
+                }
+            }
+        },
+        .Lindex => {
+            if count != 3 { return wrong_arity(mut out, "lindex") }
+            let idx_raw = integer(arg(bytes, spans, 2))?
+            let .Some(idx) = lookup(mut store, arg(bytes, spans, 1), now_ms) else {
+                store.keyspace_misses += 1
+                write_null(mut out, session.proto)
+                return
+            }
+            if !is_list(entry_kind(store, idx)) { fail WrongType {} }
+            let n = list_len_at(store, idx).to_i64()
+            let pos = if idx_raw < 0 { n + idx_raw } else { idx_raw }
+            if pos < 0 || pos >= n {
+                store.keyspace_misses += 1
+                write_null(mut out, session.proto)
+                return
+            }
+            if list_elem_at(store, idx, pos.to_u64()) is .Some(elem) {
+                bulk(mut out, elem)
+                store.keyspace_hits += 1
+            } else {
+                store.keyspace_misses += 1
+                write_null(mut out, session.proto)
+            }
+        },
+        .Lset => {
+            if count != 4 { return wrong_arity(mut out, "lset") }
+            let key = arg(bytes, spans, 1)
+            let idx_raw = integer(arg(bytes, spans, 2))?
+            let elem = arg(bytes, spans, 3)
+            let .Some(idx) = lookup(mut store, key, now_ms) else {
+                out.push_str("-ERR no such key\r\n")
+                return
+            }
+            if !is_list(entry_kind(store, idx)) { fail WrongType {} }
+            let n = list_len_at(store, idx).to_i64()
+            let pos = if idx_raw < 0 { n + idx_raw } else { idx_raw }
+            if pos < 0 || pos >= n {
+                out.push_str("-ERR index out of range\r\n")
+                return
+            }
+            if store.max_memory > 0 {
+                let old_len: u64 = match list_elem_at(store, idx, pos.to_u64()) {
+                    .Some(old_b) => old_b.len(),
+                    .None => 0,
+                }
+                if elem.len() > old_len {
+                    ensure_memory(mut store, mut aof, elem.len() - old_len, now_ms, true, key)?
+                }
+            }
+            if !list_apply_set(mut store, key, idx_raw, elem, now_ms)? {
+                out.push_str("-ERR index out of range\r\n")
+                return
+            }
+            aof_lset(mut aof, key, idx_raw, elem)
+            out.push_str("+OK\r\n")
+        },
+        .Ltrim => {
+            if count != 4 { return wrong_arity(mut out, "ltrim") }
+            let key = arg(bytes, spans, 1)
+            let s = integer(arg(bytes, spans, 2))?
+            let t = integer(arg(bytes, spans, 3))?
+            list_apply_trim(mut store, key, s, t, now_ms)?
+            aof_ltrim(mut aof, key, s, t)
+            out.push_str("+OK\r\n")
+        },
+        .Lrem => {
+            if count != 4 { return wrong_arity(mut out, "lrem") }
+            let key = arg(bytes, spans, 1)
+            let rem_count = integer(arg(bytes, spans, 2))?
+            let elem = arg(bytes, spans, 3)
+            let removed = list_apply_rem(mut store, key, rem_count, elem, now_ms)?
+            if removed > 0 { aof_lrem(mut aof, key, rem_count, elem) }
+            number(mut out, removed.to_i64())
+        },
+        .Lmove => {
+            if count != 5 { return wrong_arity(mut out, "lmove") }
+            let src = arg(bytes, spans, 1)
+            let dst = arg(bytes, spans, 2)
+            let .Some(from_left) = parse_list_dir(arg(bytes, spans, 3)) else { fail SyntaxError {} }
+            let .Some(to_left) = parse_list_dir(arg(bytes, spans, 4)) else { fail SyntaxError {} }
+            let same_key = std.bytes.eq(src, dst)
+            let src_existing = lookup(mut store, src, now_ms)
+            let .Some(sidx) = src_existing else {
+                write_null(mut out, session.proto)
+                return
+            }
+            if !is_list(entry_kind(store, sidx)) { fail WrongType {} }
+            let src_n = list_len_at(store, sidx)
+            if src_n == 0 {
+                write_null(mut out, session.proto)
+                return
+            }
+            let moving_len = match list_elem_at(store, sidx, if from_left { 0 } else { src_n - 1 }) {
+                .Some(b) => b.len(),
+                .None => 0,
+            }
+            let dst_existing: Option<u64> = if same_key { src_existing } else { lookup(mut store, dst, now_ms) }
+            if !same_key {
+                match dst_existing {
+                    .Some(didx) => {
+                        if !is_list(entry_kind(store, didx)) { fail WrongType {} }
+                        if !list_can_fit_arena_at(store, didx, moving_len) { fail OutOfMemory {} }
+                    },
+                    .None => {
+                        if moving_len > ARENA_MAX_BYTES { fail OutOfMemory {} }
+                        if store.max_memory > 0 {
+                            let est: u64 = if src_n == 1 {
+                                if dst.len() > src.len() { dst.len() - src.len() } else { 0 }
+                            } else {
+                                ENTRY_OVERHEAD + COLL_OVERHEAD + dst.len()
+                            }
+                            if est > 0 { ensure_memory(mut store, mut aof, est, now_ms, true, src)? }
+                        }
+                    },
+                }
+            }
+            let dst_is_new = !same_key && dst_existing is .None
+            let wrap_tx = !aof.in_tx && aof_enabled(aof) && dst_is_new
+            if wrap_tx { aof_tx_begin(mut aof) }
+            defer if wrap_tx { aof_tx_commit(mut aof) }
+            if list_apply_move(mut store, src, dst, from_left, to_left, now_ms)? is .Some(elem) {
+                if dst_is_new { aof_del(mut aof, dst) }
+                aof_lmove(mut aof, src, dst, from_left, to_left)
+                bulk(mut out, elem)
+            } else {
+                write_null(mut out, session.proto)
+            }
+        },
+
+        // Sets
+        .LpushX | .RpushX => {
+            if count < 3 { return wrong_arity(mut out, cmd_name(cmd)) }
+            let key = arg(bytes, spans, 1)
+            let .Some(idx) = lookup(mut store, key, now_ms) else {
+                number(mut out, 0)
+                return
+            }
+            if !is_list(entry_kind(store, idx)) { fail WrongType {} }
+            let front = cmd is .LpushX
+            let add_bytes: u64 = 0
+            for i in 2..count { add_bytes += arg(bytes, spans, i).len() }
+            if !list_can_fit_arena_at(store, idx, add_bytes) { fail OutOfMemory {} }
+            if store.max_memory > 0 {
+                ensure_memory(mut store, mut aof, (count - 2) * 8 + add_bytes, now_ms, true, key)?
+            }
+            let wrap_tx = !aof.in_tx && aof_enabled(aof) && count > 3
+            if wrap_tx { aof_tx_begin(mut aof) }
+            defer if wrap_tx { aof_tx_commit(mut aof) }
+            let final_len: u64 = 0
+            let lpx_h32 = hash_key(store.sip_key, key)
+            for i in 2..count {
+                let elem = arg(bytes, spans, i)
+                final_len = list_push_one_with_hash(mut store, key, lpx_h32, elem, front, now_ms)?
+                if front { aof_lpush(mut aof, key, elem) } else { aof_rpush(mut aof, key, elem) }
+            }
+            number(mut out, final_len.to_i64())
+        },
+        .Linsert => {
+            if count != 5 { return wrong_arity(mut out, "linsert") }
+            let key = arg(bytes, spans, 1)
+            let where_b = arg(bytes, spans, 2)
+            let before = if eq_letters(where_b, "before") { true }
+                else if eq_letters(where_b, "after") { false }
+                else { fail SyntaxError {} }
+            let pivot = arg(bytes, spans, 3)
+            let elem = arg(bytes, spans, 4)
+            let .Some(idx) = lookup(mut store, key, now_ms) else {
+                number(mut out, 0)
+                return
+            }
+            if !is_list(entry_kind(store, idx)) { fail WrongType {} }
+            if !list_can_fit_arena_at(store, idx, elem.len()) { fail OutOfMemory {} }
+            let n_items = list_len_at(store, idx)
+            let has_pivot = for pi in 0..n_items {
+                if list_elem_at(store, idx, pi) is .Some(item) {
+                    if item.len() == pivot.len() && std.bytes.eq(item, pivot) {
+                        break true
+                    }
+                }
+            } else { false }
+            if !has_pivot {
+                number(mut out, -1)
+                return
+            }
+            if store.max_memory > 0 {
+                ensure_memory(mut store, mut aof, elem.len() + 10, now_ms, true, key)?
+            }
+            let res = list_apply_insert(mut store, key, pivot, elem, before, now_ms)?
+            if res > 0 { aof_linsert(mut aof, key, pivot, elem, before) }
+            number(mut out, res)
+        },
+        .Lpos => {
+            if count < 3 { return wrong_arity(mut out, "lpos") }
+            let key = arg(bytes, spans, 1)
+            let elem = arg(bytes, spans, 2)
+            let rank: i64 = 1
+            let has_count = false
+            let want_count: u64 = 0
+            let maxlen: u64 = 0
+            let p: u64 = 3
+            while p < count {
+                let opt = arg(bytes, spans, p)
+                if eq_letters(opt, "rank") {
+                    if p + 1 >= count { fail SyntaxError {} }
+                    rank = integer(arg(bytes, spans, p + 1))?
+                    if rank == 0 {
+                        out.push_str("-ERR RANK can't be zero: use 1 to start from the first match, 2 from the second ... or use negative to start from the end of the list\r\n")
+                        return
+                    }
+                    p += 2
+                } else if eq_letters(opt, "count") {
+                    if p + 1 >= count { fail SyntaxError {} }
+                    let c = integer(arg(bytes, spans, p + 1))?
+                    if c < 0 {
+                        out.push_str("-ERR COUNT can't be negative\r\n")
+                        return
+                    }
+                    has_count = true
+                    want_count = c.to_u64()
+                    p += 2
+                } else if eq_letters(opt, "maxlen") {
+                    if p + 1 >= count { fail SyntaxError {} }
+                    let m = integer(arg(bytes, spans, p + 1))?
+                    if m < 0 {
+                        out.push_str("-ERR MAXLEN can't be negative\r\n")
+                        return
+                    }
+                    maxlen = m.to_u64()
+                    p += 2
+                } else {
+                    fail SyntaxError {}
+                }
+            }
+            let .Some(idx) = lookup(mut store, key, now_ms) else {
+                if has_count { out.push_str("*0\r\n") } else { write_null(mut out, session.proto) }
+                return
+            }
+            if !is_list(entry_kind(store, idx)) { fail WrongType {} }
+            let n = list_len_at(store, idx)
+            let scan_limit = if maxlen == 0 || maxlen > n { n } else { maxlen }
+            let need_skip = abs_i64_to_u64(rank) - 1
+            let skipped: u64 = 0
+            let matches: Vec<i64> = []
+            for step in 0..scan_limit {
+                let pos = if rank > 0 { step } else { n - 1 - step }
+                if list_elem_at(store, idx, pos) is .Some(item) {
+                    if item.len() == elem.len() && std.bytes.eq(item, elem) {
+                        if skipped < need_skip {
+                            skipped += 1
+                        } else {
+                            matches.push(pos.to_i64())
+                            if !has_count || (want_count > 0 && matches.len() >= want_count) {
+                                break
+                            }
+                            if matches.len() > zset_max_range {
+                                out.push_str("-ERR reply exceeds limit\r\n")
+                                return
+                            }
+                        }
+                    }
+                }
+            }
+            if !has_count {
+                if matches.is_empty() { write_null(mut out, session.proto) }
+                else { number(mut out, matches[0]) }
+            } else {
+                let out_start = out.len()
+                out.push_str("*${matches.len()}\r\n")
+                for mp in matches {
+                    number(mut out, mp)
+                    if check_reply_limit(mut out, out_start, reply_limit) { return }
+                }
+            }
+        },
+        .Lmpop => {
+            if count < 4 { return wrong_arity(mut out, "lmpop") }
+            let nk_i = integer(arg(bytes, spans, 1))?
+            if nk_i <= 0 || 2 + nk_i.to_u64() >= count { fail SyntaxError {} }
+            let nk = nk_i.to_u64()
+            let dir_pos = 2 + nk
+            let .Some(front) = parse_list_dir(arg(bytes, spans, dir_pos)) else { fail SyntaxError {} }
+            let pop_n: u64 = 1
+            if dir_pos + 1 < count {
+                if dir_pos + 2 >= count || !eq_letters(arg(bytes, spans, dir_pos + 1), "count") || dir_pos + 3 != count {
+                    fail SyntaxError {}
+                }
+                let c = integer(arg(bytes, spans, dir_pos + 2))?
+                if c <= 0 {
+                    out.push_str("-ERR count should be greater than 0\r\n")
+                    return
+                }
+                pop_n = c.to_u64()
+            }
+            let target_pos: Option<u64> = .None
+            for i in 0..nk {
+                let k = arg(bytes, spans, 2 + i)
+                if lookup(mut store, k, now_ms) is .Some(idx) {
+                    if !is_list(entry_kind(store, idx)) { fail WrongType {} }
+                    if target_pos is .None && list_len_at(store, idx) > 0 {
+                        target_pos = .Some(2 + i)
+                        break
+                    }
+                }
+            }
+            let .Some(kpos) = target_pos else {
+                write_null(mut out, session.proto)
+                return
+            }
+            let key = arg(bytes, spans, kpos)
+            let .Some(idx) = lookup(mut store, key, now_ms) else {
+                write_null(mut out, session.proto)
+                return
+            }
+            let n = list_len_at(store, idx)
+            let take = if pop_n < n { pop_n } else { n }
+            let total: u64 = 16 + bulk_resp_len(key.len()) + 1 + u64_digits(take) + 2
+            for i in 0..take {
+                let pos = if front { i } else { n - 1 - i }
+                if list_elem_at(store, idx, pos) is .Some(elem) {
+                    total += bulk_resp_len(elem.len())
+                    if total > reply_limit {
+                        out.push_str("-ERR reply exceeds limit\r\n")
+                        return
+                    }
+                }
+            }
+            out.push_str("*2\r\n")
+            bulk(mut out, key)
+            out.push_str("*$take\r\n")
+            let got: u64 = 0
+            for _ in 0..take {
+                if list_pop_one(mut store, key, front, now_ms)? is .Some(elem) {
+                    bulk(mut out, elem)
+                    got += 1
+                } else { break }
+            }
+            if got > 0 {
+                if front { aof_lpop(mut aof, key, got) } else { aof_rpop(mut aof, key, got) }
+            }
+        },
+        .LmoveM => {
+            if count < 5 { return wrong_arity(mut out, "lmovem") }
+            let out_start = out.len()
+            let src = arg(bytes, spans, 1)
+            let dst = arg(bytes, spans, 2)
+            let from_dir = arg(bytes, spans, 3)
+            let to_dir = arg(bytes, spans, 4)
+            let from_left = if eq_letters(from_dir, "left") { true } else if eq_letters(from_dir, "right") { false } else { fail SyntaxError {} }
+            let to_left = if eq_letters(to_dir, "left") { true } else if eq_letters(to_dir, "right") { false } else { fail SyntaxError {} }
+            let move_cnt: u64 = 1
+            let exact = false
+            let bulk_mode = false
+            let p: u64 = 5
+            while p < count {
+                let opt = arg(bytes, spans, p)
+                if eq_letters(opt, "count") {
+                    if p + 1 >= count { fail SyntaxError {} }
+                    let n = integer(arg(bytes, spans, p + 1))?
+                    if n <= 0 { out.push_str("-ERR value must be positive\r\n"); return }
+                    move_cnt = n.to_u64()
+                    exact = false
+                    p += 2
+                } else if eq_letters(opt, "exactly") {
+                    if p + 1 >= count { fail SyntaxError {} }
+                    let n = integer(arg(bytes, spans, p + 1))?
+                    if n <= 0 { out.push_str("-ERR value must be positive\r\n"); return }
+                    move_cnt = n.to_u64()
+                    exact = true
+                    p += 2
+                } else if eq_letters(opt, "obo") { bulk_mode = false; p += 1 }
+                else if eq_letters(opt, "bulk") { bulk_mode = true; p += 1 }
+                else { fail SyntaxError {} }
+            }
+            let src_opt = lookup(mut store, src, now_ms)
+            if src_opt is .Some(si) && !is_list(entry_kind(store, si)) { fail WrongType {} }
+            let dst_opt = lookup(mut store, dst, now_ms)
+            if dst_opt is .Some(di) && !is_list(entry_kind(store, di)) { fail WrongType {} }
+            let .Some(si) = src_opt else {
+                out.push_str("*0\r\n"); return
+            }
+            let slen = list_len_at(store, si)
+            if exact && slen < move_cnt {
+                out.push_str("*0\r\n"); return
+            }
+            let take = if move_cnt < slen { move_cnt } else { slen }
+            let rep_bytes: u64 = 1 + u64_digits(take) + 2
+            let add_b: u64 = 0
+            for i in 0..take {
+                let pos = if from_left { i } else { slen - 1 - i }
+                if list_elem_at(store, si, pos) is .Some(el) {
+                    rep_bytes += bulk_resp_len(el.len())
+                    if rep_bytes > reply_limit {
+                        out.push_str("-ERR reply exceeds limit\r\n"); return
+                    }
+                    add_b += el.len() + 8
+                }
+            }
+            let is_same = std.bytes.eq(src, dst)
+            if is_same && slen == 1 {
+                if take == 1 {
+                    if list_elem_at(store, si, 0) is .Some(el) {
+                        out.push_str("*1\r\n")
+                        bulk(mut out, el)
+                        return
+                    }
+                }
+                out.push_str("*0\r\n"); return
+            }
+            let dst_is_new = !is_same && dst_opt is .None
+            if !is_same && store.max_memory > 0 {
+                let ovh: u64 = if dst_is_new { ENTRY_OVERHEAD + COLL_OVERHEAD + dst.len() } else { 0 }
+                let prot: [Span; 4] = [spans[0], spans[1], spans[0], spans[2]]
+                ensure_memory_except_spans(mut store, mut aof, ovh + add_b, now_ms, bytes, prot)?
+            }
+            let moved: Vec<Vec<u8>> = []
+            let wrap = !aof.in_tx && aof_enabled(aof)
+            if wrap { aof_tx_begin(mut aof) }
+            defer if wrap { aof_tx_commit(mut aof) }
+            if dst_is_new { aof_del(mut aof, dst) }
+            if !bulk_mode {
+                for _ in 0..take {
+                    if list_pop_one(mut store, src, from_left, now_ms)? is .Some(el) {
+                        let _ = list_push_one(mut store, dst, el, to_left, now_ms)?
+                        aof_lmove(mut aof, src, dst, from_left, to_left)
+                        moved.push(move el)
+                    } else { break }
+                }
+            } else {
+                for _ in 0..take {
+                    if list_pop_one(mut store, src, from_left, now_ms)? is .Some(el) {
+                        moved.push(move el)
+                    } else { break }
+                }
+                let i = moved.len()
+                while i > 0 {
+                    i -= 1
+                    let _ = list_push_one(mut store, dst, moved[i], to_left, now_ms)?
+                }
+                if from_left { aof_lpop(mut aof, src, moved.len()) } else { aof_rpop(mut aof, src, moved.len()) }
+                let j = moved.len()
+                while j > 0 {
+                    j -= 1
+                    if to_left { aof_lpush(mut aof, dst, moved[j]) } else { aof_rpush(mut aof, dst, moved[j]) }
+                }
+            }
+            out.push_str("*${moved.len()}\r\n")
+            for el in moved {
+                bulk(mut out, el)
+                if check_reply_limit(mut out, out_start, reply_limit) { return }
+            }
+        },
+
+        // Set commands
+        _ => out.push_str("-ERR unknown command\r\n"),
+    }
+}

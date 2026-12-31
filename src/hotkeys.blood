@@ -1,0 +1,299 @@
+namespace x2b
+
+// Bounded top-K hotkeys tracker. Inactive sessions cost a single bool check.
+const HOTKEYS_MAX_KEYS: u64 = 8192
+const HOTKEYS_DEFAULT_COUNT: u64 = 10
+const HOTKEYS_MAX_COUNT: u64 = 64
+
+struct HotkeyEntry {
+    key: Vec<u8>
+    cpu_us: u64 = 0
+    net_bytes: u64 = 0
+}
+
+struct HotkeysState {
+    active: bool = false
+    track_cpu: bool = false
+    track_net: bool = false
+    count: u64 = HOTKEYS_DEFAULT_COUNT
+    sample_ratio: u64 = 1
+    sample_seq: u64 = 0
+    start_us: i64 = 0
+    stop_us: i64 = 0
+    deadline_ms: i64 = 0
+    total_cpu_us: u64 = 0
+    total_net_bytes: u64 = 0
+    selected_cpu_us: u64 = 0
+    selected_net_bytes: u64 = 0
+    last_idx: u64 = 0
+    has_last: bool = false
+    keys: Map<Vec<u8>, u64> = Map.new()
+    entries: Vec<HotkeyEntry> = []
+}
+
+priv fn hotkeys_reset(mut h: HotkeysState) {
+    h.active = false
+    h.track_cpu = false
+    h.track_net = false
+    h.count = HOTKEYS_DEFAULT_COUNT
+    h.sample_ratio = 1
+    h.sample_seq = 0
+    h.start_us = 0
+    h.stop_us = 0
+    h.deadline_ms = 0
+    h.total_cpu_us = 0
+    h.total_net_bytes = 0
+    h.selected_cpu_us = 0
+    h.selected_net_bytes = 0
+    h.last_idx = 0
+    h.has_last = false
+    h.keys.clear()
+    h.entries.clear()
+}
+
+priv fn hotkeys_record(mut h: HotkeysState, key: [u8], cpu_us: u64, net_bytes: u64, now_ms: i64, now_us: i64) {
+    if !h.active { return }
+    if h.deadline_ms > 0 && now_ms >= h.deadline_ms {
+        h.active = false
+        h.stop_us = now_us
+        return
+    }
+    h.sample_seq += 1
+    if h.sample_ratio > 1 && (h.sample_seq % h.sample_ratio) != 0 {
+        h.has_last = false
+        return
+    }
+    let cpu = if h.track_cpu { cpu_us } else { 0 }
+    let net = if h.track_net { net_bytes } else { 0 }
+    h.total_cpu_us += cpu
+    h.total_net_bytes += net
+    let idx_opt: Option<u64> = try { .Some(h.keys.get(key.to_vec())?) } catch { std.NotFound {} => .None }
+    match idx_opt {
+        .Some(idx) => {
+            h.entries[idx].cpu_us += cpu
+            h.entries[idx].net_bytes += net
+            h.selected_cpu_us += cpu
+            h.selected_net_bytes += net
+            h.last_idx = idx
+            h.has_last = true
+        },
+        .None => {
+            if h.entries.len() < HOTKEYS_MAX_KEYS {
+                let kvec = key.to_vec()
+                let idx = h.entries.len()
+                h.entries.push(HotkeyEntry { key: kvec.clone(), cpu_us: cpu, net_bytes: net })
+                h.keys.insert(move kvec, idx)
+                h.selected_cpu_us += cpu
+                h.selected_net_bytes += net
+                h.last_idx = idx
+                h.has_last = true
+            } else {
+                h.has_last = false
+            }
+        },
+    }
+}
+
+priv fn hotkeys_add_last_cpu(mut h: HotkeysState, cpu_us: u64) {
+    if !h.active || !h.track_cpu || !h.has_last { return }
+    h.has_last = false
+    h.total_cpu_us += cpu_us
+    h.selected_cpu_us += cpu_us
+    if h.last_idx < h.entries.len() {
+        h.entries[h.last_idx].cpu_us += cpu_us
+    }
+}
+
+priv fn hotkeys_metric_val(e: HotkeyEntry, by_cpu: bool) -> u64 {
+    if by_cpu { e.cpu_us } else { e.net_bytes }
+}
+
+priv fn hotkeys_top_indices(entries: [HotkeyEntry], limit: u64, by_cpu: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let k = if limit < entries.len() { limit } else { entries.len() }
+    for i in 0..entries.len() {
+        let v = hotkeys_metric_val(entries[i], by_cpu)
+        if v == 0 { continue }
+        let pos = out.len()
+        while pos > 0 && hotkeys_metric_val(entries[out[pos - 1]], by_cpu) < v {
+            pos -= 1
+        }
+        if pos < k {
+            out.push(i)
+            let j = out.len() - 1
+            while j > pos {
+                out[j] = out[j - 1]
+                j -= 1
+            }
+            out[pos] = i
+            if out.len() > k { out.truncate(k) }
+        }
+    }
+    out
+}
+
+@cold
+priv fn exec_hotkeys_cmd(
+    mut h: HotkeysState,
+    bytes: [u8],
+    spans: [Span],
+    now_ms: i64,
+    now_us: i64,
+    mut out: std.bytes.Bytes,
+) fails { SyntaxError, InvalidInteger } {
+    let count = spans.len()
+    if count < 2 { return wrong_arity(mut out, "hotkeys") }
+    let sub = arg(bytes, spans, 1)
+    if eq_letters(sub, "start") {
+        if count < 5 { fail SyntaxError {} }
+        if !eq_letters(arg(bytes, spans, 2), "metrics") { fail SyntaxError {} }
+        let n_m = integer(arg(bytes, spans, 3))?
+        if n_m <= 0 || n_m > 2 {
+            out.push_str("-ERR invalid METRICS count\r\n")
+            return
+        }
+        let nm = n_m.to_u64()
+        if 4 + nm > count { fail SyntaxError {} }
+        let track_cpu = false
+        let track_net = false
+        for i in 0..nm {
+            let m = arg(bytes, spans, 4 + i)
+            if eq_letters(m, "cpu") { track_cpu = true }
+            else if eq_letters(m, "net") { track_net = true }
+            else { fail SyntaxError {} }
+        }
+        if !track_cpu && !track_net { fail SyntaxError {} }
+        let top_k: u64 = HOTKEYS_DEFAULT_COUNT
+        let dur_s: i64 = 0
+        let sample: u64 = 1
+        let p = 4 + nm
+        while p < count {
+            let opt = arg(bytes, spans, p)
+            if eq_letters(opt, "count") {
+                if p + 1 >= count { fail SyntaxError {} }
+                let cv = integer(arg(bytes, spans, p + 1))?
+                if cv < 10 || cv > HOTKEYS_MAX_COUNT.to_i64() {
+                    out.push_str("-ERR COUNT must be between 10 and 64\r\n")
+                    return
+                }
+                top_k = cv.to_u64()
+                p += 2
+            } else if eq_letters(opt, "duration") {
+                if p + 1 >= count { fail SyntaxError {} }
+                dur_s = integer(arg(bytes, spans, p + 1))?
+                if dur_s < 0 { fail InvalidInteger {} }
+                p += 2
+            } else if eq_letters(opt, "sample") {
+                if p + 1 >= count { fail SyntaxError {} }
+                let sv = integer(arg(bytes, spans, p + 1))?
+                if sv < 1 { fail InvalidInteger {} }
+                sample = sv.to_u64()
+                p += 2
+            } else {
+                fail SyntaxError {}
+            }
+        }
+        hotkeys_reset(mut h)
+        h.active = true
+        h.track_cpu = track_cpu
+        h.track_net = track_net
+        h.count = top_k
+        h.sample_ratio = sample
+        h.start_us = now_us
+        h.deadline_ms = if dur_s > 0 { now_ms + dur_s * 1000 } else { 0 }
+        out.push_str("+OK\r\n")
+    } else if eq_letters(sub, "stop") {
+        if count != 2 { fail SyntaxError {} }
+        if h.active {
+            h.active = false
+            h.stop_us = now_us
+        }
+        out.push_str("+OK\r\n")
+    } else if eq_letters(sub, "reset") {
+        if count != 2 { fail SyntaxError {} }
+        hotkeys_reset(mut h)
+        out.push_str("+OK\r\n")
+    } else if eq_letters(sub, "get") {
+        if count != 2 { fail SyntaxError {} }
+        if h.start_us == 0 {
+            out.push_str("*-1\r\n")
+            return
+        }
+        if h.active && h.deadline_ms > 0 && now_ms >= h.deadline_ms {
+            h.active = false
+            h.stop_us = now_us
+        }
+        let end_us = if h.active { now_us } else { h.stop_us }
+        let dur_us = if end_us > h.start_us { end_us - h.start_us } else { 0 }
+        let n_fields: u64 = 10
+        if h.track_cpu { n_fields += 6 }
+        if h.track_net { n_fields += 6 }
+        out.push_str("*$n_fields\r\n")
+        bulk(mut out, "tracking-active")
+        number(mut out, if h.active { 1 } else { 0 })
+        bulk(mut out, "sample-ratio")
+        number(mut out, h.sample_ratio.to_i64())
+        bulk(mut out, "selected-slots")
+        out.push_str("*1\r\n*2\r\n:0\r\n:16383\r\n")
+        bulk(mut out, "sampled-command-selected-slots-us")
+        number(mut out, h.total_cpu_us.to_i64())
+        bulk(mut out, "collection-duration-ms")
+        number(mut out, dur_us / 1000)
+        if h.track_cpu {
+            bulk(mut out, "all-commands-all-slots-us")
+            number(mut out, h.total_cpu_us.to_i64())
+            bulk(mut out, "all-commands-selected-slots-us")
+            number(mut out, h.selected_cpu_us.to_i64())
+            bulk(mut out, "by-cpu-time-us")
+            let top = hotkeys_top_indices(h.entries, h.count, true)
+            out.push_str("*${top.len() * 2}\r\n")
+            for idx in top {
+                bulk(mut out, h.entries[idx].key)
+                number(mut out, h.entries[idx].cpu_us.to_i64())
+            }
+        }
+        if h.track_net {
+            bulk(mut out, "net-bytes-sampled-commands-selected-slots")
+            number(mut out, h.total_net_bytes.to_i64())
+            bulk(mut out, "net-bytes-all-commands-all-slots")
+            number(mut out, h.selected_net_bytes.to_i64())
+            bulk(mut out, "by-net-bytes")
+            let top = hotkeys_top_indices(h.entries, h.count, false)
+            out.push_str("*${top.len() * 2}\r\n")
+            for idx in top {
+                bulk(mut out, h.entries[idx].key)
+                number(mut out, h.entries[idx].net_bytes.to_i64())
+            }
+        }
+    } else {
+        out.push_str("-ERR unknown subcommand for HOTKEYS\r\n")
+    }
+}
+
+test "HOTKEYS start, record, get, stop, reset" {
+    let h = HotkeysState {}
+    let out = std.bytes.Bytes.new()
+    let b = std.bytes.Bytes.new()
+    let sp: Vec<Span> = []
+    for p in ["HOTKEYS", "START", "METRICS", "2", "CPU", "NET", "COUNT", "10"] {
+        let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() })
+    }
+    exec_hotkeys_cmd(mut h, b, sp, 100, 100000, mut out)?
+    assert out.to_str()? == "+OK\r\n" && h.active
+    hotkeys_record(mut h, "cold", 5, 10, 110, 110000)
+    hotkeys_record(mut h, "hot", 500, 2000, 111, 111000)
+    hotkeys_record(mut h, "hot", 300, 500, 112, 112000)
+    b.clear(); sp.clear(); out.clear()
+    for p in ["HOTKEYS", "GET"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+    exec_hotkeys_cmd(mut h, b, sp, 120, 120000, mut out)?
+    let rep = out.to_str()?
+    assert rep.contains("by-cpu-time-us") && rep.contains("by-net-bytes") && rep.contains("hot") && rep.contains(":800\r\n") && rep.contains(":2500\r\n")
+    b.clear(); sp.clear(); out.clear()
+    for p in ["HOTKEYS", "STOP"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+    exec_hotkeys_cmd(mut h, b, sp, 130, 130000, mut out)?
+    assert !h.active
+    b.clear(); sp.clear(); out.clear()
+    for p in ["HOTKEYS", "RESET"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+    exec_hotkeys_cmd(mut h, b, sp, 140, 140000, mut out)?
+    assert h.entries.is_empty() && h.start_us == 0
+}

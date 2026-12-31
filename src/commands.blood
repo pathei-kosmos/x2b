@@ -12,6 +12,7 @@ priv enum LazyFreeItem {
     ZSetDrop(ZSetVal)
     StreamDrop(StreamVal)
     VSetDrop(VSetVal)
+    ArrayDrop(ArrayVal)
 }
 
 @cold
@@ -37,7 +38,9 @@ priv fn remove_slot_lazy(mut store: Store, mut ctrl: ServerControl, entry_idx: u
         .Set => {
             if store.sets[vw].byte_cost >= LAZY_FREE_MIN_BYTES {
                 let oc = store.sets[vw].byte_cost
+                let prev_exp = store.sets[vw].member_exp_count
                 let dropped = std.mem.replace(mut store.sets[vw], SetVal { byte_cost: oc })
+                note_set_exp_transition(mut store, prev_exp, 0)
                 ctrl.lazy_free.push(.SetDrop(move dropped))
             }
         },
@@ -62,6 +65,13 @@ priv fn remove_slot_lazy(mut store: Store, mut ctrl: ServerControl, entry_idx: u
                 ctrl.lazy_free.push(.VSetDrop(move dropped))
             }
         },
+        .Array => {
+            if store.arrays[vw].byte_cost >= LAZY_FREE_MIN_BYTES {
+                let oc = store.arrays[vw].byte_cost
+                let dropped = std.mem.replace(mut store.arrays[vw], ArrayVal { byte_cost: oc })
+                ctrl.lazy_free.push(.ArrayDrop(move dropped))
+            }
+        },
         _ => (),
     }
     remove_slot_and_shrink(mut store, entry_idx, slot)
@@ -82,10 +92,16 @@ priv fn lazy_free_tick(mut ctrl: ServerControl) {
             if st.zsets.len() > step { st.zsets.truncate(st.zsets.len() - step) } else { st.zsets.clear() }
             if st.streams.len() > step { st.streams.truncate(st.streams.len() - step) } else { st.streams.clear() }
             if st.vsets.len() > step { st.vsets.truncate(st.vsets.len() - step) } else { st.vsets.clear() }
+            if st.arrays.len() > step { st.arrays.truncate(st.arrays.len() - step) } else { st.arrays.clear() }
             if st.entries.len() > step { st.entries.truncate(st.entries.len() - step) } else { st.entries.clear() }
-            let still_has = !st.entries.is_empty() || !st.hashes.is_empty() || !st.lists.is_empty() || !st.sets.is_empty() || !st.zsets.is_empty() || !st.streams.is_empty() || !st.vsets.is_empty()
+            let still_has = !st.entries.is_empty() || !st.hashes.is_empty() || !st.lists.is_empty() || !st.sets.is_empty() || !st.zsets.is_empty() || !st.streams.is_empty() || !st.vsets.is_empty() || !st.arrays.is_empty()
             if still_has {
-                ctrl.lazy_free.push(.StoreDrop(move st))
+                if ctrl.lazy_free.is_empty() {
+                    ctrl.lazy_free.push(.StoreDrop(move st))
+                } else {
+                    let prev_front = std.mem.replace(mut ctrl.lazy_free[0], .StoreDrop(move st))
+                    ctrl.lazy_free.push(move prev_front)
+                }
             }
         },
         _ => (),
@@ -115,6 +131,24 @@ struct WatchedKey {
     key_len: u64,
 }
 
+const LAT_HIST_BUCKETS: u64 = 16
+
+struct CmdStats {
+    calls: [u64; 312] = [0u64; 312],
+    usec: [u64; 312] = [0u64; 312],
+    rejected: [u64; 312] = [0u64; 312],
+    failed: [u64; 312] = [0u64; 312],
+    hist: [u64; 4992] = [0u64; 4992],
+}
+
+@derive(Copy)
+enum ReplyMode {
+    On,
+    Off,
+    Skip,
+    SkipNext,
+}
+
 struct ServerControl {
     shutdown_requested: bool = false,
     requirepass: str = "",
@@ -125,6 +159,7 @@ struct ServerControl {
     slowlog_threshold_us: i64 = 10000,
     slowlog_max_len: u64 = 128,
     slowlog_next_id: u64 = 0,
+    slowlog_head: u64 = 0,
     slowlog: Vec<SlowLogEntry> = [],
     pause_until_ms: i64 = 0,
     pause_write_only: bool = false,
@@ -136,16 +171,62 @@ struct ServerControl {
     rdb_dir: str = ".",
     rdb_filename: str = "",
     rdb_save_rules: Vec<SaveRule> = [],
+    rdb_crc_table: Vec<u64> = [],
+    bind_host: str = "127.0.0.1",
+    listen_port: u16 = 6380u16,
+    extra_binds: Vec<str> = [],
+    tls_port: u16 = 0u16,
+    tls_cert_file: str = "",
+    tls_key_file: str = "",
+    tls_reload_pending: bool = false,
+    unixsocket: str = "",
+    unixsocketperm: u32 = 0o700u32,
+    backup_dirname: str = "backups",
+    backup_sealed_ttl_s: i64 = 0,
+    backup: BackupState = BackupState {},
+    repl: ReplState = ReplState {},
+    migrate: MigrateState = MigrateState {},
     dirty_changes: u64 = 0,
     last_save_sec: i64 = 0,
     rdb_save_seq: u64 = 0,
     last_bgsave_ok: bool = true,
+    last_rdb_err: str = "",
+    last_acl_err: str = "",
+    last_config_err: str = "",
+    bgsave_start_dirty: u64 = 0,
     bgsave_requested: bool = false,
     bgsave_scheduled: bool = false,
     bgsave_inflight: bool = false,
     rdb_save_pending: bool = false,
+    deferred_wake_keys: Vec<Vec<u8>> = [],
+    deferred_wake_dbs: Vec<u8> = [],
+    in_lua: bool = false,
     scripts: ScriptRegistry = ScriptRegistry {},
     lazy_free: Vec<LazyFreeItem> = [],
+    config_path: str = "",
+    config_rewrite_pending: bool = false,
+    aof_path: str = "",
+    aof_filename: str = "appendonly.aof",
+    appendonly_toggle: Option<bool> = .None,
+    acl_file: str = "",
+    acl_save_pending: bool = false,
+    acl_load_pending: bool = false,
+    file_op_seq: u64 = 0,
+    protected_mode: bool = true,
+    has_non_loopback_bind: bool = false,
+    latency_threshold_ms: i64 = 0,
+    latency_events: Vec<LatencyEvent> = [],
+    active_expire_enabled: bool = true,
+    hotkeys: HotkeysState = HotkeysState {},
+    cmd_stats: CmdStats = CmdStats {},
+    cluster: ClusterState = ClusterState {},
+}
+
+@derive(Copy)
+enum CachingOverride {
+    Default,
+    Yes,
+    No,
 }
 
 struct Session {
@@ -164,7 +245,13 @@ struct Session {
     tracking_bcast: bool = false,
     tracking_optin: bool = false,
     tracking_optout: bool = false,
-    caching_next: bool = false,
+    caching_next: CachingOverride = .Default,
+    reply_mode: ReplyMode = .On,
+    no_evict: bool = false,
+    no_touch: bool = false,
+    asking: bool = false,
+    readonly: bool = false,
+    tx_slot: i32 = -1,
     sub_count: u64 = 0,
     in_multi: bool = false,
     multi_dirty: bool = false,
@@ -174,6 +261,9 @@ struct Session {
     watched: Vec<WatchedKey> = [],
     watched_dbs: u16 = 0u16,
     watch_buf: std.bytes.Bytes = std.bytes.Bytes.new(),
+    last_write_offset: u64 = 0,
+    replica_port: u16 = 0u16,
+    from_master: bool = false,
 }
 
 @derive(Copy)
@@ -221,6 +311,8 @@ fn session_refresh_plain(mut session: Session) {
 priv fn session_clear_tx(mut session: Session) {
     session.in_multi = false
     session.multi_dirty = false
+    session.asking = false
+    session.tx_slot = -1
     session.tx_buf.clear()
     session.tx_spans.clear()
     session.tx_cmd_ends.clear()
@@ -481,6 +573,16 @@ priv enum Cmd {
     Dump,
     Restore,
     Save,
+    Backup,
+    Replconf,
+    Psync,
+    Sync,
+    ReplicaOf,
+    Role,
+    Wait,
+    WaitAof,
+    Failover,
+    Migrate,
     BgSave,
     LastSave,
     Eval,
@@ -491,6 +593,54 @@ priv enum Cmd {
     Function,
     Fcall,
     FcallRo,
+    ArSet,
+    ArGet,
+    ArMset,
+    ArMget,
+    ArLen,
+    ArCount,
+    ArDel,
+    ArDelRange,
+    ArGetRange,
+    ArInsert,
+    ArLastItems,
+    ArScan,
+    ArSeek,
+    ArNext,
+    ArRing,
+    ArGrep,
+    ArInfo,
+    ArOp,
+    SaddEx,
+    Sexpire,
+    Spexpire,
+    SexpireAt,
+    SpexpireAt,
+    Sttl,
+    Spttl,
+    SexpireTime,
+    SpexpireTime,
+    Spersist,
+    Increx,
+    LmoveM,
+    Zmove,
+    ZmoveMember,
+    Bzmove,
+    Latency,
+    Himport,
+    SunionCard,
+    PfDebug,
+    PfSelftest,
+    Xdelex,
+    Xackdel,
+    Hotkeys,
+    Debug,
+    Module,
+    Cluster,
+    Asking,
+    ReadOnly,
+    ReadWrite,
+    RestoreAsking,
     Unknown,
 }
 
@@ -569,6 +719,11 @@ priv const CMD4_VEMB: u32 = 0x626d6576u32
 priv const CMD4_DUMP: u32 = 0x706d7564u32
 priv const CMD4_SAVE: u32 = 0x65766173u32
 priv const CMD4_EVAL: u32 = 0x6c617665u32
+priv const CMD4_AROP: u32 = 0x706f7261u32
+priv const CMD4_STTL: u32 = 0x6c747473u32
+priv const CMD4_SYNC: u32 = 0x636e7973u32
+priv const CMD4_ROLE: u32 = 0x656c6f72u32
+priv const CMD4_WAIT: u32 = 0x74696177u32
 
 @inline(always)
 @overflow(wrap)
@@ -642,6 +797,11 @@ priv fn classify_cold4(w: u32) -> Cmd {
     else if w == CMD4_DUMP { .Dump }
     else if w == CMD4_SAVE { .Save }
     else if w == CMD4_EVAL { .Eval }
+    else if w == CMD4_AROP { .ArOp }
+    else if w == CMD4_STTL { .Sttl }
+    else if w == CMD4_SYNC { .Sync }
+    else if w == CMD4_ROLE { .Role }
+    else if w == CMD4_WAIT { .Wait }
     else { .Unknown }
 }
 
@@ -688,9 +848,18 @@ priv fn classify_cold(b: [u8]) -> Cmd {
         else if eq_letters(b, "vcard") { .Vcard }
         else if eq_letters(b, "vinfo") { .Vinfo }
         else if eq_letters(b, "fcall") { .Fcall }
+        else if eq_letters(b, "arset") { .ArSet }
+        else if eq_letters(b, "arget") { .ArGet }
+        else if eq_letters(b, "arlen") { .ArLen }
+        else if eq_letters(b, "ardel") { .ArDel }
+        else if eq_letters(b, "spttl") { .Spttl }
+        else if eq_letters(b, "zmove") { .Zmove }
+        else if eq_letters(b, "psync") { .Psync }
+        else if eq_letters(b, "debug") { .Debug }
         else { .Unknown }
     } else if n == 6 {
         if eq_letters(b, "select") { .Select }
+        else if eq_letters(b, "asking") { .Asking }
         else if eq_letters(b, "client") { .Client }
         else if eq_letters(b, "expire") { .Expire }
         else if eq_letters(b, "incrby") { .IncrBy }
@@ -740,6 +909,21 @@ priv fn classify_cold(b: [u8]) -> Cmd {
         else if eq_letters(b, "vlinks") { .Vlinks }
         else if eq_letters(b, "bgsave") { .BgSave }
         else if eq_letters(b, "script") { .Script }
+        else if eq_letters(b, "armset") { .ArMset }
+        else if eq_letters(b, "armget") { .ArMget }
+        else if eq_letters(b, "arscan") { .ArScan }
+        else if eq_letters(b, "arseek") { .ArSeek }
+        else if eq_letters(b, "arnext") { .ArNext }
+        else if eq_letters(b, "arring") { .ArRing }
+        else if eq_letters(b, "argrep") { .ArGrep }
+        else if eq_letters(b, "arinfo") { .ArInfo }
+        else if eq_letters(b, "saddex") { .SaddEx }
+        else if eq_letters(b, "increx") { .Increx }
+        else if eq_letters(b, "lmovem") { .LmoveM }
+        else if eq_letters(b, "bzmove") { .Bzmove }
+        else if eq_letters(b, "backup") { .Backup }
+        else if eq_letters(b, "xdelex") { .Xdelex }
+        else if eq_letters(b, "module") { .Module }
         else { .Unknown }
     } else if n == 7 {
         if eq_letters(b, "pexpire") { .Pexpire }
@@ -770,6 +954,17 @@ priv fn classify_cold(b: [u8]) -> Cmd {
         else if eq_letters(b, "restore") { .Restore }
         else if eq_letters(b, "evalsha") { .EvalSha }
         else if eq_ascii_ci(b, "eval_ro") { .EvalRo }
+        else if eq_letters(b, "arcount") { .ArCount }
+        else if eq_letters(b, "sexpire") { .Sexpire }
+        else if eq_letters(b, "latency") { .Latency }
+        else if eq_letters(b, "waitaof") { .WaitAof }
+        else if eq_letters(b, "slaveof") { .ReplicaOf }
+        else if eq_letters(b, "migrate") { .Migrate }
+        else if eq_letters(b, "himport") { .Himport }
+        else if eq_letters(b, "pfdebug") { .PfDebug }
+        else if eq_letters(b, "xackdel") { .Xackdel }
+        else if eq_letters(b, "hotkeys") { .Hotkeys }
+        else if eq_letters(b, "cluster") { .Cluster }
         else { .Unknown }
     } else if n == 8 {
         if eq_letters(b, "expireat") { .ExpireAt }
@@ -793,9 +988,16 @@ priv fn classify_cold(b: [u8]) -> Cmd {
         else if eq_letters(b, "lastsave") { .LastSave }
         else if eq_letters(b, "function") { .Function }
         else if eq_ascii_ci(b, "fcall_ro") { .FcallRo }
+        else if eq_letters(b, "arinsert") { .ArInsert }
+        else if eq_letters(b, "spexpire") { .Spexpire }
+        else if eq_letters(b, "spersist") { .Spersist }
+        else if eq_letters(b, "replconf") { .Replconf }
+        else if eq_letters(b, "failover") { .Failover }
+        else if eq_letters(b, "readonly") { .ReadOnly }
         else { .Unknown }
     } else if n == 9 {
-        if eq_letters(b, "pexpireat") { .PexpireAt }
+        if eq_letters(b, "readwrite") { .ReadWrite }
+        else if eq_letters(b, "pexpireat") { .PexpireAt }
         else if eq_letters(b, "sismember") { .Sismember }
         else if eq_letters(b, "zrevrange") { .Zrevrange }
         else if eq_letters(b, "subscribe") { .Subscribe }
@@ -806,6 +1008,8 @@ priv fn classify_cold(b: [u8]) -> Cmd {
         else if eq_letters(b, "georadius") { .GeoRadius }
         else if eq_letters(b, "xrevrange") { .XrevRange }
         else if eq_letters(b, "vismember") { .VisMember }
+        else if eq_letters(b, "sexpireat") { .SexpireAt }
+        else if eq_letters(b, "replicaof") { .ReplicaOf }
         else { .Unknown }
     } else if n == 10 {
         if eq_letters(b, "expiretime") { .ExpireTime }
@@ -821,6 +1025,11 @@ priv fn classify_cold(b: [u8]) -> Cmd {
         else if eq_letters(b, "zdiffstore") { .ZdiffStore }
         else if eq_letters(b, "xreadgroup") { .XreadGroup }
         else if eq_letters(b, "xautoclaim") { .XautoClaim }
+        else if eq_letters(b, "ardelrange") { .ArDelRange }
+        else if eq_letters(b, "argetrange") { .ArGetRange }
+        else if eq_letters(b, "spexpireat") { .SpexpireAt }
+        else if eq_letters(b, "sunioncard") { .SunionCard }
+        else if eq_letters(b, "pfselftest") { .PfSelftest }
         else { .Unknown }
     } else if n == 11 {
         if eq_letters(b, "pexpiretime") { .PexpireTime }
@@ -837,6 +1046,9 @@ priv fn classify_cold(b: [u8]) -> Cmd {
         else if eq_letters(b, "zrangebylex") { .ZrangeByLex }
         else if eq_ascii_ci(b, "bitfield_ro") { .BitFieldRo }
         else if eq_letters(b, "vrandmember") { .VrandMember }
+        else if eq_letters(b, "arlastitems") { .ArLastItems }
+        else if eq_letters(b, "sexpiretime") { .SexpireTime }
+        else if eq_letters(b, "zmovemember") { .ZmoveMember }
         else { .Unknown }
     } else if n == 12 {
         if eq_letters(b, "bgrewriteaof") { .Bgrewriteaof }
@@ -845,6 +1057,7 @@ priv fn classify_cold(b: [u8]) -> Cmd {
         else if eq_letters(b, "sunsubscribe") { .Sunsubscribe }
         else if eq_letters(b, "hpexpiretime") { .HpexpireTime }
         else if eq_ascii_ci(b, "georadius_ro") { .GeoRadiusRo }
+        else if eq_letters(b, "spexpiretime") { .SpexpireTime }
         else { .Unknown }
     } else if n == 13 {
         if eq_letters(b, "zrangebyscore") { .ZrangeByScore }
@@ -853,6 +1066,7 @@ priv fn classify_cold(b: [u8]) -> Cmd {
         if eq_letters(b, "zremrangebylex") { .ZremRangeByLex }
         else if eq_letters(b, "zrevrangebylex") { .ZrevRangeByLex }
         else if eq_letters(b, "geosearchstore") { .GeosearchStore }
+        else if eq_ascii_ci(b, "restore-asking") { .RestoreAsking }
         else { .Unknown }
     } else if n == 15 {
         if eq_letters(b, "zremrangebyrank") { .ZremRangeByRank }
@@ -1062,6 +1276,20 @@ priv fn cmd_name(cmd: Cmd) -> str {
         .ZinterStore => "zinterstore",
         .ZdiffStore => "zdiffstore",
         .ZrangeStore => "zrangestore",
+        .Himport => "himport",
+        .SunionCard => "sunioncard",
+        .PfDebug => "pfdebug",
+        .PfSelftest => "pfselftest",
+        .Xdelex => "xdelex",
+        .Xackdel => "xackdel",
+        .Hotkeys => "hotkeys",
+        .Debug => "debug",
+        .Module => "module",
+        .Cluster => "cluster",
+        .Asking => "asking",
+        .ReadOnly => "readonly",
+        .ReadWrite => "readwrite",
+        .RestoreAsking => "restore-asking",
         .Pfadd => "pfadd",
         .Pfcount => "pfcount",
         .Pfmerge => "pfmerge",
@@ -1106,6 +1334,16 @@ priv fn cmd_name(cmd: Cmd) -> str {
         .Dump => "dump",
         .Restore => "restore",
         .Save => "save",
+        .Backup => "backup",
+        .Replconf => "replconf",
+        .Psync => "psync",
+        .Sync => "sync",
+        .ReplicaOf => "replicaof",
+        .Role => "role",
+        .Wait => "wait",
+        .WaitAof => "waitaof",
+        .Failover => "failover",
+        .Migrate => "migrate",
         .BgSave => "bgsave",
         .LastSave => "lastsave",
         .Eval => "eval",
@@ -1116,6 +1354,40 @@ priv fn cmd_name(cmd: Cmd) -> str {
         .Function => "function",
         .Fcall => "fcall",
         .FcallRo => "fcall_ro",
+        .ArSet => "arset",
+        .ArGet => "arget",
+        .ArMset => "armset",
+        .ArMget => "armget",
+        .ArLen => "arlen",
+        .ArCount => "arcount",
+        .ArDel => "ardel",
+        .ArDelRange => "ardelrange",
+        .ArGetRange => "argetrange",
+        .ArInsert => "arinsert",
+        .ArLastItems => "arlastitems",
+        .ArScan => "arscan",
+        .ArSeek => "arseek",
+        .ArNext => "arnext",
+        .ArRing => "arring",
+        .ArGrep => "argrep",
+        .ArInfo => "arinfo",
+        .ArOp => "arop",
+        .SaddEx => "saddex",
+        .Sexpire => "sexpire",
+        .Spexpire => "spexpire",
+        .SexpireAt => "sexpireat",
+        .SpexpireAt => "spexpireat",
+        .Sttl => "sttl",
+        .Spttl => "spttl",
+        .SexpireTime => "sexpiretime",
+        .SpexpireTime => "spexpiretime",
+        .Spersist => "spersist",
+        .Increx => "increx",
+        .LmoveM => "lmovem",
+        .Zmove => "zmove",
+        .ZmoveMember => "zmovemember",
+        .Bzmove => "bzmove",
+        .Latency => "latency",
         .Unknown => "unknown",
     }
 }
@@ -1154,6 +1426,28 @@ priv fn tx_arity_ok(cmd: Cmd, count: u64) -> bool {
         .GetEx => count == 2 || count == 3 || count == 4,
         .Mget | .Del | .Unlink | .Exists => count >= 2,
         .Mset | .MsetNx => count >= 3 && count % 2 == 1,
+        .ArSet | .ArInsert | .ArRing => count >= 4,
+        .ArGet | .ArLastItems => count == 3,
+        .ArMset => count >= 4 && count % 2 == 0,
+        .ArMget | .ArDel | .ArScan | .ArOp => count >= 3,
+        .ArLen | .ArInfo => count == 2,
+        .ArCount | .ArNext => count == 2 || count == 4,
+        .ArDelRange => count == 4 || count == 5,
+        .ArGetRange => count == 4,
+        .ArSeek => count == 3 || count == 4,
+        .ArGrep | .SunionCard | .PfDebug => count >= 3,
+        .Himport | .Xdelex | .Xackdel => count >= 4,
+        .PfSelftest | .Module => count == 2,
+        .Hotkeys | .Debug | .Cluster => count >= 2,
+        .Asking | .ReadOnly | .ReadWrite => count == 1,
+        .RestoreAsking => count >= 4,
+        .SaddEx | .Sexpire | .Spexpire | .SexpireAt | .SpexpireAt => count >= 5,
+        .Sttl | .Spttl | .SexpireTime | .SpexpireTime | .Spersist => count >= 4,
+        .Increx => count >= 2,
+        .LmoveM => count >= 5,
+        .Zmove | .ZmoveMember => count >= 4,
+        .Bzmove => count == 5,
+        .Latency => count >= 2,
         .Dbsize | .Bgrewriteaof | .Time | .Unwatch | .RandomKey => count == 1,
         .Flushdb | .FlushAll => count == 1 || count == 2,
         .SwapDb | .Move => count == 3,
@@ -1230,6 +1524,15 @@ priv fn tx_arity_ok(cmd: Cmd, count: u64) -> bool {
         .Dump => count == 2,
         .Restore => count >= 4,
         .Save | .LastSave => count == 1,
+        .Backup => count == 2,
+        .Replconf => count >= 2,
+        .Psync | .Sync => count >= 1,
+        .ReplicaOf => count == 3,
+        .Role => count == 1,
+        .Wait => count == 3,
+        .WaitAof => count == 4,
+        .Failover => count >= 1,
+        .Migrate => count >= 6,
         .BgSave => count == 1 || count == 2,
         .Eval | .EvalSha | .EvalRo | .EvalShaRo | .Fcall | .FcallRo => count >= 3,
         .Script | .Function => count >= 2,
@@ -1340,6 +1643,8 @@ priv fn execute_non_plain(
     true
 }
 
+// Multi-DB invariant: EXEC, DISCARD, UNWATCH, RESET, INFO, and FLUSHALL keep store == DB 0
+// so they can inspect or clean all DBs directly. Other commands swap extra_dbs[db - 1] in.
 fn execute(
     mut store: Store,
     mut session: Session,
@@ -1354,19 +1659,65 @@ fn execute(
     mut out: std.bytes.Bytes,
 ) {
     let cmd = classify(arg(bytes, spans, 0))
+    if ctrl.protected_mode && ctrl.has_non_loopback_bind && ctrl.requirepass.is_empty() && !ctrl.acl.enforce {
+        let pm_ok = cmd is .Auth || cmd is .Hello || cmd is .Quit || cmd is .Config || cmd is .Reset
+        if !pm_ok {
+            ctrl.cmd_stats.rejected[cmd_stat_index(cmd)] += 1
+            out.push_str("-DENIED x2b is running in protected mode because no password is set.\r\n")
+            return
+        }
+    }
     if !session.plain {
+        if ctrl.cluster.enabled && session.in_multi && !(cmd is .Exec || cmd is .Discard || cmd is .Quit || cmd is .Reset || cmd is .Asking) {
+            match cluster_route_command(mut store, mut session, ctrl.cluster, cmd, bytes, spans, now_ms) {
+                .Ok => (),
+                .Err { reply } => {
+                    session.multi_dirty = true
+                    ctrl.cmd_stats.rejected[cmd_stat_index(cmd)] += 1
+                    out.push_str(reply)
+                    return
+                },
+            }
+        }
         if !execute_non_plain(mut session, cmd, bytes, spans, ctrl.limits, mut out) {
             return
         }
     }
-    if ctrl.acl.enforce && !(cmd is .Auth || cmd is .Hello || cmd is .Quit || cmd is .Reset || cmd is .Unknown) {
+    if !session.from_master && ctrl.repl.is_replica && ctrl.repl.replica_read_only && cmd_is_write(cmd) && !(cmd is .ReplicaOf) {
+        ctrl.cmd_stats.rejected[cmd_stat_index(cmd)] += 1
+        out.push_str("-READONLY You can't write against a read only replica.\r\n")
+        return
+    }
+    if !session.from_master && ctrl.acl.enforce && !(cmd is .Auth || cmd is .Hello || cmd is .Quit || cmd is .Reset || cmd is .Unknown) {
         let acl_rc = acl_check_access(ctrl.acl, session.user, cmd, bytes, spans)
         if acl_rc == 1 {
+            ctrl.cmd_stats.rejected[cmd_stat_index(cmd)] += 1
+            let uname: [u8] = if session.user.is_empty() { "default" } else { session.user }
+            acl_log_record(mut ctrl.acl, "command", "toplevel", cmd_name(cmd), uname, stats.wall_us / 1000)
             out.push_str("-NOPERM this user has no permissions to run the '${cmd_name(cmd)}' command\r\n")
             return
         } else if acl_rc == 2 {
+            ctrl.cmd_stats.rejected[cmd_stat_index(cmd)] += 1
+            let uname: [u8] = if session.user.is_empty() { "default" } else { session.user }
+            let kobj = if spans.len() >= 2 { short_label(arg(bytes, spans, 1)) ?? "" } else { "" }
+            acl_log_record(mut ctrl.acl, "key", "toplevel", kobj, uname, stats.wall_us / 1000)
             out.push_str("-NOPERM this user has no permissions to access one of the keys used as arguments\r\n")
             return
+        }
+    }
+    if aof.aof_write_err && cmd_is_write(cmd) {
+        ctrl.cmd_stats.rejected[cmd_stat_index(cmd)] += 1
+        out.push_str("-MISCONF AOF write failed, refusing writes until disk recovers\r\n")
+        return
+    }
+    if ctrl.cluster.enabled {
+        match cluster_route_command(mut store, mut session, ctrl.cluster, cmd, bytes, spans, now_ms) {
+            .Ok => (),
+            .Err { reply } => {
+                ctrl.cmd_stats.rejected[cmd_stat_index(cmd)] += 1
+                out.push_str(reply)
+                return
+            },
         }
     }
     let out_start = out.len()
@@ -1385,9 +1736,35 @@ fn execute(
     if aof.current_db != cur_db && cmd_is_write(cmd) && !(cmd is .SwapDb || cmd is .Exec || cmd is .FlushAll) {
         aof_select(mut aof, cur_db)
     }
+    if store.scan_active && cmd_is_write(cmd) {
+        let key_idxs = cmd_get_key_indices(bytes, spans, cmd)
+        for ki in key_idxs {
+            if ki < spans.len() {
+                scan_cow_key(mut store, arg(bytes, spans, ki))
+            }
+        }
+    }
+    let prev_other_used = store.other_dbs_used
+    if store.max_memory > 0 && !ctrl.extra_dbs.is_empty() {
+        store.other_dbs_used = total_used_bytes(store, ctrl.extra_dbs) - store.used_bytes
+    }
+    defer { store.other_dbs_used = prev_other_used }
+    let prev_track = store.track_events
+    store.track_events = pubsub.tracking_active > 0 || (ctrl.notify_flags & (NOTIFY_K | NOTIFY_E)) != 0u32
+    defer { store.track_events = prev_track }
+    let prev_no_touch = store.no_touch
+    store.no_touch = session.no_touch
+    defer { store.no_touch = prev_no_touch }
+    let wseq_before = store.write_seq
+    let func_mut = cmd is .Function && spans.len() >= 2 && (eq_letters(arg(bytes, spans, 1), "load") || eq_letters(arg(bytes, spans, 1), "delete") || eq_letters(arg(bytes, spans, 1), "flush") || eq_letters(arg(bytes, spans, 1), "restore"))
     let sip_key = store.sip_key
+    let key_h32: u64 = 0
+    let has_key_h32 = false
+    let saved_mm = store.max_memory
+    if session.from_master { store.max_memory = 0 }
+    defer if session.from_master { store.max_memory = saved_mm }
     try {
-        command(mut store, mut session, mut aof, mut pubsub, cmd, bytes, spans, now_ms, wall_offset_ms, stats, mut ctrl, mut out)?
+        command(mut store, mut session, mut aof, mut pubsub, cmd, bytes, spans, now_ms, wall_offset_ms, stats, mut ctrl, mut key_h32, mut has_key_h32, mut out)?
     } catch {
         SyntaxError {} => out.push_str("-ERR syntax error\r\n"),
         InvalidExpiry {} => out.push_str("-ERR invalid expire time in '${cmd_name(cmd)}' command\r\n"),
@@ -1399,35 +1776,90 @@ fn execute(
     if !pubsub.monitors.is_empty() && !(cmd is .Monitor) && !cmd_is_redacted(cmd, bytes, spans) {
         emit_monitor_push(mut pubsub, session, bytes, spans, stats)
     }
-    if ctrl.slowlog_threshold_us == 0 && !(cmd is .Slowlog) && !cmd_is_redacted(cmd, bytes, spans) {
-        slowlog_record(mut ctrl, bytes, spans, stats.wall_us / 1000000, 0, session.name)
-    }
     let ok_reply = out.len() == out_start || out.view_of()[out_start] != '-'
-    if ok_reply && cmd_is_write(cmd) {
-        ctrl.dirty_changes += 1
+    let cidx = cmd_stat_index(cmd)
+    ctrl.cmd_stats.calls[cidx] += 1
+    if !ok_reply { ctrl.cmd_stats.failed[cidx] += 1 }
+    if ctrl.hotkeys.active && spans.len() >= 2 && !(cmd is .Hotkeys) {
+        let net_b = (out.len() - out_start) + arg(bytes, spans, 0).len() + arg(bytes, spans, 1).len()
+        hotkeys_record(mut ctrl.hotkeys, arg(bytes, spans, 1), 0, net_b, now_ms, stats.wall_us)
     }
-    if ok_reply && ctrl.notify_flags != 0u32 && (ctrl.notify_flags & (NOTIFY_K | NOTIFY_E)) != 0u32 {
+    match session.reply_mode {
+        .On => (),
+        .Off => out.truncate(out_start),
+        .Skip => {
+            out.truncate(out_start)
+            session.reply_mode = .SkipNext
+        },
+        .SkipNext => {
+            out.truncate(out_start)
+            session.reply_mode = .On
+        },
+    }
+    let did_write = store.write_seq != wseq_before || (ok_reply && func_mut)
+    if did_write {
+        if !(cmd is .Exec || cmd is .Eval || cmd is .EvalSha || cmd is .Fcall) { ctrl.dirty_changes += 1 }
+        if !session.from_master && (ctrl.repl.backlog.active || ctrl.repl.has_replicas) && !(cmd is .Exec || cmd is .ReplicaOf || cmd is .Wait || cmd is .WaitAof || cmd is .Failover) {
+            let prop_off = repl_propagate_write(mut ctrl.repl, cur_db, bytes, spans)
+            if prop_off > 0 { session.last_write_offset = prop_off }
+        }
+    }
+    if !store.evicted_or_expired_keys.is_empty() {
+        for ek in store.evicted_or_expired_keys {
+            if pubsub.tracking_active > 0 {
+                tracking_on_mutate(mut pubsub, ctrl, sip_key, session.id, ek)
+            }
+            if (ctrl.notify_flags & (NOTIFY_K | NOTIFY_E)) != 0u32 {
+                emit_keyspace_event(mut pubsub, cur_db, ctrl.notify_flags, NOTIFY_G, "del", ek)
+            }
+        }
+        store.evicted_or_expired_keys.clear()
+    }
+    if did_write && ctrl.notify_flags != 0u32 && (ctrl.notify_flags & (NOTIFY_K | NOTIFY_E)) != 0u32 {
         let cat = cmd_notify_category(cmd)
         if cat != 0u32 && spans.len() >= 2 {
-            let key_arg: [u8] = if cmd is .MsetEx {
-                if spans.len() >= 3 { arg(bytes, spans, 2) } else { "" }
-            } else if cmd is .BitOp {
-                if spans.len() >= 3 { arg(bytes, spans, 2) } else { "" }
+            if cmd is .Mset || cmd is .MsetNx {
+                let p: u64 = 1
+                while p + 1 < spans.len() {
+                    emit_keyspace_event(mut pubsub, cur_db, ctrl.notify_flags, cat, cmd_name(cmd), arg(bytes, spans, p))
+                    p += 2
+                }
+            } else if cmd is .Del || cmd is .Unlink {
+                for i in 1..spans.len() {
+                    emit_keyspace_event(mut pubsub, cur_db, ctrl.notify_flags, cat, cmd_name(cmd), arg(bytes, spans, i))
+                }
             } else {
-                arg(bytes, spans, 1)
-            }
-            if !key_arg.is_empty() {
+                let key_arg: [u8] = if cmd is .MsetEx {
+                    if spans.len() >= 3 { arg(bytes, spans, 2) } else { "" }
+                } else if cmd is .BitOp {
+                    if spans.len() >= 3 { arg(bytes, spans, 2) } else { "" }
+                } else {
+                    arg(bytes, spans, 1)
+                }
                 emit_keyspace_event(mut pubsub, cur_db, ctrl.notify_flags, cat, cmd_name(cmd), key_arg)
+                if (cmd is .Rename || cmd is .RenameNx || cmd is .Copy || cmd is .Lmove || cmd is .LmoveM || cmd is .Smove || cmd is .Zmove || cmd is .ZmoveMember || cmd is .Bzmove) && spans.len() >= 3 {
+                    emit_keyspace_event(mut pubsub, cur_db, ctrl.notify_flags, cat, cmd_name(cmd), arg(bytes, spans, 2))
+                }
             }
         }
     }
-    if ok_reply && !ctrl.blocked.waiters.is_empty() {
-        block_wake_after_cmd(mut store, mut aof, mut pubsub, mut ctrl, cmd, cur_db, bytes, spans, now_ms)
+    if ok_reply && did_write && !ctrl.blocked.waiters.is_empty() {
+        if session.in_exec || ctrl.in_lua {
+            let kis = cmd_get_key_indices(bytes, spans, cmd)
+            for ki in kis {
+                if ki < spans.len() {
+                    ctrl.deferred_wake_keys.push(arg(bytes, spans, ki).to_vec())
+                    ctrl.deferred_wake_dbs.push(cur_db)
+                }
+            }
+        } else {
+            block_wake_after_cmd(mut store, mut aof, mut pubsub, mut ctrl, cmd, cur_db, bytes, spans, now_ms)
+        }
     }
     if ok_reply && pubsub.tracking_active > 0 {
         if cmd_is_flush(cmd) {
             tracking_invalidate_all(mut pubsub, ctrl, session.id)
-        } else if cmd_is_write(cmd) {
+        } else if did_write {
             if cmd is .Mset || cmd is .MsetNx {
                 let p: u64 = 1
                 while p + 1 < spans.len() {
@@ -1448,9 +1880,13 @@ fn execute(
                 for i in 1..spans.len() {
                     tracking_on_mutate(mut pubsub, ctrl, sip_key, session.id, arg(bytes, spans, i))
                 }
+            } else if cmd is .BitOp && spans.len() >= 3 {
+                tracking_on_mutate(mut pubsub, ctrl, sip_key, session.id, arg(bytes, spans, 2))
             } else if spans.len() >= 2 {
-                tracking_on_mutate(mut pubsub, ctrl, sip_key, session.id, arg(bytes, spans, 1))
-                if (cmd is .Rename || cmd is .RenameNx || cmd is .Copy) && spans.len() >= 3 {
+                let k1 = arg(bytes, spans, 1)
+                let kh1 = if has_key_h32 { key_h32 } else { hash_key(sip_key, k1) }
+                tracking_on_mutate_with_hash(mut pubsub, ctrl, session.id, k1, kh1)
+                if (cmd is .Rename || cmd is .RenameNx || cmd is .Copy || cmd is .Lmove || cmd is .LmoveM || cmd is .Smove || cmd is .Zmove || cmd is .ZmoveMember || cmd is .Bzmove) && spans.len() >= 3 {
                     tracking_on_mutate(mut pubsub, ctrl, sip_key, session.id, arg(bytes, spans, 2))
                 }
             }
@@ -1460,9 +1896,14 @@ fn execute(
                     tracking_record_read(mut pubsub, ctrl, sip_key, session, arg(bytes, spans, i))
                 }
             } else {
-                tracking_record_read(mut pubsub, ctrl, sip_key, session, arg(bytes, spans, 1))
+                let k1 = arg(bytes, spans, 1)
+                let kh1 = if has_key_h32 { key_h32 } else { hash_key(sip_key, k1) }
+                tracking_record_read_with_hash(mut pubsub, ctrl, session, k1, kh1)
             }
         }
+    }
+    if !(cmd is .Client) && !(session.caching_next is .Default) {
+        session.caching_next = .Default
     }
 }
 
@@ -1479,6 +1920,8 @@ priv fn command(
     wall_offset_ms: i64,
     stats: ServerStats,
     mut ctrl: ServerControl,
+    mut key_h32: u64,
+    mut has_key_h32: bool,
     mut out: std.bytes.Bytes,
 ) fails { SyntaxError, InvalidInteger, InvalidExpiry, OutOfMemory, WrongType, std.Overflow } {
     let count = spans.len()
@@ -1487,11 +1930,15 @@ priv fn command(
             if count != 2 { return wrong_arity(mut out, "get") }
             let key = arg(bytes, spans, 1)
             let h32 = hash_key(store.sip_key, key)
+            key_h32 = h32
+            has_key_h32 = true
             if lookup_slot_with_hash(mut store, key, now_ms, h32) is .Some(found) {
                 let i = found.entry
                 if !entry_is_string(store, i) { fail WrongType {} }
+                store.keyspace_hits += 1
                 write_bulk_value(store, i, mut out)
             } else {
+                store.keyspace_misses += 1
                 write_null(mut out, session.proto)
             }
         },
@@ -1500,6 +1947,8 @@ priv fn command(
                 let key = arg(bytes, spans, 1)
                 let value = arg(bytes, spans, 2)
                 let h32 = hash_key(store.sip_key, key)
+                key_h32 = h32
+                has_key_h32 = true
                 if store.max_memory > 0 {
                     let existing: Option<u64> = match table_find_entry(store, key, h32) {
                         .Some(found) => {
@@ -1516,9 +1965,24 @@ priv fn command(
                     let delta = entry_growth_bytes(store, existing, key, value.len())
                     ensure_memory(mut store, mut aof, delta, now_ms, existing is .Some(_), key)?
                 }
+                let prev_kind_opt: Option<ValueKind> = if (ctrl.notify_flags & (NOTIFY_NEW | NOTIFY_OVERWRITTEN | NOTIFY_TYPE_CHANGED)) != 0u32 {
+                    match table_find_entry(store, key, h32) {
+                        .Some(pf) => if entry_is_expired(store, pf.entry, now_ms) { .None } else { .Some(entry_kind(store, pf.entry)) },
+                        .None => .None,
+                    }
+                } else { .None }
                 set_with_hash(mut store, key, value, NO_EXPIRY, now_ms, h32)
                 if aof_enabled(aof) {
                     aof_put(mut aof, key, value, NO_EXPIRY)
+                }
+                if (ctrl.notify_flags & (NOTIFY_K | NOTIFY_E)) != 0u32 && (ctrl.notify_flags & (NOTIFY_NEW | NOTIFY_OVERWRITTEN | NOTIFY_TYPE_CHANGED)) != 0u32 {
+                    match prev_kind_opt {
+                        .None => if (ctrl.notify_flags & NOTIFY_NEW) != 0u32 { emit_keyspace_event(mut pubsub, session.db, ctrl.notify_flags, NOTIFY_NEW, "new", key) },
+                        .Some(pk) => {
+                            if (ctrl.notify_flags & NOTIFY_OVERWRITTEN) != 0u32 { emit_keyspace_event(mut pubsub, session.db, ctrl.notify_flags, NOTIFY_OVERWRITTEN, "overwritten", key) }
+                            if !(pk is .StrInt || pk is .StrBytes) && (ctrl.notify_flags & NOTIFY_TYPE_CHANGED) != 0u32 { emit_keyspace_event(mut pubsub, session.db, ctrl.notify_flags, NOTIFY_TYPE_CHANGED, "type_changed", key) }
+                        },
+                    }
                 }
                 out.push_str("+OK\r\n")
             } else {
@@ -1529,6 +1993,8 @@ priv fn command(
             if count != 2 { return wrong_arity(mut out, cmd_name(cmd)) }
             let key = arg(bytes, spans, 1)
             let h32 = hash_key(store.sip_key, key)
+            key_h32 = h32
+            has_key_h32 = true
             if store.max_memory > 0 && lookup_slot_with_hash(mut store, key, now_ms, h32) is .None {
                 ensure_memory(mut store, mut aof, ENTRY_OVERHEAD + key.len(), now_ms, false, "")?
             }
@@ -1538,6 +2004,93 @@ priv fn command(
                 aof_put_i64(mut aof, key, res.value, wall_expiry(res.expires_at_ms, wall_offset_ms))
             }
             number(mut out, res.value)
+        },
+        .Hget => {
+            if count != 3 { return wrong_arity(mut out, "hget") }
+            let key = arg(bytes, spans, 1)
+            let field = arg(bytes, spans, 2)
+            let h32 = hash_key(store.sip_key, key)
+            key_h32 = h32
+            has_key_h32 = true
+            let .Some(found) = lookup_slot_with_hash(mut store, key, now_ms, h32) else {
+                store.keyspace_misses += 1
+                write_null(mut out, session.proto)
+                return
+            }
+            let idx = found.entry
+            if !is_hash(entry_kind(store, idx)) { fail WrongType {} }
+            let .Some(idx2) = hash_live_field_check(mut store, idx, key, field, now_ms) else {
+                store.keyspace_misses += 1
+                write_null(mut out, session.proto)
+                return
+            }
+            store.keyspace_hits += 1
+            hash_write_field(store, idx2, field, session.proto, mut out)
+        },
+        .Hset => {
+            if count == 4 && store.max_memory == 0 {
+                let key = arg(bytes, spans, 1)
+                let h32 = hash_key(store.sip_key, key)
+                key_h32 = h32
+                has_key_h32 = true
+                if lookup_slot_with_hash(mut store, key, now_ms, h32) is .Some(found) {
+                    if !is_hash(entry_kind(store, found.entry)) { fail WrongType {} }
+                    let f = arg(bytes, spans, 2)
+                    let v = arg(bytes, spans, 3)
+                    let arena_add = f.len() + v.len()
+                    if !hash_can_fit_arena_at(store, .Some(found.entry), arena_add) { fail OutOfMemory {} }
+                    let added = hash_set_field_with_hash(mut store, key, h32, f, v, now_ms)?
+                    if aof_enabled(aof) { aof_hset(mut aof, key, f, v) }
+                    number(mut out, if added { 1 } else { 0 })
+                    return
+                }
+            }
+            cold_command(mut store, mut session, mut aof, mut pubsub, cmd, bytes, spans, now_ms, wall_offset_ms, stats, mut ctrl, mut out)?
+        },
+        .Lpush | .Rpush => {
+            if count == 3 && store.max_memory == 0 {
+                let key = arg(bytes, spans, 1)
+                let h32 = hash_key(store.sip_key, key)
+                key_h32 = h32
+                has_key_h32 = true
+                if lookup_slot_with_hash(mut store, key, now_ms, h32) is .Some(found) {
+                    if !is_list(entry_kind(store, found.entry)) { fail WrongType {} }
+                    let elem = arg(bytes, spans, 2)
+                    if !list_can_fit_arena_at(store, found.entry, elem.len()) { fail OutOfMemory {} }
+                    let front = cmd is .Lpush
+                    let nlen = list_push_one_with_hash(mut store, key, h32, elem, front, now_ms)?
+                    if aof_enabled(aof) {
+                        if front { aof_lpush(mut aof, key, elem) } else { aof_rpush(mut aof, key, elem) }
+                    }
+                    number(mut out, nlen.to_i64())
+                    return
+                }
+            }
+            cold_command(mut store, mut session, mut aof, mut pubsub, cmd, bytes, spans, now_ms, wall_offset_ms, stats, mut ctrl, mut out)?
+        },
+        .Lpop | .Rpop => {
+            if count == 2 {
+                let key = arg(bytes, spans, 1)
+                let h32 = hash_key(store.sip_key, key)
+                key_h32 = h32
+                has_key_h32 = true
+                let .Some(found) = lookup_slot_with_hash(mut store, key, now_ms, h32) else {
+                    write_null(mut out, session.proto)
+                    return
+                }
+                if !is_list(entry_kind(store, found.entry)) { fail WrongType {} }
+                let front = cmd is .Lpop
+                if list_pop_one_with_hash(mut store, key, h32, front, now_ms)? is .Some(elem) {
+                    if aof_enabled(aof) {
+                        if front { aof_lpop(mut aof, key, 1) } else { aof_rpop(mut aof, key, 1) }
+                    }
+                    bulk(mut out, elem)
+                } else {
+                    write_null(mut out, session.proto)
+                }
+            } else {
+                cold_command(mut store, mut session, mut aof, mut pubsub, cmd, bytes, spans, now_ms, wall_offset_ms, stats, mut ctrl, mut out)?
+            }
         },
         .Ping => {
             if count == 1 {
@@ -1554,6 +2107,8 @@ priv fn command(
             if count == 2 {
                 let key = arg(bytes, spans, 1)
                 let h32 = hash_key(store.sip_key, key)
+                key_h32 = h32
+                has_key_h32 = true
                 let found: i64 = if lookup_slot_with_hash(mut store, key, now_ms, h32) is .Some(slot_info) {
                     if cmd is .Del {
                         remove_slot_and_shrink(mut store, slot_info.entry, slot_info.slot)
@@ -1572,185 +2127,6 @@ priv fn command(
     }
 }
 
-@cold
-priv fn set_with_options(
-    mut store: Store,
-    mut session: Session,
-    mut aof: Aof,
-    bytes: [u8],
-    spans: [Span],
-    now_ms: i64,
-    wall_offset_ms: i64,
-    mut out: std.bytes.Bytes,
-) fails { SyntaxError, InvalidInteger, InvalidExpiry, OutOfMemory, WrongType } {
-    let count = spans.len()
-    if count < 3 { return wrong_arity(mut out, "set") }
-    let nx = false
-    let xx = false
-    let want_get = false
-    let keep_ttl = false
-    let exp_set = false
-    let expires_at_ms = NO_EXPIRY
-    let i: u64 = 3
-    while i < count {
-        let opt = arg(bytes, spans, i)
-        if eq_letters(opt, "nx") {
-            nx = true
-            i += 1
-        } else if eq_letters(opt, "xx") {
-            xx = true
-            i += 1
-        } else if eq_letters(opt, "get") {
-            want_get = true
-            i += 1
-        } else if eq_letters(opt, "keepttl") {
-            if exp_set { fail SyntaxError {} }
-            keep_ttl = true
-            exp_set = true
-            i += 1
-        } else if eq_letters(opt, "ex") || eq_letters(opt, "px") {
-            if exp_set || i + 1 >= count { fail SyntaxError {} }
-            let unit_ms: i64 = if eq_letters(opt, "ex") { 1000 } else { 1 }
-            let duration = integer(arg(bytes, spans, i + 1))?
-            if duration <= 0 { fail InvalidExpiry {} }
-            expires_at_ms = deadline_checked(now_ms, duration, unit_ms, wall_offset_ms)?
-            exp_set = true
-            i += 2
-        } else if eq_letters(opt, "exat") || eq_letters(opt, "pxat") {
-            if exp_set || i + 1 >= count { fail SyntaxError {} }
-            let unit_ms: i64 = if eq_letters(opt, "exat") { 1000 } else { 1 }
-            let ts = integer(arg(bytes, spans, i + 1))?
-            if ts <= 0 { fail InvalidExpiry {} }
-            expires_at_ms = abs_deadline_checked(now_ms, ts, unit_ms, wall_offset_ms)?
-            exp_set = true
-            i += 2
-        } else {
-            fail SyntaxError {}
-        }
-    }
-    if nx && xx { fail SyntaxError {} }
-    let key = arg(bytes, spans, 1)
-    let value = arg(bytes, spans, 2)
-    if !(nx || xx || want_get || keep_ttl) {
-        if exp_set && expires_at_ms <= now_ms {
-            if lookup(mut store, key, now_ms) is .Some(idx) {
-                remove_at_and_shrink(mut store, idx)
-                aof_del(mut aof, key)
-            }
-            out.push_str("+OK\r\n")
-            return
-        }
-        if store.max_memory > 0 {
-            let existing = lookup(mut store, key, now_ms)
-            let delta = entry_growth_bytes(store, existing, key, value.len())
-            ensure_memory(mut store, mut aof, delta, now_ms, existing is .Some(_), key)?
-        }
-        set(mut store, key, value, expires_at_ms, now_ms)
-        if aof_enabled(aof) {
-            aof_put(mut aof, key, value, wall_expiry(expires_at_ms, wall_offset_ms))
-        }
-        out.push_str("+OK\r\n")
-        return
-    }
-    let existing = lookup(mut store, key, now_ms)
-    if want_get {
-        if existing is .Some(idx) && !entry_is_string(store, idx) {
-            fail WrongType {}
-        }
-    }
-    let skip = (nx && existing is .Some(_)) || (xx && existing is .None)
-    if skip {
-        if want_get {
-            if existing is .Some(idx) {
-                write_bulk_value(store, idx, mut out)
-            } else {
-                write_null(mut out, session.proto)
-            }
-        } else {
-            write_null(mut out, session.proto)
-        }
-        return
-    }
-    if exp_set && !keep_ttl && expires_at_ms <= now_ms {
-        if want_get {
-            if existing is .Some(idx) {
-                write_bulk_value(store, idx, mut out)
-            } else {
-                write_null(mut out, session.proto)
-            }
-        }
-        if existing is .Some(idx) {
-            remove_at_and_shrink(mut store, idx)
-            aof_del(mut aof, key)
-        }
-        if !want_get { out.push_str("+OK\r\n") }
-        return
-    }
-    if store.max_memory > 0 {
-        let delta = entry_growth_bytes(store, existing, key, value.len())
-        ensure_memory(mut store, mut aof, delta, now_ms, existing is .Some(_), key)?
-        existing = lookup(mut store, key, now_ms)
-    }
-    if want_get {
-        if existing is .Some(idx) {
-            write_bulk_value(store, idx, mut out)
-        } else {
-            write_null(mut out, session.proto)
-        }
-    }
-    let final_exp = if keep_ttl {
-        if existing is .Some(idx) { entry_expiry(store, idx) } else { NO_EXPIRY }
-    } else {
-        expires_at_ms
-    }
-    if existing is .Some(idx) {
-        update_entry(mut store, idx, value, final_exp, now_ms)
-    } else {
-        set(mut store, key, value, final_exp, now_ms)
-    }
-    if aof_enabled(aof) {
-        aof_put(mut aof, key, value, wall_expiry(final_exp, wall_offset_ms))
-    }
-    if !want_get { out.push_str("+OK\r\n") }
-}
-
-priv fn mset_memory_budget(
-    mut store: Store,
-    bytes: [u8],
-    spans: [Span],
-    now_ms: i64,
-    check_existing: bool,
-) -> (u64, u64) {
-    let count = spans.len()
-    let final_bytes: u64 = 0
-    let existing_bytes: u64 = 0
-    let p: u64 = 1
-    while p < count {
-        let key = arg(bytes, spans, p)
-        let duplicated = false
-        let q = p + 2
-        while q < count {
-            if std.bytes.eq(key, arg(bytes, spans, q)) {
-                duplicated = true
-                break
-            }
-            q += 2
-        }
-        if !duplicated {
-            let value = arg(bytes, spans, p + 1)
-            final_bytes += ENTRY_OVERHEAD + key.len() + value.len()
-            if check_existing {
-                if lookup(mut store, key, now_ms) is .Some(idx) {
-                    existing_bytes += entry_bytes_in_store(store, idx)
-                }
-            }
-        }
-        p += 2
-    }
-    (final_bytes, existing_bytes)
-}
-
-@cold
 priv fn cold_command(
     mut store: Store,
     mut session: Session,
@@ -1778,6 +2154,13 @@ priv fn cold_command(
             if count != 2 { return wrong_arity(mut out, cmd_name(cmd)) }
             bulk(mut out, arg(bytes, spans, 1))
         },
+        .Hello => {
+            hello(mut session, mut ctrl, stats.wall_us, bytes, spans, mut out)
+            client_meta_update_proto(mut ctrl, session.id, session.proto)
+            if !session.name.is_empty() {
+                client_meta_update_name(mut ctrl, session.id, session.name)
+            }
+        },
         .Select => {
             if count != 2 { return wrong_arity(mut out, cmd_name(cmd)) }
             let db = integer(arg(bytes, spans, 1))?
@@ -1789,13 +2172,6 @@ priv fn cold_command(
                 session.db = dbu
                 client_meta_update_db(mut ctrl, session.id, dbu)
                 out.push_str("+OK\r\n")
-            }
-        },
-        .Hello => {
-            hello(mut session, ctrl, bytes, spans, mut out)
-            client_meta_update_proto(mut ctrl, session.id, session.proto)
-            if !session.name.is_empty() {
-                client_meta_update_name(mut ctrl, session.id, session.name)
             }
         },
         .Client => client(mut session, mut pubsub, mut ctrl, bytes, spans, now_ms, mut out)?,
@@ -1812,451 +2188,6 @@ priv fn cold_command(
         },
         .SwapDb => exec_swapdb_cmd(mut store, session, mut aof, mut pubsub, mut ctrl, bytes, spans, mut out)?,
         .Move => exec_move_cmd(mut store, session, mut aof, mut ctrl, bytes, spans, now_ms, wall_offset_ms, mut out)?,
-        .Pttl => {
-            if count != 2 { return wrong_arity(mut out, cmd_name(cmd)) }
-            number(mut out, pttl(mut store, arg(bytes, spans, 1), now_ms))
-        },
-        .Expire | .Pexpire | .ExpireAt | .PexpireAt => {
-            if count < 3 { return wrong_arity(mut out, cmd_name(cmd)) }
-            let key = arg(bytes, spans, 1)
-            let is_abs = cmd is .ExpireAt || cmd is .PexpireAt
-            let unit_ms: i64 = if cmd is .Expire || cmd is .ExpireAt { 1000 } else { 1 }
-            let val = integer(arg(bytes, spans, 2))?
-            let flag_nx = false
-            let flag_xx = false
-            let flag_gt = false
-            let flag_lt = false
-            for i in 3..count {
-                let opt = arg(bytes, spans, i)
-                if eq_letters(opt, "nx") { flag_nx = true }
-                else if eq_letters(opt, "xx") { flag_xx = true }
-                else if eq_letters(opt, "gt") { flag_gt = true }
-                else if eq_letters(opt, "lt") { flag_lt = true }
-                else {
-                    out.push_str("-ERR Unsupported option\r\n")
-                    return
-                }
-            }
-            if flag_nx && (flag_xx || flag_gt || flag_lt) {
-                out.push_str("-ERR NX and XX, GT or LT options at the same time are not compatible\r\n")
-                return
-            }
-            if flag_gt && flag_lt {
-                out.push_str("-ERR GT and LT options at the same time are not compatible\r\n")
-                return
-            }
-            let end = if is_abs {
-                abs_deadline_checked(now_ms, val, unit_ms, wall_offset_ms)?
-            } else {
-                deadline_checked(now_ms, val, unit_ms, wall_offset_ms)?
-            }
-            let .Some(found) = lookup_slot(mut store, key, now_ms) else {
-                number(mut out, 0)
-                return
-            }
-            let cur_exp = entry_expiry(store, found.entry)
-            let ok = true
-            if flag_nx && cur_exp != NO_EXPIRY { ok = false }
-            if flag_xx && cur_exp == NO_EXPIRY { ok = false }
-            if flag_gt && (cur_exp == NO_EXPIRY || end <= cur_exp) { ok = false }
-            if flag_lt && (cur_exp != NO_EXPIRY && end >= cur_exp) { ok = false }
-            if !ok {
-                number(mut out, 0)
-                return
-            }
-            if end <= now_ms {
-                remove_slot_and_shrink(mut store, found.entry, found.slot)
-                aof_del(mut aof, key)
-                number(mut out, 1)
-            } else {
-                set_entry_expiry(mut store, found.entry, end)
-                aof_expire(mut aof, key, wall_expiry(end, wall_offset_ms))
-                number(mut out, 1)
-            }
-        },
-        .ExpireTime => {
-            if count != 2 { return wrong_arity(mut out, cmd_name(cmd)) }
-            number(mut out, expiretime(mut store, arg(bytes, spans, 1), now_ms, wall_offset_ms))
-        },
-        .PexpireTime => {
-            if count != 2 { return wrong_arity(mut out, cmd_name(cmd)) }
-            number(mut out, pexpiretime(mut store, arg(bytes, spans, 1), now_ms, wall_offset_ms))
-        },
-        .Persist => {
-            if count != 2 { return wrong_arity(mut out, cmd_name(cmd)) }
-            let key = arg(bytes, spans, 1)
-            if persist(mut store, key, now_ms) {
-                aof_persist(mut aof, key)
-                number(mut out, 1)
-            } else {
-                number(mut out, 0)
-            }
-        },
-        .GetDel => {
-            if count != 2 { return wrong_arity(mut out, cmd_name(cmd)) }
-            let key = arg(bytes, spans, 1)
-            if lookup(mut store, key, now_ms) is .Some(idx) {
-                if !entry_is_string(store, idx) { fail WrongType {} }
-                write_bulk_value(store, idx, mut out)
-                remove_at_and_shrink(mut store, idx)
-                aof_del(mut aof, key)
-            } else {
-                write_null(mut out, session.proto)
-            }
-        },
-        .GetEx => {
-            if count < 2 { return wrong_arity(mut out, cmd_name(cmd)) }
-            let mode: u8 = 0u8
-            let end_ms = NO_EXPIRY
-            if count == 3 {
-                if eq_letters(arg(bytes, spans, 2), "persist") {
-                    mode = 1u8
-                } else {
-                    fail SyntaxError {}
-                }
-            } else if count == 4 {
-                let opt = arg(bytes, spans, 2)
-                if eq_letters(opt, "ex") || eq_letters(opt, "px") {
-                    let unit_ms: i64 = if eq_letters(opt, "ex") { 1000 } else { 1 }
-                    let duration = integer(arg(bytes, spans, 3))?
-                    if duration <= 0 { fail InvalidExpiry {} }
-                    end_ms = deadline_checked(now_ms, duration, unit_ms, wall_offset_ms)?
-                    mode = 2u8
-                } else if eq_letters(opt, "exat") || eq_letters(opt, "pxat") {
-                    let unit_ms: i64 = if eq_letters(opt, "exat") { 1000 } else { 1 }
-                    let ts = integer(arg(bytes, spans, 3))?
-                    if ts <= 0 { fail InvalidExpiry {} }
-                    end_ms = abs_deadline_checked(now_ms, ts, unit_ms, wall_offset_ms)?
-                    mode = 2u8
-                } else {
-                    fail SyntaxError {}
-                }
-            } else if count != 2 {
-                fail SyntaxError {}
-            }
-            let key = arg(bytes, spans, 1)
-            let .Some(idx) = lookup(mut store, key, now_ms) else {
-                write_null(mut out, session.proto)
-                return
-            }
-            if !entry_is_string(store, idx) { fail WrongType {} }
-            write_bulk_value(store, idx, mut out)
-            if mode == 1u8 {
-                if entry_expiry(store, idx) != NO_EXPIRY {
-                    set_entry_expiry(mut store, idx, NO_EXPIRY)
-                    aof_persist(mut aof, key)
-                }
-            } else if mode == 2u8 {
-                if end_ms <= now_ms {
-                    remove_at_and_shrink(mut store, idx)
-                    aof_del(mut aof, key)
-                } else {
-                    set_entry_expiry(mut store, idx, end_ms)
-                    aof_expire(mut aof, key, wall_expiry(end_ms, wall_offset_ms))
-                }
-            }
-        },
-        .Strlen => {
-            if count != 2 { return wrong_arity(mut out, cmd_name(cmd)) }
-            if lookup(mut store, arg(bytes, spans, 1), now_ms) is .Some(idx) {
-                if !entry_is_string(store, idx) { fail WrongType {} }
-                number(mut out, entry_value_len(store, idx).to_i64())
-            } else {
-                number(mut out, 0)
-            }
-        },
-        .Append => {
-            if count != 3 { return wrong_arity(mut out, cmd_name(cmd)) }
-            let key = arg(bytes, spans, 1)
-            let suffix = arg(bytes, spans, 2)
-            if lookup(mut store, key, now_ms) is .Some(idx) {
-                if !entry_is_string(store, idx) { fail WrongType {} }
-                let old_len = entry_value_len(store, idx)
-                if suffix.len() > ctrl.limits.bulk_limit || old_len > ctrl.limits.bulk_limit - suffix.len() {
-                    out.push_str("-ERR value exceeds limit\r\n")
-                    return
-                }
-                if suffix.len() == 0 {
-                    number(mut out, old_len.to_i64())
-                    return
-                }
-                let live_idx = idx
-                if store.max_memory > 0 {
-                    let delta: u64 = if entry_is_int(store, idx) { old_len + suffix.len() } else { suffix.len() }
-                    ensure_memory(mut store, mut aof, delta, now_ms, true, key)?
-                    let .Some(relooked) = lookup(mut store, key, now_ms) else {
-                        set(mut store, key, suffix, NO_EXPIRY, now_ms)
-                        if aof_enabled(aof) { aof_put(mut aof, key, suffix, NO_EXPIRY) }
-                        number(mut out, suffix.len().to_i64())
-                        return
-                    }
-                    live_idx = relooked
-                }
-                let new_len = append_value(mut store, live_idx, suffix, now_ms)
-                if aof_enabled(aof) {
-                    aof_put(mut aof, key, entry_bytes_val(store, live_idx), wall_expiry(entry_expiry(store, live_idx), wall_offset_ms))
-                }
-                number(mut out, new_len.to_i64())
-            } else {
-                if store.max_memory > 0 {
-                    ensure_memory(mut store, mut aof, ENTRY_OVERHEAD + key.len() + suffix.len(), now_ms, false, "")?
-                }
-                set(mut store, key, suffix, NO_EXPIRY, now_ms)
-                if aof_enabled(aof) {
-                    aof_put(mut aof, key, suffix, NO_EXPIRY)
-                }
-                number(mut out, suffix.len().to_i64())
-            }
-        },
-        .SetNx => {
-            if count != 3 { return wrong_arity(mut out, cmd_name(cmd)) }
-            let key = arg(bytes, spans, 1)
-            let value = arg(bytes, spans, 2)
-            if lookup(mut store, key, now_ms) is .Some(_) {
-                number(mut out, 0)
-                return
-            }
-            if store.max_memory > 0 {
-                ensure_memory(mut store, mut aof, ENTRY_OVERHEAD + key.len() + value.len(), now_ms, false, "")?
-            }
-            set(mut store, key, value, NO_EXPIRY, now_ms)
-            if aof_enabled(aof) {
-                aof_put(mut aof, key, value, NO_EXPIRY)
-            }
-            number(mut out, 1)
-        },
-        .MsetNx => {
-            if count < 3 || count % 2 == 0 { return wrong_arity(mut out, cmd_name(cmd)) }
-            let p: u64 = 1
-            while p < count {
-                if lookup(mut store, arg(bytes, spans, p), now_ms) is .Some(_) {
-                    number(mut out, 0)
-                    return
-                }
-                p += 2
-            }
-            if store.max_memory > 0 {
-                let (total_delta, _) = mset_memory_budget(mut store, bytes, spans, now_ms, false)
-                if total_delta > store.max_memory {
-                    fail OutOfMemory {}
-                }
-                ensure_memory(mut store, mut aof, total_delta, now_ms, false, "")?
-            }
-            let i: u64 = 1
-            while i < count {
-                let key = arg(bytes, spans, i)
-                let value = arg(bytes, spans, i + 1)
-                set(mut store, key, value, NO_EXPIRY, now_ms)
-                i += 2
-            }
-            aof_mset(mut aof, bytes, spans)
-            number(mut out, 1)
-        },
-        .Scan => {
-            if count < 2 { return wrong_arity(mut out, cmd_name(cmd)) }
-            let raw_cursor = try { integer(arg(bytes, spans, 1))? } catch {
-                InvalidInteger {} => {
-                    out.push_str("-ERR invalid cursor\r\n")
-                    return
-                },
-            }
-            if raw_cursor < 0 {
-                out.push_str("-ERR invalid cursor\r\n")
-                return
-            }
-            let has_match = false
-            let pat_idx: u64 = 0
-            let has_type = false
-            let type_idx: u64 = 0
-            let scan_count: u64 = 10
-            let p: u64 = 2
-            while p < count {
-                let opt = arg(bytes, spans, p)
-                if eq_letters(opt, "match") {
-                    if p + 1 >= count { fail SyntaxError {} }
-                    has_match = true
-                    pat_idx = p + 1
-                    p += 2
-                } else if eq_letters(opt, "count") {
-                    if p + 1 >= count { fail SyntaxError {} }
-                    let n = integer(arg(bytes, spans, p + 1))?
-                    if n <= 0 { fail SyntaxError {} }
-                    scan_count = if n > 1000 { 1000 } else { n.to_u64() }
-                    p += 2
-                } else if eq_letters(opt, "type") {
-                    if p + 1 >= count { fail SyntaxError {} }
-                    has_type = true
-                    type_idx = p + 1
-                    p += 2
-                } else {
-                    fail SyntaxError {}
-                }
-            }
-            let cap = table_cap(store)
-            if cap == 0 || store_len(store) == 0 {
-                out.push_str("*2\r\n$1\r\n0\r\n*0\r\n")
-                return
-            }
-            let pat: [u8] = if has_match { arg(bytes, spans, pat_idx) } else { "" }
-            let type_filter: [u8] = if has_type { arg(bytes, spans, type_idx) } else { "" }
-            let mask = cap - 1
-            let bucket_skip = raw_cursor.to_u64() >> 32
-            let cur = raw_cursor.to_u64() & 0xffffffffu64
-            let next_cur = cur
-            let inspected: u64 = 0
-            let matched: u64 = 0
-            let encoded_len: u64 = 0
-            let steps: u64 = 0
-            let max_steps: u64 = if scan_count * 10 > 10000 { 10000 } else { scan_count * 10 }
-            let items = std.bytes.Bytes.new()
-            let bucket_overflow = false
-            while inspected < scan_count && steps < max_steps {
-                let bucket = cur & mask
-                let before_items_len = items.len()
-                let before_encoded_len = encoded_len
-                let before_matched = matched
-                let seen_in_bucket: u64 = 0
-                let s = bucket
-                while store.ctrl[s] != 0u8 {
-                    let idx = store.slots[s].to_u64()
-                    if (entry_hash_lo(store, idx) & mask) == bucket {
-                        if !entry_is_expired(store, idx, now_ms) && !(store.expiring_hashes > 0 && hash_all_fields_expired(store, idx, now_ms)) {
-                            let key = entry_key(store, idx)
-                            if (!has_match || glob_match(pat, key)) && (!has_type || eq_ascii_ci(type_filter, value_kind_name(entry_kind(store, idx)))) {
-                                if seen_in_bucket < bucket_skip {
-                                    seen_in_bucket += 1
-                                } else {
-                                    inspected += 1
-                                    let klen = key.len()
-                                    let key_resp_len = 1 + u64_digits(klen) + 2 + klen + 2
-                                    if 40 + encoded_len + key_resp_len > ctrl.limits.reply_limit {
-                                        if before_matched > 0 {
-                                            items.truncate(before_items_len)
-                                            encoded_len = before_encoded_len
-                                            matched = before_matched
-                                            next_cur = cur
-                                            bucket_overflow = true
-                                            break
-                                        } else if matched > 0 {
-                                            next_cur = ((bucket_skip + matched) << 32) | cur
-                                            bucket_overflow = true
-                                            break
-                                        }
-                                    }
-                                    seen_in_bucket += 1
-                                    bulk(mut items, key)
-                                    encoded_len += key_resp_len
-                                    matched += 1
-                                }
-                            }
-                        }
-                    }
-                    s = (s + 1) & mask
-                    if s == bucket { break }
-                }
-                if bucket_overflow { break }
-                bucket_skip = 0
-                cur = scan_advance(cur, mask)
-                steps += 1
-                if cur == 0 { break }
-            }
-            let out_cursor = if bucket_overflow { next_cur } else { cur }
-            let cdigits = u64_digits(out_cursor)
-            out.push_str("*2\r\n$$${cdigits}\r\n$out_cursor\r\n*$matched\r\n")
-            out.push_bytes(items)
-        },
-        .Mget => {
-            if count < 2 { return wrong_arity(mut out, cmd_name(cmd)) }
-            let n = count - 1
-            let total: u64 = 1 + u64_digits(n) + 2
-            for i in 1..count {
-                if lookup(mut store, arg(bytes, spans, i), now_ms) is .Some(idx) {
-                    if entry_is_string(store, idx) {
-                        total += value_reply_len(store, idx)
-                    } else {
-                        total += 5
-                    }
-                } else {
-                    total += 5
-                }
-            }
-            if total > ctrl.limits.reply_limit {
-                out.push_str("-ERR reply exceeds limit\r\n")
-                return
-            }
-            out.push_str("*$n\r\n")
-            for i in 1..count {
-                if lookup(mut store, arg(bytes, spans, i), now_ms) is .Some(idx) {
-                    if entry_is_string(store, idx) {
-                        write_bulk_value(store, idx, mut out)
-                    } else {
-                        write_null(mut out, session.proto)
-                    }
-                } else {
-                    write_null(mut out, session.proto)
-                }
-            }
-        },
-        .Mset => {
-            if count < 3 || count % 2 == 0 { return wrong_arity(mut out, cmd_name(cmd)) }
-            if store.max_memory > 0 {
-                let (final_bytes, existing_bytes) = mset_memory_budget(mut store, bytes, spans, now_ms, true)
-                if final_bytes > store.max_memory {
-                    fail OutOfMemory {}
-                }
-                let needed: u64 = if final_bytes > existing_bytes { final_bytes - existing_bytes } else { 0 }
-                ensure_memory_except_spans(mut store, mut aof, needed, now_ms, bytes, spans)?
-            }
-            let i: u64 = 1
-            while i < count {
-                let key = arg(bytes, spans, i)
-                let value = arg(bytes, spans, i + 1)
-                set(mut store, key, value, NO_EXPIRY, now_ms)
-                i += 2
-            }
-            aof_mset(mut aof, bytes, spans)
-            out.push_str("+OK\r\n")
-        },
-        .Del | .Unlink | .Exists => {
-            if count < 2 { return wrong_arity(mut out, cmd_name(cmd)) }
-            let found: i64 = 0
-            let record_del = !(cmd is .Exists) && aof_enabled(aof)
-            let deleted_spans: Vec<Span> = []
-            for i in 1..count {
-                let key = arg(bytes, spans, i)
-                if lookup_slot(mut store, key, now_ms) is .Some(slot_info) {
-                    found += 1
-                    if !(cmd is .Exists) {
-                        if cmd is .Unlink {
-                            remove_slot_lazy(mut store, mut ctrl, slot_info.entry, slot_info.slot)
-                        } else {
-                            remove_slot_and_shrink(mut store, slot_info.entry, slot_info.slot)
-                        }
-                        if record_del {
-                            deleted_spans.push(spans[i])
-                        }
-                    }
-                }
-            }
-            if !deleted_spans.is_empty() {
-                aof_mdel(mut aof, bytes, deleted_spans)
-            }
-            number(mut out, found)
-        },
-        .IncrBy | .DecrBy => {
-            if count != 3 { return wrong_arity(mut out, cmd_name(cmd)) }
-            let delta = integer(arg(bytes, spans, 2))?
-            let key = arg(bytes, spans, 1)
-            if store.max_memory > 0 && lookup(mut store, key, now_ms) is .None {
-                let _ = if cmd is .DecrBy { 0i64.checked_sub(delta)? } else { 0i64.checked_add(delta)? }
-                ensure_memory(mut store, mut aof, ENTRY_OVERHEAD + key.len(), now_ms, false, "")?
-            }
-            let res = add(mut store, key, delta, cmd is .DecrBy, now_ms)?
-            if aof_enabled(aof) {
-                aof_put_i64(mut aof, key, res.value, wall_expiry(res.expires_at_ms, wall_offset_ms))
-            }
-            number(mut out, res.value)
-        },
         .Dbsize => {
             if count != 1 { return wrong_arity(mut out, cmd_name(cmd)) }
             number(mut out, live_key_count(store, now_ms).to_i64())
@@ -2293,12 +2224,30 @@ priv fn cold_command(
                         clear(mut ctrl.extra_dbs[i])
                     }
                 }
+                if aof.compact_stream.active || aof.rewriting {
+                    aof.gen += 1
+                    if !aof.compact_stream.active { aof.bg_compact_inflight = false }
+                    aof.rewriting = false
+                    aof.rewrite_buf.clear()
+                }
                 aof_clear(mut aof)
                 aof.current_db = 0u8
             } else if session.db == 0u8 && ctrl.extra_dbs.is_empty() {
+                if aof.compact_stream.active || aof.rewriting {
+                    aof.gen += 1
+                    if !aof.compact_stream.active { aof.bg_compact_inflight = false }
+                    aof.rewriting = false
+                    aof.rewrite_buf.clear()
+                }
                 if is_async { store_detach_async(mut store, mut ctrl) } else { clear(mut store) }
                 aof_clear(mut aof)
             } else {
+                if aof.compact_stream.active || aof.rewriting {
+                    aof.gen += 1
+                    if !aof.compact_stream.active { aof.bg_compact_inflight = false }
+                    aof.rewriting = false
+                    aof.rewrite_buf.clear()
+                }
                 if aof_enabled(aof) {
                     let wrap_tx = !aof.in_tx
                     if wrap_tx { aof_tx_begin(mut aof) }
@@ -2310,66 +2259,6 @@ priv fn cold_command(
                 if is_async { store_detach_async(mut store, mut ctrl) } else { clear(mut store) }
             }
             out.push_str("+OK\r\n")
-        },
-        .RandomKey => {
-            if count != 1 { return wrong_arity(mut out, "randomkey") }
-            let picked: Option<u64> = .None
-            for _ in 0..8 {
-                let n = store_len(store)
-                if n == 0 { break }
-                store.evict_rng = xorshift64(store.evict_rng)
-                let cand = store.evict_rng % n
-                if entry_is_expired(store, cand, now_ms) || (store.expiring_hashes > 0 && hash_all_fields_expired(store, cand, now_ms)) {
-                    remove_at_and_shrink(mut store, cand)
-                    continue
-                }
-                picked = .Some(cand)
-                break
-            }
-            if picked is .None {
-                let i = store_len(store)
-                while i > 0 {
-                    i -= 1
-                    if entry_is_expired(store, i, now_ms) || (store.expiring_hashes > 0 && hash_all_fields_expired(store, i, now_ms)) {
-                        remove_at_and_shrink(mut store, i)
-                    } else {
-                        picked = .Some(i)
-                        break
-                    }
-                }
-            }
-            match picked {
-                .Some(idx) => bulk(mut out, entry_key(store, idx)),
-                .None => write_null(mut out, session.proto),
-            }
-        },
-        .Touch => {
-            if count < 2 { return wrong_arity(mut out, "touch") }
-            let touched: i64 = 0
-            for i in 1..count {
-                if lookup(mut store, arg(bytes, spans, i), now_ms) is .Some(_) {
-                    touched += 1
-                }
-            }
-            number(mut out, touched)
-        },
-        .Copy => {
-            if count != 3 && count != 4 { return wrong_arity(mut out, "copy") }
-            let replace = false
-            if count == 4 {
-                if eq_letters(arg(bytes, spans, 3), "replace") {
-                    replace = true
-                } else {
-                    fail SyntaxError {}
-                }
-            }
-            let src = arg(bytes, spans, 1)
-            let dst = arg(bytes, spans, 2)
-            match copy_key_cmd(mut store, mut aof, src, dst, replace, now_ms, wall_offset_ms)? {
-                .Copied => number(mut out, 1),
-                .Skipped => number(mut out, 0),
-                .SameKey => out.push_str("-ERR source and destination objects are the same\r\n"),
-            }
         },
         .Bgrewriteaof => {
             if count != 1 { return wrong_arity(mut out, cmd_name(cmd)) }
@@ -2386,32 +2275,60 @@ priv fn cold_command(
             let aof_flag: u64 = if aof_enabled(aof) { 1 } else { 0 }
             let all = count == 1 || eq_letters(arg(bytes, spans, 1), "all") || eq_letters(arg(bytes, spans, 1), "default") || eq_letters(arg(bytes, spans, 1), "everything")
             let sec: [u8] = if count == 2 { arg(bytes, spans, 1) } else { "" }
+            let want_ks = all || eq_letters(sec, "keyspace")
             let ks = std.bytes.Bytes.new()
-            let db0_keys = live_key_count(store, now_ms)
-            ks.push_str("db0:keys=$db0_keys\r\n")
-            for di in 0..ctrl.extra_dbs.len() {
-                let dnum = (di + 1).to_u8()
-                let dk = live_key_count(ctrl.extra_dbs[di], now_ms)
-                if dk > 0 {
-                    ks.push_str("db${dnum}:keys=$dk\r\n")
+            if want_ks {
+                let db0_keys = live_key_count(store, now_ms)
+                ks.push_str("db0:keys=$db0_keys\r\n")
+                for di in 0..ctrl.extra_dbs.len() {
+                    let dnum = (di + 1).to_u8()
+                    let dk = live_key_count(ctrl.extra_dbs[di], now_ms)
+                    if dk > 0 {
+                        ks.push_str("db${dnum}:keys=$dk\r\n")
+                    }
                 }
             }
+            let total_used = total_used_bytes(store, ctrl.extra_dbs)
             let rdb_in_prog: u64 = if ctrl.bgsave_inflight { 1 } else { 0 }
+            let aof_status = if aof.aof_write_err { "err" } else { "ok" }
             if all {
-                info.push_str("# Server\r\nredis_version:0.8.0\r\nx2b_version:0.8.0\r\nuptime_in_seconds:${stats.uptime_s}\r\n\r\n# Clients\r\nconnected_clients:${stats.clients}\r\n\r\n# Memory\r\nused_memory:${store.used_bytes}\r\nused_memory_allocated:${store_allocated_bytes(store)}\r\nmaxmemory:${store.max_memory}\r\nmaxmemory_policy:${eviction_policy_name(store.eviction)}\r\nevicted_keys:${store.evicted_keys}\r\n\r\n# Keyspace\r\n")
+                info.push_str("# Server\r\nredis_version:0.9.0\r\nx2b_version:0.9.0\r\nuptime_in_seconds:${stats.uptime_s}\r\n\r\n# Clients\r\nconnected_clients:${stats.clients}\r\n\r\n# Memory\r\nused_memory:${total_used}\r\nused_memory_allocated:${store_allocated_bytes(store)}\r\nmaxmemory:${store.max_memory}\r\nmaxmemory_policy:${eviction_policy_name(store.eviction)}\r\nevicted_keys:${store.evicted_keys}\r\n\r\n# Keyspace\r\n")
                 info.push_bytes(ks)
-                info.push_str("\r\n# Persistence\r\naof_enabled:${aof_flag}\r\naof_current_size:${aof.file_bytes}\r\nrdb_bgsave_in_progress:${rdb_in_prog}\r\nrdb_last_save_time:${ctrl.last_save_sec}\r\nrdb_changes_since_last_save:${ctrl.dirty_changes}\r\n")
+                info.push_str("\r\n# Persistence\r\naof_enabled:${aof_flag}\r\naof_current_size:${aof.file_bytes}\r\naof_pending_bytes:${journal_pending_bytes(aof.journal)}\r\naof_last_write_status:${aof_status}\r\nrdb_bgsave_in_progress:${rdb_in_prog}\r\nrdb_last_save_time:${ctrl.last_save_sec}\r\nrdb_changes_since_last_save:${ctrl.dirty_changes}\r\n\r\n")
+                repl_format_info(ctrl.repl, mut info)
+                info.push_str("\r\n")
+                format_info_commandstats(ctrl, mut info)
+                info.push_str("\r\n")
+                format_info_latencystats(ctrl, mut info)
+                let ce: u8 = if ctrl.cluster.enabled { 1u8 } else { 0u8 }
+                info.push_str("\r\n# Cluster\r\ncluster_enabled:$ce\r\n")
             } else if eq_letters(sec, "server") {
-                info.push_str("# Server\r\nredis_version:0.8.0\r\nx2b_version:0.8.0\r\nuptime_in_seconds:${stats.uptime_s}\r\n")
+                info.push_str("# Server\r\nredis_version:0.9.0\r\nx2b_version:0.9.0\r\nuptime_in_seconds:${stats.uptime_s}\r\n")
             } else if eq_letters(sec, "clients") {
                 info.push_str("# Clients\r\nconnected_clients:${stats.clients}\r\n")
             } else if eq_letters(sec, "memory") {
-                info.push_str("# Memory\r\nused_memory:${store.used_bytes}\r\nused_memory_allocated:${store_allocated_bytes(store)}\r\nmaxmemory:${store.max_memory}\r\nmaxmemory_policy:${eviction_policy_name(store.eviction)}\r\nevicted_keys:${store.evicted_keys}\r\n")
+                info.push_str("# Memory\r\nused_memory:${total_used}\r\nused_memory_allocated:${store_allocated_bytes(store)}\r\nmaxmemory:${store.max_memory}\r\nmaxmemory_policy:${eviction_policy_name(store.eviction)}\r\nevicted_keys:${store.evicted_keys}\r\n")
             } else if eq_letters(sec, "keyspace") {
                 info.push_str("# Keyspace\r\n")
                 info.push_bytes(ks)
             } else if eq_letters(sec, "persistence") {
-                info.push_str("# Persistence\r\naof_enabled:${aof_flag}\r\naof_current_size:${aof.file_bytes}\r\nrdb_bgsave_in_progress:${rdb_in_prog}\r\nrdb_last_save_time:${ctrl.last_save_sec}\r\nrdb_changes_since_last_save:${ctrl.dirty_changes}\r\n")
+                info.push_str("# Persistence\r\naof_enabled:${aof_flag}\r\naof_current_size:${aof.file_bytes}\r\naof_pending_bytes:${journal_pending_bytes(aof.journal)}\r\naof_last_write_status:${aof_status}\r\nrdb_bgsave_in_progress:${rdb_in_prog}\r\nrdb_last_save_time:${ctrl.last_save_sec}\r\nrdb_changes_since_last_save:${ctrl.dirty_changes}\r\n")
+            } else if eq_letters(sec, "stats") {
+                info.push_str("# Stats\r\nexpired_keys_active:${store.expired_keys_active}\r\nexpired_subkeys:${store.expired_subkeys}\r\nkeyspace_hits:${store.keyspace_hits}\r\nkeyspace_misses:${store.keyspace_misses}\r\n")
+            } else if eq_letters(sec, "replication") {
+                repl_format_info(ctrl.repl, mut info)
+            } else if eq_letters(sec, "keysizes") {
+                append_info_keysizes(store, now_ms, mut info)
+            } else if eq_letters(sec, "commandstats") {
+                format_info_commandstats(ctrl, mut info)
+            } else if eq_letters(sec, "latencystats") {
+                format_info_latencystats(ctrl, mut info)
+            } else if eq_letters(sec, "cluster") {
+                let ce: u8 = if ctrl.cluster.enabled { 1u8 } else { 0u8 }
+                info.push_str("# Cluster\r\ncluster_enabled:$ce\r\n")
+                if ctrl.cluster.enabled {
+                    cluster_format_info(ctrl.cluster, mut info)
+                }
             }
             bulk(mut out, info)
         },
@@ -2427,7 +2344,7 @@ priv fn cold_command(
                 if eq_letters(opt, "save") { want_save = true }
                 else if !eq_letters(opt, "nosave") { fail SyntaxError {} }
             }
-            if want_save && !ctrl.rdb_filename.is_empty() {
+            if want_save {
                 ctrl.rdb_save_pending = true
             }
             ctrl.shutdown_requested = true
@@ -2442,218 +2359,28 @@ priv fn cold_command(
             bulk(mut out, sec_str)
             bulk(mut out, usec_str)
         },
-        .Type => {
-            if count != 2 { return wrong_arity(mut out, "type") }
-            if lookup(mut store, arg(bytes, spans, 1), now_ms) is .Some(idx) {
-                out.push_str("+${value_kind_name(entry_kind(store, idx))}\r\n")
-            } else {
-                out.push_str("+none\r\n")
-            }
-        },
-        .Keys => {
-            if count != 2 { return wrong_arity(mut out, "keys") }
-            let pat = arg(bytes, spans, 1)
-            let items = std.bytes.Bytes.new()
-            let matched: u64 = 0
-            let encoded_len: u64 = 0
-            for i in 0..store_len(store) {
-                if !entry_is_expired(store, i, now_ms) && !(store.expiring_hashes > 0 && hash_all_fields_expired(store, i, now_ms)) {
-                    let key = entry_key(store, i)
-                    if glob_match(pat, key) {
-                        let klen = key.len()
-                        let key_resp_len = 1 + u64_digits(klen) + 2 + klen + 2
-                        if 32 + encoded_len + key_resp_len > ctrl.limits.reply_limit {
-                            out.push_str("-ERR reply exceeds limit\r\n")
-                            return
-                        }
-                        bulk(mut items, key)
-                        encoded_len += key_resp_len
-                        matched += 1
-                    }
-                }
-            }
-            out.push_str("*$matched\r\n")
-            out.push_bytes(items)
-        },
-        .Rename | .RenameNx => {
-            if count != 3 { return wrong_arity(mut out, cmd_name(cmd)) }
-            let key = arg(bytes, spans, 1)
-            let newkey = arg(bytes, spans, 2)
-            let nx = cmd is .RenameNx
-            if store.max_memory > 0 && !std.bytes.eq(key, newkey) && newkey.len() > key.len() {
-                if lookup(mut store, key, now_ms) is .Some(_) {
-                    let dst_opt = lookup(mut store, newkey, now_ms)
-                    if !(nx && dst_opt is .Some(_)) {
-                        let growth = newkey.len() - key.len()
-                        let dst_freed: u64 = match dst_opt {
-                            .Some(didx) => entry_bytes_in_store(store, didx),
-                            .None => 0,
-                        }
-                        if growth > dst_freed {
-                            ensure_memory(mut store, mut aof, growth - dst_freed, now_ms, true, key)?
-                        }
-                    }
-                }
-            }
-            match rename_key(mut store, key, newkey, nx, now_ms) {
-                .Missing => out.push_str("-ERR no such key\r\n"),
-                .SameKey => {
-                    if nx { number(mut out, 0) } else { out.push_str("+OK\r\n") }
-                },
-                .Exists => number(mut out, 0),
-                .Renamed => {
-                    aof_rename(mut aof, key, newkey)
-                    if nx { number(mut out, 1) } else { out.push_str("+OK\r\n") }
-                },
-            }
-        },
-        .IncrByFloat => {
-            if count != 3 { return wrong_arity(mut out, "incrbyfloat") }
-            let key = arg(bytes, spans, 1)
-            let inc = try { parse_redis_f64(arg(bytes, spans, 2))? } catch {
-                InvalidFloat {} => {
-                    out.push_str("-ERR value is not a valid float\r\n")
-                    return
-                },
-            }
-            if !std.f64.is_finite(inc) {
-                out.push_str("-ERR increment would produce NaN or Infinity\r\n")
-                return
-            }
-            let existing = lookup(mut store, key, now_ms)
-            let cur: f64 = match existing {
-                .Some(idx) => {
-                    if !entry_is_string(store, idx) { fail WrongType {} }
-                    let cur_val = if entry_is_int(store, idx) {
-                        entry_int(store, idx).to_f64()
-                    } else {
-                        try { parse_redis_f64(entry_bytes_val(store, idx))? } catch {
-                            InvalidFloat {} => {
-                                out.push_str("-ERR value is not a valid float\r\n")
-                                return
-                            },
-                        }
-                    }
-                    cur_val
-                },
-                .None => 0.0,
-            }
-            let next = cur + inc
-            if !std.f64.is_finite(next) {
-                out.push_str("-ERR increment would produce NaN or Infinity\r\n")
-                return
-            }
-            let normalized = if next == 0.0 { 0.0 } else { next }
-            let formatted = format_redis_f64(normalized)
-            let exp = match existing {
-                .Some(idx) => entry_expiry(store, idx),
-                .None => NO_EXPIRY,
-            }
-            if store.max_memory > 0 {
-                let delta = entry_growth_bytes(store, existing, key, formatted.len())
-                ensure_memory(mut store, mut aof, delta, now_ms, existing is .Some(_), key)?
-                existing = lookup(mut store, key, now_ms)
-            }
-            if existing is .Some(idx) {
-                update_entry(mut store, idx, formatted, exp, now_ms)
-            } else {
-                set(mut store, key, formatted, exp, now_ms)
-            }
-            if aof_enabled(aof) {
-                aof_put(mut aof, key, formatted, wall_expiry(exp, wall_offset_ms))
-            }
-            bulk(mut out, formatted)
-        },
-        .GetRange => {
-            if count != 4 { return wrong_arity(mut out, "getrange") }
-            let start_raw = integer(arg(bytes, spans, 2))?
-            let end_raw = integer(arg(bytes, spans, 3))?
-            let .Some(idx) = lookup(mut store, arg(bytes, spans, 1), now_ms) else {
-                out.push_str("$0\r\n\r\n")
-                return
-            }
-            if !entry_is_string(store, idx) { fail WrongType {} }
-            let tmp_int = std.bytes.Bytes.new()
-            let val: [u8] = if entry_is_int(store, idx) {
-                tmp_int.push_i64(entry_int(store, idx))
-                tmp_int
-            } else {
-                entry_bytes_val(store, idx)
-            }
-            let vlen = val.len().to_i64()
-            if vlen == 0 {
-                out.push_str("$0\r\n\r\n")
-                return
-            }
-            let s = if start_raw < 0 { vlen + start_raw } else { start_raw }
-            let e = if end_raw < 0 { vlen + end_raw } else { end_raw }
-            if s < 0 { s = 0 }
-            if e < 0 || s >= vlen || s > e {
-                out.push_str("$0\r\n\r\n")
-                return
-            }
-            if e >= vlen { e = vlen - 1 }
-            bulk(mut out, val[s.to_u64()..(e + 1).to_u64()])
-        },
-        .SetRange => {
-            if count != 4 { return wrong_arity(mut out, "setrange") }
-            let offset_raw = integer(arg(bytes, spans, 2))?
-            if offset_raw < 0 {
-                out.push_str("-ERR offset is out of range\r\n")
-                return
-            }
-            let offset = offset_raw.to_u64()
-            let val = arg(bytes, spans, 3)
-            if offset > ctrl.limits.bulk_limit || val.len() > ctrl.limits.bulk_limit - offset {
-                out.push_str("-ERR string exceeds maximum allowed size\r\n")
-                return
-            }
-            let key = arg(bytes, spans, 1)
-            let existing = lookup(mut store, key, now_ms)
-            if existing is .Some(idx) {
-                if !entry_is_string(store, idx) { fail WrongType {} }
-            }
-            if val.len() == 0 {
-                let cur_len: i64 = match existing {
-                    .Some(idx) => entry_value_len(store, idx).to_i64(),
-                    .None => 0,
-                }
-                number(mut out, cur_len)
-                return
-            }
-            let old_len: u64 = match existing {
-                .Some(idx) => entry_value_len(store, idx),
-                .None => 0,
-            }
-            let new_len: u64 = if offset + val.len() > old_len { offset + val.len() } else { old_len }
-            if store.max_memory > 0 {
-                let delta = entry_growth_bytes(store, existing, key, new_len)
-                ensure_memory(mut store, mut aof, delta, now_ms, existing is .Some(_), key)?
-                existing = lookup(mut store, key, now_ms)
-            }
-            match existing {
-                .Some(idx) => {
-                    let final_len = setrange_value(mut store, idx, offset, val, now_ms)
-                    if aof_enabled(aof) {
-                        aof_put(mut aof, key, entry_bytes_val(store, idx), wall_expiry(entry_expiry(store, idx), wall_offset_ms))
-                    }
-                    number(mut out, final_len.to_i64())
-                },
-                .None => {
-                    let buf: Vec<u8> = Vec.filled(new_len, 0u8)
-                    if val.len() > 0 {
-                        std.Vec.copy_from_slice(mut buf, offset, val, 0, val.len())
-                    }
-                    set(mut store, key, buf, NO_EXPIRY, now_ms)
-                    if aof_enabled(aof) {
-                        aof_put(mut aof, key, buf, NO_EXPIRY)
-                    }
-                    number(mut out, new_len.to_i64())
-                },
-            }
-        },
         .Watch => {
             if count < 2 { return wrong_arity(mut out, "watch") }
+            let new_cnt: u64 = 0
+            for i in 1..count {
+                let key = arg(bytes, spans, i)
+                let kh = watch_key_hash(store, key)
+                let already = for wk in session.watched {
+                    if wk.db == session.db && wk.key_hash == kh { break true }
+                } else { false }
+                let dup_in_cmd = if already { false } else {
+                    for j in 1..i {
+                        if watch_key_hash(store, arg(bytes, spans, j)) == kh { break true }
+                    } else { false }
+                }
+                if !already && !dup_in_cmd {
+                    new_cnt += 1
+                }
+            }
+            if session.watched.len() + new_cnt > WATCH_MAX_KEYS {
+                out.push_str("-ERR too many watched keys\r\n")
+                return
+            }
             for i in 1..count {
                 let key = arg(bytes, spans, i)
                 let kh = watch_key_hash(store, key)
@@ -2661,10 +2388,6 @@ priv fn cold_command(
                     if wk.db == session.db && wk.key_hash == kh { break true }
                 } else { false }
                 if !already {
-                    if session.watched.len() >= WATCH_MAX_KEYS {
-                        out.push_str("-ERR too many watched keys\r\n")
-                        return
-                    }
                     let _ = lookup(mut store, key, now_ms)
                     let db_bit = 1u16 << session.db.to_u16()
                     if (session.watched_dbs & db_bit) == 0u16 {
@@ -2769,7 +2492,6 @@ priv fn cold_command(
             defer aof_tx_commit(mut aof)
             let s0: u64 = 0
             session.in_exec = true
-            defer session.in_exec = false
             for ci in 0..ncmds {
                 let s1 = tx_ends[ci]
                 if !reply_overflow {
@@ -2785,6 +2507,8 @@ priv fn cold_command(
                 }
                 s0 = s1
             }
+            session.in_exec = false
+            drain_deferred_wakes(mut store, mut aof, mut pubsub, mut ctrl, 0u8, now_ms)
         },
         .Auth => {
             if count != 2 && count != 3 { return wrong_arity(mut out, "auth") }
@@ -2801,6 +2525,7 @@ priv fn cold_command(
                 session_refresh_plain(mut session)
                 out.push_str("+OK\r\n")
             } else {
+                acl_log_record(mut ctrl.acl, "auth", "toplevel", "auth", uname, stats.wall_us / 1000)
                 out.push_str("-WRONGPASS invalid username-password pair or user is disabled.\r\n")
             }
         },
@@ -2816,7 +2541,13 @@ priv fn cold_command(
             session.tracking_bcast = false
             session.tracking_optin = false
             session.tracking_optout = false
-            session.caching_next = false
+            session.caching_next = .Default
+            session.reply_mode = .On
+            session.no_evict = false
+            session.no_touch = false
+            session.asking = false
+            session.readonly = false
+            session.tx_slot = -1
             session_clear_tx(mut session)
             session_clear_watches_dbs(mut store, mut ctrl, mut session)
             pubsub_unsubscribe_all(mut pubsub, session.id)
@@ -2854,6 +2585,7 @@ priv fn cold_command(
                         .ZSet => "skiplist",
                         .Stream => "stream",
                         .VectorSet => "vectorset",
+                        .Array => "array",
                     }
                     bulk(mut out, enc)
                 } else {
@@ -2887,36 +2619,192 @@ priv fn cold_command(
                 out.push_str("-ERR unknown subcommand. Try OBJECT HELP.\r\n")
             }
         },
-        .Memory => {
-            if count < 2 { return wrong_arity(mut out, "memory") }
-            let sub = arg(bytes, spans, 1)
-            if eq_letters(sub, "usage") {
-                if count != 3 { return wrong_arity(mut out, "memory|usage") }
-                if lookup_no_touch(mut store, arg(bytes, spans, 2), now_ms) is .Some(idx) {
-                    number(mut out, entry_bytes_in_store(store, idx).to_i64())
-                } else {
-                    write_null(mut out, session.proto)
-                }
-            } else if short_label(sub) is .Some(raw_sub) {
-                out.push_str("-ERR unknown subcommand '$raw_sub'. Try MEMORY HELP.\r\n")
-            } else {
-                out.push_str("-ERR unknown subcommand. Try MEMORY HELP.\r\n")
-            }
+        .Memory => exec_memory_cmd(mut store, session, mut ctrl, bytes, spans, now_ms, mut out),
+        .Hotkeys => exec_hotkeys_cmd(mut ctrl.hotkeys, bytes, spans, now_ms, stats.wall_us, mut out)?,
+        .Debug => exec_debug_cmd(mut store, session, mut aof, mut ctrl, bytes, spans, now_ms, wall_offset_ms, mut out)?,
+        .Module => exec_module_cmd(bytes, spans, mut out),
+        .Cluster => exec_cluster_cmd(mut store, session, mut ctrl, bytes, spans, now_ms, mut out)?,
+        .Asking => {
+            if count != 1 { return wrong_arity(mut out, "asking") }
+            session.asking = true
+            out.push_str("+OK\r\n")
         },
-        .BlPop | .BrPop | .BlMove | .Blmpop | .BzPopMin | .BzPopMax | .Bzmpop => exec_blocking_cmd(mut store, mut session, mut aof, mut ctrl, cmd, bytes, spans, now_ms, session.in_exec, mut out)?,
-        .Xadd | .Xlen | .Xrange | .XrevRange | .Xread | .Xtrim | .Xdel | .Xinfo | .Xgroup | .XreadGroup | .Xack | .Xpending | .Xclaim | .XautoClaim | .XsetId => exec_stream_cmd(mut store, mut session, mut aof, mut ctrl, cmd, bytes, spans, now_ms, wall_offset_ms, session.in_exec, mut out)?,
+        .ReadOnly => {
+            if count != 1 { return wrong_arity(mut out, "readonly") }
+            session.readonly = true
+            out.push_str("+OK\r\n")
+        },
+        .ReadWrite => {
+            if count != 1 { return wrong_arity(mut out, "readwrite") }
+            session.readonly = false
+            out.push_str("+OK\r\n")
+        },
+        .RestoreAsking => exec_rdb_cmd(mut store, session, mut aof, mut ctrl, .Restore, bytes, spans, now_ms, wall_offset_ms, stats, mut out)?,
+        .BlPop | .BrPop | .BlMove | .Blmpop | .BzPopMin | .BzPopMax | .Bzmpop | .Bzmove => exec_blocking_cmd(mut store, mut session, mut aof, mut ctrl, cmd, bytes, spans, now_ms, session.in_exec, mut out)?,
+        .Xdelex | .Xackdel | .Xadd | .Xlen | .Xrange | .XrevRange | .Xread | .Xtrim | .Xdel | .Xinfo | .Xgroup | .XreadGroup | .Xack | .Xpending | .Xclaim | .XautoClaim | .XsetId => exec_stream_cmd(mut store, mut session, mut aof, mut ctrl, cmd, bytes, spans, now_ms, wall_offset_ms, session.in_exec, mut out)?,
         .Vadd | .Vsim | .Vrem | .Vcard | .Vdim | .Vemb | .Vinfo | .Vlinks | .VrandMember | .VgetAttr | .VsetAttr | .VisMember => exec_vset_cmd(mut store, session, mut aof, cmd, bytes, spans, now_ms, ctrl.limits, mut out)?,
         .Acl => exec_acl_cmd(session, mut ctrl, bytes, spans, stats, mut out)?,
+        .Latency => exec_latency_cmd(session, mut ctrl, bytes, spans, ctrl.limits.reply_limit, mut out),
+        .ArSet | .ArGet | .ArMset | .ArMget | .ArLen | .ArCount | .ArDel | .ArDelRange | .ArGetRange | .ArInsert | .ArLastItems | .ArScan | .ArSeek | .ArNext | .ArRing | .ArGrep | .ArInfo | .ArOp => exec_array_cmd(mut store, session, mut aof, cmd, bytes, spans, now_ms, ctrl.limits.reply_limit, mut out)?,
         .Dump | .Restore | .Save | .BgSave | .LastSave => exec_rdb_cmd(mut store, session, mut aof, mut ctrl, cmd, bytes, spans, now_ms, wall_offset_ms, stats, mut out)?,
+        .Backup => {
+            if spans.len() == 2 && eq_letters(arg(bytes, spans, 1), "start") && !aof_enabled(aof) {
+                out.push_str("-ERR incremental backup requires AOF\r\n")
+                return
+            }
+            exec_backup_cmd(session, mut ctrl, bytes, spans, now_ms, wall_offset_ms, mut out)?
+        },
+        .Replconf | .Psync | .Sync | .ReplicaOf | .Role | .Wait | .WaitAof | .Failover => exec_repl_cmd(mut store, mut session, aof, mut ctrl, cmd, bytes, spans, now_ms, mut out)?,
+        .Migrate => exec_migrate_cmd(mut store, mut session, mut ctrl, bytes, spans, now_ms, wall_offset_ms, mut out)?,
         .Eval | .EvalSha | .EvalRo | .EvalShaRo | .Script | .Function | .Fcall | .FcallRo => exec_script_cmd(mut store, session, mut aof, mut pubsub, mut ctrl, cmd, bytes, spans, now_ms, wall_offset_ms, stats, mut out)?,
         .GetBit | .SetBit | .BitCount | .BitPos | .BitOp | .BitField | .BitFieldRo => exec_bitmap_cmd(mut store, session, mut aof, cmd, bytes, spans, now_ms, wall_offset_ms, ctrl.limits, mut out)?,
-        .Pfadd | .Pfcount | .Pfmerge => exec_hll_cmd(mut store, mut aof, cmd, bytes, spans, now_ms, mut out)?,
+        .PfDebug | .PfSelftest | .Pfadd | .Pfcount | .Pfmerge => exec_hll_cmd(mut store, mut aof, cmd, bytes, spans, now_ms, mut out)?,
         .Geoadd | .Geopos | .Geodist | .Geohash | .Geosearch | .GeosearchStore | .GeoRadius | .GeoRadiusRo | .GeoRadiusByMember | .GeoRadiusByMemberRo => exec_geo_cmd(mut store, session, mut aof, cmd, bytes, spans, now_ms, ctrl.limits, mut out)?,
-        .Subscribe | .Unsubscribe | .Psubscribe | .Punsubscribe | .Ssubscribe | .Sunsubscribe | .Spublish | .Publish | .Pubsub => exec_pubsub_cmd(mut pubsub, mut session, cmd, bytes, spans, ctrl.limits, mut out),
-        .GetSet | .SetEx | .PsetEx | .DelEx | .MsetEx | .Lcs | .Sort | .SortRo | .Hstrlen | .HrandField | .HgetDel | .HgetEx | .HsetEx | .Hexpire | .Hpexpire | .HexpireAt | .HpexpireAt | .Httl | .Hpttl | .HexpireTime | .HpexpireTime | .Hpersist | .LpushX | .RpushX | .Linsert | .Lpos | .Lmpop | .Smove | .SinterCard | .SunionStore | .SinterStore | .SdiffStore | .Zmscore | .ZrandMember | .ZremRangeByRank | .ZremRangeByScore | .ZlexCount | .ZrangeByLex | .ZrevRangeByLex | .ZremRangeByLex | .Zmpop | .Zunion | .Zinter | .Zdiff | .ZinterCard | .ZunionStore | .ZinterStore | .ZdiffStore | .ZrangeStore => exec_extra_cmd(mut store, session, mut aof, cmd, bytes, spans, now_ms, wall_offset_ms, ctrl.limits, mut out)?,
-        _ => exec_collection_cmd(mut store, session, mut aof, cmd, bytes, spans, now_ms, wall_offset_ms, ctrl.limits, mut out)?,
+        .Subscribe | .Unsubscribe | .Psubscribe | .Punsubscribe | .Ssubscribe | .Sunsubscribe | .Spublish | .Publish | .Pubsub => {
+            if ctrl.cluster.enabled && (cmd is .Publish || cmd is .Spublish) && count == 3 {
+                ctrl.cluster.pending_publish.push(ClusterPubMsg {
+                    channel: arg(bytes, spans, 1).to_vec(),
+                    payload: arg(bytes, spans, 2).to_vec(),
+                    sharded: cmd is .Spublish,
+                })
+            }
+            exec_pubsub_cmd(mut pubsub, mut session, cmd, bytes, spans, ctrl.limits, mut out)
+        },
+        .GetDel | .GetEx | .Strlen | .Append | .MsetNx | .Mget | .Mset | .IncrBy | .DecrBy | .IncrByFloat | .GetRange | .SetRange | .GetSet | .SetEx | .PsetEx | .DelEx | .MsetEx | .Lcs | .Sort | .SortRo | .SetNx | .Increx => exec_string_cmd(mut store, session, mut aof, cmd, bytes, spans, now_ms, wall_offset_ms, ctrl.limits, mut out)?,
+        .Pttl | .Expire | .Pexpire | .ExpireAt | .PexpireAt | .ExpireTime | .PexpireTime | .Persist | .Scan | .Del | .Unlink | .Exists | .RandomKey | .Touch | .Copy | .Type | .Keys | .Rename | .RenameNx => exec_key_cmd(mut store, session, mut aof, mut ctrl, cmd, bytes, spans, now_ms, wall_offset_ms, ctrl.limits, mut out)?,
+        .Himport | .Hset | .Hmset | .HsetNx | .Hget | .Hdel | .Hexists | .Hlen | .Hmget | .HgetAll | .Hkeys | .Hvals | .HincrBy | .HincrByFloat | .Hscan | .Hstrlen | .HrandField | .HgetDel | .HgetEx | .HsetEx | .Hexpire | .Hpexpire | .HexpireAt | .HpexpireAt | .Httl | .Hpttl | .HexpireTime | .HpexpireTime | .Hpersist => exec_hash_cmd(mut store, session, mut aof, cmd, bytes, spans, now_ms, wall_offset_ms, ctrl.limits, mut out)?,
+        .Lpush | .Rpush | .Lpop | .Rpop | .Llen | .Lrange | .Lindex | .Lset | .Ltrim | .Lrem | .Lmove | .LpushX | .RpushX | .Linsert | .Lpos | .Lmpop | .LmoveM => exec_list_cmd(mut store, session, mut aof, cmd, bytes, spans, now_ms, wall_offset_ms, ctrl.limits, mut out)?,
+        .SunionCard | .Sadd | .Srem | .Sismember | .Smismember | .Scard | .Smembers | .Spop | .Srandmember | .Sunion | .Sinter | .Sdiff | .Sscan | .Smove | .SinterCard | .SunionStore | .SinterStore | .SdiffStore | .SaddEx | .Sexpire | .Spexpire | .SexpireAt | .SpexpireAt | .Sttl | .Spttl | .SexpireTime | .SpexpireTime | .Spersist => exec_set_cmd(mut store, session, mut aof, cmd, bytes, spans, now_ms, wall_offset_ms, ctrl.limits, mut out)?,
+        .Zadd | .Zrem | .Zscore | .Zcard | .Zcount | .Zrank | .Zrevrank | .Zrange | .Zrevrange | .ZrangeByScore | .ZincrBy | .ZpopMin | .ZpopMax | .Zscan | .Zmscore | .ZrandMember | .ZremRangeByRank | .ZremRangeByScore | .ZremRangeByLex | .ZlexCount | .ZrangeByLex | .ZrevRangeByLex | .Zmpop | .ZinterCard | .Zunion | .Zinter | .Zdiff | .ZunionStore | .ZinterStore | .ZdiffStore | .ZrangeStore | .Zmove | .ZmoveMember => exec_zset_cmd(mut store, session, mut aof, cmd, bytes, spans, now_ms, ctrl.limits, mut out)?,
+        _ => out.push_str("-ERR unknown command\r\n"),
     }
 }
+
+priv fn adjust_used_bytes(mut store: Store, old_cost: u64, new_cost: u64) {
+    if new_cost >= old_cost {
+        store.used_bytes += new_cost - old_cost
+    } else {
+        let drop = old_cost - new_cost
+        store.used_bytes = if store.used_bytes > drop { store.used_bytes - drop } else { 0 }
+    }
+}
+
+@inline
+priv fn bulk_resp_len(n: u64) -> u64 {
+    1 + u64_digits(n) + 2 + n + 2
+}
+
+@inline
+priv fn is_hash(k: ValueKind) -> bool {
+    k is .Hash || k is .HashPacked
+}
+
+
+@inline
+priv fn check_reply_limit(mut out: std.bytes.Bytes, out_start: u64, reply_limit: u64) -> bool {
+    if out.len() - out_start > reply_limit {
+        out.truncate(out_start)
+        out.push_str("-ERR reply exceeds limit\r\n")
+        return true
+    }
+    false
+}
+
+priv fn parse_cursor(bytes: [u8], spans: [Span], mut out: std.bytes.Bytes) -> Option<u64> {
+    let raw_cur = try { integer(arg(bytes, spans, 2))? } catch {
+        InvalidInteger {} => {
+            out.push_str("-ERR invalid cursor\r\n")
+            return .None
+        },
+    }
+    if raw_cur < 0 {
+        out.push_str("-ERR invalid cursor\r\n")
+        return .None
+    }
+    .Some(raw_cur.to_u64())
+}
+
+priv fn parse_pop_count(bytes: [u8], spans: [Span], idx: u64, mut out: std.bytes.Bytes) -> Option<u64> fails { InvalidInteger } {
+    let n = integer(arg(bytes, spans, idx))?
+    if n < 0 {
+        out.push_str("-ERR value is out of range, must be positive\r\n")
+        return .None
+    }
+    .Some(n.to_u64())
+}
+
+
+priv fn parse_zscore(bytes: [u8]) -> f64 fails { InvalidFloat } {
+    let v = parse_redis_f64(bytes)?
+    if std.f64.is_nan(v) { fail InvalidFloat {} }
+    v
+}
+
+priv fn trim_sci_zeros(s: str) -> str {
+    let b: [u8] = s
+    let exp_pos = for i in 0..b.len() {
+        if b[i] == 'e' || b[i] == 'E' { break i }
+    } else { return s.clone() }
+    let dot = for i in 0..exp_pos {
+        if b[i] == '.' { break true }
+    } else { false }
+    if !dot { return s.clone() }
+    let end = exp_pos
+    while end > 0 && b[end - 1] == '0' { end -= 1 }
+    if end > 0 && b[end - 1] == '.' { end -= 1 }
+    "${s[0..end]}${s[exp_pos..b.len()]}"
+}
+
+priv fn format_zscore(v: f64) -> str {
+    if std.f64.is_infinite(v) {
+        return if v < 0.0 { "-inf" } else { "inf" }
+    }
+    let cand = format_redis_f64(v)
+    let exact = try { parse_redis_f64(cand)? == v } catch { InvalidFloat {} => false }
+    if exact { return cand }
+    trim_sci_zeros(std.text.fmt_f64_sci(v, 16))
+}
+
+priv fn parse_list_dir(bytes: [u8]) -> Option<bool> {
+    if eq_letters(bytes, "left") { .Some(true) }
+    else if eq_letters(bytes, "right") { .Some(false) }
+    else { .None }
+}
+
+priv fn parse_scan_opts(bytes: [u8], spans: [Span], start: u64) -> (bool, u64, u64) fails { SyntaxError, InvalidInteger } {
+    let has_match = false
+    let pat_idx: u64 = 0
+    let scan_count: u64 = 10
+    let p = start
+    while p < spans.len() {
+        let opt = arg(bytes, spans, p)
+        if eq_letters(opt, "match") {
+            if p + 1 >= spans.len() { fail SyntaxError {} }
+            has_match = true
+            pat_idx = p + 1
+            p += 2
+        } else if eq_letters(opt, "count") {
+            if p + 1 >= spans.len() { fail SyntaxError {} }
+            let n = integer(arg(bytes, spans, p + 1))?
+            if n <= 0 { fail SyntaxError {} }
+            scan_count = if n > 1000 { 1000 } else { n.to_u64() }
+            p += 2
+        } else {
+            fail SyntaxError {}
+        }
+    }
+    (has_match, pat_idx, scan_count)
+}
+
+priv fn write_scan_reply(next_cur: u64, emitted: u64, items: std.bytes.Bytes, mut out: std.bytes.Bytes) {
+    out.push_str("*2\r\n")
+    bulk(mut out, "$next_cur")
+    out.push_str("*$emitted\r\n")
+    out.push_bytes(items)
+}
+
+// Collection command dispatcher
+
 
 @derive(Copy)
 priv struct InvalidFloat {}
@@ -3059,7 +2947,7 @@ priv fn glob_match(pat: [u8], text: [u8]) -> bool {
 }
 
 @cold
-priv fn hello(mut session: Session, ctrl: ServerControl, bytes: [u8], spans: [Span], mut out: std.bytes.Bytes) {
+priv fn hello(mut session: Session, mut ctrl: ServerControl, wall_us: i64, bytes: [u8], spans: [Span], mut out: std.bytes.Bytes) {
     let target_proto = session.proto
     if spans.len() >= 2 {
         let proto = try { integer(arg(bytes, spans, 1))? } catch {
@@ -3107,6 +2995,7 @@ priv fn hello(mut session: Session, ctrl: ServerControl, bytes: [u8], spans: [Sp
             let user = arg(bytes, spans, i + 1)
             let pass = arg(bytes, spans, i + 2)
             if !acl_verify_password(ctrl.acl, ctrl.requirepass, user, pass) {
+                acl_log_record(mut ctrl.acl, "auth", "toplevel", "hello", user, wall_us / 1000)
                 out.push_str("-WRONGPASS invalid username-password pair or user is disabled.\r\n")
                 return
             }
@@ -3138,9 +3027,13 @@ priv fn hello(mut session: Session, ctrl: ServerControl, bytes: [u8], spans: [Sp
     }
     let pnum: i64 = if session.proto is .Resp3 { 3 } else { 2 }
     write_map_header(mut out, 7, session.proto)
-    out.push_str("$6\r\nserver\r\n$3\r\nx2b\r\n$7\r\nversion\r\n$5\r\n0.8.0\r\n$5\r\nproto\r\n:$pnum\r\n$2\r\nid\r\n")
+    out.push_str("$6\r\nserver\r\n$3\r\nx2b\r\n$7\r\nversion\r\n$5\r\n0.9.0\r\n$5\r\nproto\r\n:$pnum\r\n$2\r\nid\r\n")
     number(mut out, session.id.to_i64())
-    out.push_str("$4\r\nmode\r\n$10\r\nstandalone\r\n$4\r\nrole\r\n$6\r\nmaster\r\n$7\r\nmodules\r\n*0\r\n")
+    if ctrl.cluster.enabled {
+        out.push_str("$4\r\nmode\r\n$7\r\ncluster\r\n$4\r\nrole\r\n$6\r\nmaster\r\n$7\r\nmodules\r\n*0\r\n")
+    } else {
+        out.push_str("$4\r\nmode\r\n$10\r\nstandalone\r\n$4\r\nrole\r\n$6\r\nmaster\r\n$7\r\nmodules\r\n*0\r\n")
+    }
 }
 
 @cold

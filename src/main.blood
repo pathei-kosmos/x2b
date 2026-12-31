@@ -1,5 +1,8 @@
 namespace x2b
 
+// CLI and environment configuration, startup recovery (AOF or RDB), and optional pure-Blood TLS 1.3 listener.
+// Defer order closes the TLS listener, background worker, AOF file, and plain listener cleanly on exit.
+
 priv const MAX_CLIENTS_CAP: u64 = 1048575
 
 struct Config {
@@ -20,6 +23,105 @@ struct Config {
     rdb_dir: str = ".",
     rdb_filename: str = "",
     rdb_save_rules: Vec<SaveRule> = [],
+    config_path: str = "",
+    aof_filename: str = "appendonly.aof",
+    appendonly_set: Option<bool> = .None,
+    acl_file: str = "",
+    notify_flags: u32 = 0u32,
+    slowlog_threshold_us: i64 = 10000,
+    slowlog_max_len: u64 = 128,
+    binds: Vec<str> = [],
+    protected_mode: bool = true,
+    latency_threshold_ms: i64 = 0,
+    unixsocket: str = "",
+    unixsocketperm: u32 = 0o700u32,
+    cluster_boot: ClusterState = ClusterState {},
+    backup_dirname: str = "backups",
+    backup_sealed_ttl_s: i64 = 0,
+    cluster_enabled: bool = false,
+    cluster_port: u16 = 0u16,
+    cluster_config_file: str = "nodes.conf",
+    cluster_node_timeout_ms: i64 = 15000,
+    cluster_require_full_coverage: bool = true,
+    cluster_allow_reads_when_down: bool = false,
+    cluster_bus_protected_mode: bool = true,
+    tls_cluster: bool = false,
+    cluster_migration_barrier: u64 = 1,
+    cluster_allow_replica_migration: bool = true,
+    cluster_slot_stats_enabled: bool = true,
+}
+
+struct BootOpts {
+    config_path: str = "",
+    aof_path: str = "",
+    aof_filename: str = "appendonly.aof",
+    acl_file: str = "",
+    notify_flags: u32 = 0u32,
+    slowlog_threshold_us: i64 = 10000,
+    slowlog_max_len: u64 = 128,
+    acl_loaded: Option<AclState> = .None,
+    protected_mode: bool = true,
+    has_non_loopback_bind: bool = false,
+    latency_threshold_ms: i64 = 0,
+    extra_listeners: Vec<i32> = [],
+    extra_addrs: Vec<str> = [],
+    primary_addr: str = "127.0.0.1:6380",
+    tls_addr: str = "",
+    bind_host: str = "127.0.0.1",
+    listen_port: u16 = 6380u16,
+    extra_binds: Vec<str> = [],
+    tls_port: u16 = 0u16,
+    tls_cert_file: str = "",
+    tls_key_file: str = "",
+    unixsocket: str = "",
+    unixsocketperm: u32 = 0o700u32,
+    cluster_boot: ClusterState = ClusterState {},
+    backup_dirname: str = "backups",
+    backup_sealed_ttl_s: i64 = 0,
+}
+
+priv fn parse_octal_mode(raw: str) -> Option<u32> {
+    if raw.is_empty() { return .None }
+    let v: u32 = 0u32
+    let bs: [u8] = raw
+    for ch in bs {
+        if ch < '0' || ch > '7' { return .None }
+        v = (v << 3) | (ch - '0').to_u32()
+        if v > 0o777u32 { return .None }
+    }
+    .Some(v)
+}
+
+priv fn push_unique_bind(mut list: Vec<str>, host: str) {
+    let norm = if host == "localhost" { "127.0.0.1" } else { host }
+    for existing in list {
+        if existing == norm { return }
+    }
+    list.push(norm.clone())
+}
+
+priv fn is_loopback_addr_str(addr: str) -> bool {
+    let (host, _) = split_addr_host_port(addr)
+    let h = if host == "localhost" { "127.0.0.1" } else { host }
+    if h == "::1" || h == "[::1]" || h == "127.0.0.1" { return true }
+    h.starts_with("127.")
+}
+
+priv fn format_bind_addr(host: str, port_s: str) -> str {
+    let h = if host == "localhost" { "127.0.0.1" } else { host }
+    if h.contains(":") && !h.starts_with("[") {
+        "[${h}]:${port_s}"
+    } else {
+        "${h}:${port_s}"
+    }
+}
+
+priv fn close_raw_listeners(fds: [i32]) needs { std.sys.Net } {
+    for raw in fds {
+        if raw >= 0 {
+            std.sys.Net.close_quiet(std.os.from_raw(raw))
+        }
+    }
 }
 
 enum ConfigAction {
@@ -32,7 +134,277 @@ struct ConfigError {
 }
 
 priv fn help_text() -> str {
-    "x2b 0.8.0 - standalone RESP2/RESP3 key-value server\n\nUsage: x2b [OPTIONS]\n\nOptions:\n  --host <ip|localhost>      Bind host (overrides X2B_ADDR)\n  --port <port>              Bind port (overrides X2B_ADDR)\n  --addr <ip:port>           Listen address (default 127.0.0.1:6380)\n  --tls-port <port>          Enable pure-Blood TLS 1.3 listener on port\n  --tls-cert-file <path>     PEM certificate chain for TLS listener\n  --tls-key-file <path>      PEM private key for TLS listener\n  --dir <path>               Directory for RDB snapshots (default .)\n  --dbfilename <name>        RDB snapshot filename (empty disables auto-save)\n  --save '<secs> <changes>'  RDB save rule (repeatable, empty clears)\n  --aof <path>               Enable binary AOF persistence at path\n  --aof-sync <policy>        always, everysec, or no (default everysec)\n  --aof-auto-compact <bytes> Auto-compaction threshold (0 disables)\n  --maxmemory <size>         Memory limit (bytes or K/M/G suffix)\n  --eviction <policy>        noeviction, allkeys-lru, volatile-lru, allkeys-lfu, volatile-lfu, allkeys-random, volatile-random, or volatile-ttl\n  --maxmemory-policy <pol>   Alias for --eviction\n  --maxclients <n>           Maximum concurrent clients (default 1024)\n  --max-args <n>             Maximum arguments per command (default 1024)\n  --max-bulk-size <size>     Maximum bulk string size (default 1M)\n  --max-req-size <size>      Maximum request/reply/tx buffer size (default 4M)\n  --pubsub-buffer <size>     Maximum Pub/Sub subscriber buffer (default 512K)\n  --timeout <seconds>        Close idle non-subscribed clients (0 disables)\n  --requirepass <password>   Require AUTH password (overrides X2B_PASSWORD)\n  --poll                     Force std.sys.Poll instead of io_uring\n  -V, --version              Print version and exit\n  -h, --help                 Print this help and exit\n\nEnvironment variables:\n  X2B_ADDR, X2B_TLS_PORT, X2B_TLS_CERT_FILE, X2B_TLS_KEY_FILE,\n  X2B_DIR, X2B_DBFILENAME, X2B_SAVE,\n  X2B_MAX_CLIENTS, X2B_AOF, X2B_AOF_SYNC, X2B_AOF_AUTO_COMPACT,\n  X2B_MAX_MEMORY, X2B_EVICTION, X2B_PASSWORD, X2B_MAX_ARGS,\n  X2B_MAX_BULK_SIZE, X2B_MAX_REQ_SIZE, X2B_PUBSUB_BUFFER, X2B_TIMEOUT\n"
+    "x2b 0.9.0 - RESP2/RESP3 key-value server\n\nUsage: x2b [config.conf] [OPTIONS]\n\nOptions:\n  --host <ip|localhost>      Bind host (overrides X2B_ADDR)\n  --port <port>              Bind port (overrides X2B_ADDR)\n  --addr <ip:port>           Listen address (default 127.0.0.1:6380)\n  --bind <ip>                Additional bind address (repeatable)\n  --protected-mode <yes|no>  Refuse non-auth commands on non-loopback binds (default yes)\n  --unixsocket <path>        Unix domain socket path\n  --unixsocketperm <octal>   Unix socket permissions (default 0700)\n  --tls-port <port>          Enable pure-Blood TLS 1.3 listener on port\n  --tls-cert-file <path>     PEM certificate chain for TLS listener\n  --tls-key-file <path>      PEM private key for TLS listener\n  --dir <path>               Directory for RDB snapshots (default .)\n  --dbfilename <name>        RDB snapshot filename (empty disables auto-save)\n  --save '<secs> <changes>'  RDB save rule (repeatable, empty clears)\n  --aof <path>               Enable binary AOF persistence at path\n  --aof-sync <policy>        always, everysec, or no (default everysec)\n  --aof-auto-compact <bytes> Auto-compaction threshold (0 disables)\n  --aclfile <path>           Load and save ACL rules at path\n  --maxmemory <size>         Memory limit (bytes or K/M/G suffix)\n  --eviction <policy>        noeviction, allkeys-lru, volatile-lru, allkeys-lfu, volatile-lfu, allkeys-random, volatile-random, or volatile-ttl\n  --maxmemory-policy <pol>   Alias for --eviction\n  --maxclients <n>           Maximum concurrent clients (default 1024)\n  --max-args <n>             Maximum arguments per command (default 1024)\n  --max-bulk-size <size>     Maximum bulk string size (default 1M)\n  --max-req-size <size>      Maximum request/reply/tx buffer size (default 4M)\n  --pubsub-buffer <size>     Maximum Pub/Sub subscriber buffer (default 512K)\n  --timeout <seconds>        Close idle non-subscribed clients (0 disables)\n  --requirepass <password>   Require AUTH password (overrides X2B_PASSWORD)\n  --poll                     Force std.sys.Poll instead of io_uring\n  -V, --version              Print version and exit\n  -h, --help                 Print this help and exit\n\nEnvironment variables:\n  X2B_ADDR, X2B_BIND, X2B_PROTECTED_MODE, X2B_UNIXSOCKET, X2B_UNIXSOCKETPERM,\n  X2B_TLS_PORT, X2B_TLS_CERT_FILE, X2B_TLS_KEY_FILE,\n  X2B_DIR, X2B_DBFILENAME, X2B_SAVE, X2B_ACLFILE,\n  X2B_MAX_CLIENTS, X2B_AOF, X2B_AOF_SYNC, X2B_AOF_AUTO_COMPACT,\n  X2B_MAX_MEMORY, X2B_EVICTION, X2B_PASSWORD, X2B_MAX_ARGS,\n  X2B_MAX_BULK_SIZE, X2B_MAX_REQ_SIZE, X2B_PUBSUB_BUFFER, X2B_TIMEOUT\n"
+}
+
+priv fn parse_conf_tokens(line: [u8]) -> Vec<str> fails { ConfigError } {
+    let out: Vec<str> = []
+    let p: u64 = 0
+    while p < line.len() {
+        while p < line.len() && (line[p] == ' ' || line[p] == '\t' || line[p] == '\r') { p += 1 }
+        if p >= line.len() || line[p] == '#' { break }
+        let buf = std.bytes.Bytes.new()
+        let q = line[p]
+        if q == '"' || q == '\'' {
+            p += 1
+            let closed = false
+            while p < line.len() {
+                let c = line[p]
+                if c == q {
+                    p += 1
+                    closed = true
+                    break
+                }
+                if c == '\\' && q == '"' && p + 1 < line.len() {
+                    let esc = line[p + 1]
+                    if esc == 'n' { buf.push_byte('\n') }
+                    else if esc == 'r' { buf.push_byte('\r') }
+                    else if esc == 't' { buf.push_byte('\t') }
+                    else { buf.push_byte(esc) }
+                    p += 2
+                } else {
+                    buf.push_byte(c)
+                    p += 1
+                }
+            }
+            if !closed { fail ConfigError { message: "Unterminated quote in config file." } }
+        } else {
+            while p < line.len() && line[p] != ' ' && line[p] != '\t' && line[p] != '\r' {
+                buf.push_byte(line[p])
+                p += 1
+            }
+        }
+        let s = try { buf.to_str()?.clone() } catch { std.Malformed { .. } => fail ConfigError { message: "Invalid UTF-8 in config file." } }
+        out.push(move s)
+    }
+    out
+}
+
+priv fn split_addr_host_port(addr: str) -> (str, str) {
+    let b: [u8] = addr
+    let colon: Option<u64> = .None
+    let pos = b.len()
+    while pos > 0 {
+        pos -= 1
+        if b[pos] == ':' { colon = .Some(pos); break }
+    }
+    match colon {
+        .Some(c) => (addr[0..c].clone(), addr[c + 1..addr.len()].clone()),
+        .None => ("127.0.0.1", "6380"),
+    }
+}
+
+priv fn parse_conf_text(text: str, mut cfg: Config) fails { ConfigError } {
+    let tb: [u8] = text
+    let lp: u64 = 0
+    while lp < tb.len() {
+        let le = lp
+        while le < tb.len() && tb[le] != '\n' { le += 1 }
+        let toks = parse_conf_tokens(tb[lp..le])?
+        lp = if le < tb.len() { le + 1 } else { le }
+        if toks.is_empty() { continue }
+        let key = toks[0]
+        if key == "bind" && toks.len() >= 2 {
+            let (_, port) = split_addr_host_port(cfg.addr)
+            cfg.binds.clear()
+            for bi in 1..toks.len() {
+                let h = if toks[bi] == "localhost" { "127.0.0.1" } else { toks[bi] }
+                cfg.binds.push(h.clone())
+            }
+            cfg.addr = format_bind_addr(cfg.binds[0], port)
+        } else if key == "protected-mode" && toks.len() == 2 {
+            if toks[1] == "yes" { cfg.protected_mode = true }
+            else if toks[1] == "no" { cfg.protected_mode = false }
+            else { fail ConfigError { message: "Invalid config protected-mode '${toks[1]}'." } }
+        } else if key == "latency-monitor-threshold" && toks.len() == 2 {
+            let n = try { std.num.parse_i64(toks[1])? } catch {
+                std.Malformed { .. } => fail ConfigError { message: "Invalid config latency-monitor-threshold '${toks[1]}'." },
+                std.Overflow {} => fail ConfigError { message: "Invalid config latency-monitor-threshold '${toks[1]}'." },
+            }
+            if n < 0 { fail ConfigError { message: "Invalid config latency-monitor-threshold '${toks[1]}'." } }
+            cfg.latency_threshold_ms = n
+        } else if key == "port" && toks.len() == 2 {
+            let p = try { std.num.parse_u16(toks[1])? } catch {
+                std.Malformed { .. } => fail ConfigError { message: "Invalid config port '${toks[1]}'." },
+                std.Overflow {} => fail ConfigError { message: "Invalid config port '${toks[1]}'." },
+            }
+            if p == 0u16 { fail ConfigError { message: "Invalid config port '${toks[1]}'." } }
+            let (host, _) = split_addr_host_port(cfg.addr)
+            cfg.addr = "${host}:$p"
+        } else if key == "tls-port" && toks.len() == 2 {
+            let p = try { std.num.parse_u16(toks[1])? } catch {
+                std.Malformed { .. } => fail ConfigError { message: "Invalid config tls-port '${toks[1]}'." },
+                std.Overflow {} => fail ConfigError { message: "Invalid config tls-port '${toks[1]}'." },
+            }
+            cfg.tls_port = p
+        } else if key == "tls-cert-file" && toks.len() == 2 {
+            cfg.tls_cert_file = toks[1].clone()
+        } else if key == "tls-key-file" && toks.len() == 2 {
+            cfg.tls_key_file = toks[1].clone()
+        } else if key == "dir" && toks.len() == 2 {
+            cfg.rdb_dir = toks[1].clone()
+        } else if key == "dbfilename" && toks.len() == 2 {
+            if !rdb_valid_filename(toks[1]) { fail ConfigError { message: "Invalid config dbfilename '${toks[1]}'." } }
+            cfg.rdb_filename = toks[1].clone()
+        } else if key == "save" {
+            if toks.len() == 2 && toks[1].is_empty() {
+                cfg.rdb_save_rules.clear()
+            } else if toks.len() == 3 {
+                let .Some(parsed) = rdb_parse_save_rules("${toks[1]} ${toks[2]}") else {
+                    fail ConfigError { message: "Invalid config save rule." }
+                }
+                for r in parsed { cfg.rdb_save_rules.push(r) }
+            } else {
+                fail ConfigError { message: "Invalid config save directive." }
+            }
+        } else if key == "appendonly" && toks.len() == 2 {
+            if toks[1] == "yes" { cfg.appendonly_set = .Some(true) }
+            else if toks[1] == "no" { cfg.appendonly_set = .Some(false) }
+            else { fail ConfigError { message: "Invalid config appendonly '${toks[1]}'." } }
+        } else if key == "appendfilename" && toks.len() == 2 {
+            if toks[1].is_empty() || !rdb_valid_filename(toks[1]) { fail ConfigError { message: "Invalid config appendfilename '${toks[1]}'." } }
+            cfg.aof_filename = toks[1].clone()
+        } else if key == "appendfsync" && toks.len() == 2 {
+            let .Some(sp) = parse_sync_policy(toks[1]) else { fail ConfigError { message: "Invalid config appendfsync '${toks[1]}'." } }
+            cfg.aof_sync = sp
+        } else if key == "auto-aof-rewrite-min-size" && toks.len() == 2 {
+            cfg.aof_auto_compact = try { parse_memory_bytes(toks[1])? } catch {
+                std.Malformed { .. } => fail ConfigError { message: "Invalid config auto-aof-rewrite-min-size '${toks[1]}'." },
+                std.Overflow {} => fail ConfigError { message: "Invalid config auto-aof-rewrite-min-size '${toks[1]}'." },
+            }
+        } else if key == "maxmemory" && toks.len() == 2 {
+            cfg.max_memory = try { parse_memory_bytes(toks[1])? } catch {
+                std.Malformed { .. } => fail ConfigError { message: "Invalid config maxmemory '${toks[1]}'." },
+                std.Overflow {} => fail ConfigError { message: "Invalid config maxmemory '${toks[1]}'." },
+            }
+        } else if key == "maxmemory-policy" && toks.len() == 2 {
+            let .Some(pol) = parse_eviction_policy(toks[1]) else { fail ConfigError { message: "Invalid config maxmemory-policy '${toks[1]}'." } }
+            cfg.eviction = pol
+        } else if key == "maxclients" && toks.len() == 2 {
+            let n = try { std.num.parse_u64(toks[1])? } catch {
+                std.Malformed { .. } => fail ConfigError { message: "Invalid config maxclients '${toks[1]}'." },
+                std.Overflow {} => fail ConfigError { message: "Invalid config maxclients '${toks[1]}'." },
+            }
+            if n < 1 || n > MAX_CLIENTS_CAP { fail ConfigError { message: "Invalid config maxclients '${toks[1]}'." } }
+            cfg.max_clients = n
+        } else if key == "requirepass" && toks.len() == 2 {
+            cfg.password = toks[1].clone()
+        } else if key == "aclfile" && toks.len() == 2 {
+            cfg.acl_file = toks[1].clone()
+        } else if key == "timeout" && toks.len() == 2 {
+            let n = try { std.num.parse_u64(toks[1])? } catch {
+                std.Malformed { .. } => fail ConfigError { message: "Invalid config timeout '${toks[1]}'." },
+                std.Overflow {} => fail ConfigError { message: "Invalid config timeout '${toks[1]}'." },
+            }
+            if n > 86400 { fail ConfigError { message: "Invalid config timeout '${toks[1]}'." } }
+            cfg.idle_timeout_ms = (n * 1000).to_i64()
+        } else if key == "slowlog-log-slower-than" && toks.len() == 2 {
+            cfg.slowlog_threshold_us = try { std.num.parse_i64(toks[1])? } catch {
+                std.Malformed { .. } => fail ConfigError { message: "Invalid config slowlog-log-slower-than '${toks[1]}'." },
+                std.Overflow {} => fail ConfigError { message: "Invalid config slowlog-log-slower-than '${toks[1]}'." },
+            }
+        } else if key == "slowlog-max-len" && toks.len() == 2 {
+            let n = try { std.num.parse_u64(toks[1])? } catch {
+                std.Malformed { .. } => fail ConfigError { message: "Invalid config slowlog-max-len '${toks[1]}'." },
+                std.Overflow {} => fail ConfigError { message: "Invalid config slowlog-max-len '${toks[1]}'." },
+            }
+            if n > 4096 { fail ConfigError { message: "Invalid config slowlog-max-len '${toks[1]}'." } }
+            cfg.slowlog_max_len = n
+        } else if key == "notify-keyspace-events" && toks.len() == 2 {
+            let .Some(nf) = parse_notify_flags(toks[1]) else {
+                fail ConfigError { message: "Invalid config notify-keyspace-events '${toks[1]}'." }
+            }
+            cfg.notify_flags = nf
+        } else if key == "proto-max-bulk-len" && toks.len() == 2 {
+            let n = try { parse_memory_bytes(toks[1])? } catch {
+                std.Malformed { .. } => fail ConfigError { message: "Invalid config proto-max-bulk-len '${toks[1]}'." },
+                std.Overflow {} => fail ConfigError { message: "Invalid config proto-max-bulk-len '${toks[1]}'." },
+            }
+            if n < 1024 || n > MAX_BULK_CAP { fail ConfigError { message: "Invalid config proto-max-bulk-len '${toks[1]}'." } }
+            cfg.limits.bulk_limit = n
+        } else if key == "unixsocket" && toks.len() == 2 {
+            cfg.unixsocket = toks[1].clone()
+        } else if key == "unixsocketperm" && toks.len() == 2 {
+            let .Some(m) = parse_octal_mode(toks[1]) else {
+                fail ConfigError { message: "Invalid config unixsocketperm '${toks[1]}'." }
+            }
+            cfg.unixsocketperm = m
+        } else if key == "backupdirname" && toks.len() == 2 {
+            cfg.backup_dirname = toks[1].clone()
+        } else if key == "backup-sealed-ttl" && toks.len() == 2 {
+            let n = try { std.num.parse_i64(toks[1])? } catch {
+                std.Malformed { .. } => fail ConfigError { message: "Invalid config backup-sealed-ttl '${toks[1]}'." },
+                std.Overflow {} => fail ConfigError { message: "Invalid config backup-sealed-ttl '${toks[1]}'." },
+            }
+            if n < 0 { fail ConfigError { message: "Invalid config backup-sealed-ttl '${toks[1]}'." } }
+            cfg.backup_sealed_ttl_s = n
+        } else if key == "cluster-enabled" && toks.len() == 2 {
+            if toks[1] == "yes" { cfg.cluster_enabled = true }
+            else if toks[1] == "no" { cfg.cluster_enabled = false }
+            else { fail ConfigError { message: "Invalid config cluster-enabled '${toks[1]}'." } }
+        } else if key == "cluster-port" && toks.len() == 2 {
+            let p = try { std.num.parse_u16(toks[1])? } catch {
+                std.Malformed { .. } => fail ConfigError { message: "Invalid config cluster-port '${toks[1]}'." },
+                std.Overflow {} => fail ConfigError { message: "Invalid config cluster-port '${toks[1]}'." },
+            }
+            cfg.cluster_port = p
+        } else if key == "cluster-config-file" && toks.len() == 2 {
+            cfg.cluster_config_file = toks[1].clone()
+        } else if key == "cluster-node-timeout" && toks.len() == 2 {
+            let n = try { std.num.parse_i64(toks[1])? } catch {
+                std.Malformed { .. } => fail ConfigError { message: "Invalid config cluster-node-timeout '${toks[1]}'." },
+                std.Overflow {} => fail ConfigError { message: "Invalid config cluster-node-timeout '${toks[1]}'." },
+            }
+            if n < 100 { fail ConfigError { message: "Invalid config cluster-node-timeout '${toks[1]}'." } }
+            cfg.cluster_node_timeout_ms = n
+        } else if key == "cluster-require-full-coverage" && toks.len() == 2 {
+            if toks[1] == "yes" { cfg.cluster_require_full_coverage = true }
+            else if toks[1] == "no" { cfg.cluster_require_full_coverage = false }
+            else { fail ConfigError { message: "Invalid config cluster-require-full-coverage '${toks[1]}'." } }
+        } else if key == "cluster-allow-reads-when-down" && toks.len() == 2 {
+            if toks[1] == "yes" { cfg.cluster_allow_reads_when_down = true }
+            else if toks[1] == "no" { cfg.cluster_allow_reads_when_down = false }
+            else { fail ConfigError { message: "Invalid config cluster-allow-reads-when-down '${toks[1]}'." } }
+        } else if key == "cluster-bus-port-protected-mode" && toks.len() == 2 {
+            if toks[1] == "yes" { cfg.cluster_bus_protected_mode = true }
+            else if toks[1] == "no" { cfg.cluster_bus_protected_mode = false }
+            else { fail ConfigError { message: "Invalid config cluster-bus-port-protected-mode '${toks[1]}'." } }
+        } else if (key == "tls-cluster" || key == "cluster-tls") && toks.len() == 2 {
+            if toks[1] == "yes" { cfg.tls_cluster = true }
+            else if toks[1] == "no" { cfg.tls_cluster = false }
+            else { fail ConfigError { message: "Invalid config tls-cluster '${toks[1]}'." } }
+        } else if key == "cluster-migration-barrier" && toks.len() == 2 {
+            let n = try { std.num.parse_u64(toks[1])? } catch {
+                std.Malformed { .. } => fail ConfigError { message: "Invalid config cluster-migration-barrier '${toks[1]}'." },
+                std.Overflow {} => fail ConfigError { message: "Invalid config cluster-migration-barrier '${toks[1]}'." },
+            }
+            cfg.cluster_migration_barrier = n
+        } else if key == "cluster-allow-replica-migration" && toks.len() == 2 {
+            if toks[1] == "yes" { cfg.cluster_allow_replica_migration = true }
+            else if toks[1] == "no" { cfg.cluster_allow_replica_migration = false }
+            else { fail ConfigError { message: "Invalid config cluster-allow-replica-migration '${toks[1]}'." } }
+        } else if key == "cluster-slot-stats-enabled" && toks.len() == 2 {
+            if toks[1] == "yes" { cfg.cluster_slot_stats_enabled = true }
+            else if toks[1] == "no" { cfg.cluster_slot_stats_enabled = false }
+            else { fail ConfigError { message: "Invalid config cluster-slot-stats-enabled '${toks[1]}'." } }
+        } else {
+            fail ConfigError { message: "Unknown or invalid config directive '$key'." }
+        }
+    }
+    if cfg.appendonly_set is .Some(true) && cfg.aof_path.is_empty() {
+        cfg.aof_path = rdb_join_path(cfg.rdb_dir, cfg.aof_filename)
+    } else if cfg.appendonly_set is .Some(false) {
+        cfg.aof_path = ""
+    }
+}
+
+priv fn parse_conf_file(path: str, mut cfg: Config) needs { std.sys.Fs } fails { ConfigError } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => fail ConfigError { message: "Cannot read config file '$path': ${kind.message()}." },
+        std.Malformed { .. } => fail ConfigError { message: "Invalid UTF-8 in config file '$path'." },
+    }
+    cfg.config_path = path.clone()
+    parse_conf_text(text, mut cfg)?
 }
 
 priv fn parse_config_from_base(move base: Config, args: [str]) -> ConfigAction fails { ConfigError } {
@@ -43,7 +415,7 @@ priv fn parse_config_from_base(move base: Config, args: [str]) -> ConfigAction f
     while i < args.len() {
         let flag = args[i]
         if flag == "-V" || flag == "--version" {
-            return .PrintAndExit("x2b 0.8.0")
+            return .PrintAndExit("x2b 0.9.0")
         } else if flag == "-h" || flag == "--help" {
             return .PrintAndExit(help_text())
         } else if flag == "--poll" {
@@ -107,6 +479,32 @@ priv fn parse_config_from_base(move base: Config, args: [str]) -> ConfigAction f
         } else if flag == "--requirepass" {
             if i + 1 >= args.len() { fail ConfigError { message: "Missing value for --requirepass." } }
             cfg.password = args[i + 1].clone()
+            i += 2
+        } else if flag == "--aclfile" {
+            if i + 1 >= args.len() { fail ConfigError { message: "Missing value for --aclfile." } }
+            cfg.acl_file = args[i + 1].clone()
+            i += 2
+        } else if flag == "--bind" {
+            if i + 1 >= args.len() { fail ConfigError { message: "Missing value for --bind." } }
+            let raw = args[i + 1]
+            let rb: [u8] = raw
+            let p: u64 = 0
+            while p < rb.len() {
+                while p < rb.len() && (rb[p] == ' ' || rb[p] == '\t') { p += 1 }
+                let s = p
+                while p < rb.len() && rb[p] != ' ' && rb[p] != '\t' { p += 1 }
+                if p > s {
+                    let h = raw[s..p].clone()
+                    cfg.binds.push(if h == "localhost" { "127.0.0.1" } else { h })
+                }
+            }
+            i += 2
+        } else if flag == "--protected-mode" {
+            if i + 1 >= args.len() { fail ConfigError { message: "Missing value for --protected-mode." } }
+            let raw = args[i + 1]
+            if raw == "yes" { cfg.protected_mode = true }
+            else if raw == "no" { cfg.protected_mode = false }
+            else { fail ConfigError { message: "Invalid --protected-mode '$raw'. Use yes or no." } }
             i += 2
         } else if flag == "--tls-port" {
             if i + 1 >= args.len() { fail ConfigError { message: "Missing value for --tls-port." } }
@@ -212,6 +610,17 @@ priv fn parse_config_from_base(move base: Config, args: [str]) -> ConfigAction f
             if n > 86400 { fail ConfigError { message: "Invalid --timeout '$raw'. Use 0..86400." } }
             cfg.idle_timeout_ms = (n * 1000).to_i64()
             i += 2
+        } else if flag == "--unixsocket" {
+            if i + 1 >= args.len() { fail ConfigError { message: "Missing value for --unixsocket." } }
+            cfg.unixsocket = args[i + 1].clone()
+            i += 2
+        } else if flag == "--unixsocketperm" {
+            if i + 1 >= args.len() { fail ConfigError { message: "Missing value for --unixsocketperm." } }
+            let .Some(m) = parse_octal_mode(args[i + 1]) else {
+                fail ConfigError { message: "Invalid --unixsocketperm '${args[i + 1]}'." }
+            }
+            cfg.unixsocketperm = m
+            i += 2
         } else {
             fail ConfigError { message: "Unknown option '$flag'. Run with --help for usage." }
         }
@@ -258,8 +667,16 @@ priv fn parse_config_from_base(move base: Config, args: [str]) -> ConfigAction f
     .Run(move cfg)
 }
 
-priv fn parse_config(args: [str]) -> ConfigAction needs { std.sys.Env } fails { ConfigError } {
+priv fn parse_config(args: [str]) -> ConfigAction needs { std.sys.Env, std.sys.Fs } fails { ConfigError } {
     let base = Config {}
+    let cli_args: [str] = args
+    if !args.is_empty() && !args[0].is_empty() {
+        let fb: [u8] = args[0]
+        if fb[0] != '-' {
+            parse_conf_file(args[0], mut base)?
+            cli_args = args[1..args.len()]
+        }
+    }
     if std.sys.Env.var_non_empty("X2B_ADDR") is .Some(raw) {
         base.addr = raw
     }
@@ -301,6 +718,27 @@ priv fn parse_config(args: [str]) -> ConfigAction needs { std.sys.Env } fails { 
     if std.sys.Env.var_non_empty("X2B_PASSWORD") is .Some(pw) {
         base.password = pw
     }
+    if std.sys.Env.var_non_empty("X2B_ACLFILE") is .Some(af) {
+        base.acl_file = af
+    }
+    if std.sys.Env.var_non_empty("X2B_BIND") is .Some(raw) {
+        let rb: [u8] = raw
+        let p: u64 = 0
+        while p < rb.len() {
+            while p < rb.len() && (rb[p] == ' ' || rb[p] == '\t') { p += 1 }
+            let s = p
+            while p < rb.len() && rb[p] != ' ' && rb[p] != '\t' { p += 1 }
+            if p > s {
+                let h = raw[s..p].clone()
+                base.binds.push(if h == "localhost" { "127.0.0.1" } else { h })
+            }
+        }
+    }
+    if std.sys.Env.var_non_empty("X2B_PROTECTED_MODE") is .Some(pm) {
+        if pm == "yes" { base.protected_mode = true }
+        else if pm == "no" { base.protected_mode = false }
+        else { fail ConfigError { message: "Invalid X2B_PROTECTED_MODE '$pm'. Use yes or no." } }
+    }
     if std.sys.Env.var_non_empty("X2B_TLS_PORT") is .Some(raw) {
         let p = try { std.num.parse_u16(raw)? } catch {
             std.Malformed { .. } => fail ConfigError { message: "Invalid X2B_TLS_PORT '$raw'." },
@@ -317,6 +755,15 @@ priv fn parse_config(args: [str]) -> ConfigAction needs { std.sys.Env } fails { 
     }
     if std.sys.Env.var_non_empty("X2B_DIR") is .Some(path) {
         base.rdb_dir = path
+    }
+    if std.sys.Env.var_non_empty("X2B_UNIXSOCKET") is .Some(path) {
+        base.unixsocket = path
+    }
+    if std.sys.Env.var_non_empty("X2B_UNIXSOCKETPERM") is .Some(raw) {
+        let .Some(m) = parse_octal_mode(raw) else {
+            fail ConfigError { message: "Invalid X2B_UNIXSOCKETPERM '$raw'." }
+        }
+        base.unixsocketperm = m
     }
     if std.sys.Env.var_non_empty("X2B_DBFILENAME") is .Some(name) {
         if !rdb_valid_filename(name) {
@@ -372,10 +819,10 @@ priv fn parse_config(args: [str]) -> ConfigAction needs { std.sys.Env } fails { 
         if n > 86400 { fail ConfigError { message: "Invalid X2B_TIMEOUT '$raw'. Use 0..86400." } }
         base.idle_timeout_ms = (n * 1000).to_i64()
     }
-    parse_config_from_base(move base, args)?
+    parse_config_from_base(move base, cli_args)?
 }
 
-pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Unix } {
     try {
         let args = std.os.args()
         let action = parse_config(args)?
@@ -386,7 +833,6 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net,
             },
             .Run(c) => move c,
         }
-        let addr = std.sys.SocketAddr.parse(cfg.addr)?
         let store = store_new(0, cfg.eviction)?
         let signals = std.sys.Signals.open([.Int, .Term])?
         defer std.sys.Signals.close(move signals) ?? ()
@@ -394,16 +840,22 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net,
         let aof = if !cfg.aof_path.is_empty() {
             aof_open_dbs(cfg.aof_path, cfg.aof_sync, cfg.aof_auto_compact, mut store, mut extra_dbs, now_ms(), wall_ms())?
         } else {
-            aof_disabled()
+            let disabled = aof_disabled()
+            disabled.sync = cfg.aof_sync
+            disabled.auto_compact_min_bytes = cfg.aof_auto_compact
+            move disabled
         }
         defer aof_close(move aof)
-        if !cfg.rdb_filename.is_empty() && (!aof_enabled(aof) || aof.file_bytes == 0) {
+        if !cfg.rdb_filename.is_empty() && (!aof_enabled(aof) || aof.created_empty) {
             let rdb_p = rdb_join_path(cfg.rdb_dir, cfg.rdb_filename)
             if std.sys.Fs.exists(rdb_p)? {
                 let loaded_funcs: Vec<FuncAofEntry> = []
                 rdb_load_file(rdb_p, mut store, mut extra_dbs, mut loaded_funcs, now_ms(), wall_ms())?
                 for fi in 0..loaded_funcs.len() {
                     aof.funcs.push(FuncAofEntry { name: loaded_funcs[fi].name.clone(), code: loaded_funcs[fi].code.clone() })
+                }
+                if aof_enabled(aof) && aof.created_empty {
+                    aof_compact_dbs(mut aof, mut store, extra_dbs, now_ms(), wall_ms())?
                 }
             }
         }
@@ -421,8 +873,60 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net,
             extra_dbs[i].max_memory = cfg.max_memory
             extra_dbs[i].eviction = cfg.eviction
         }
-        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+        let (addr_host, primary_port) = split_addr_host_port(cfg.addr)
+        let merged_binds: Vec<str> = []
+        let has_host_in_binds = false
+        for bh in cfg.binds {
+            let norm = if bh == "localhost" { "127.0.0.1" } else { bh }
+            if norm == addr_host { has_host_in_binds = true }
+            push_unique_bind(mut merged_binds, norm)
+        }
+        let primary_host: str = if merged_binds.is_empty() || !has_host_in_binds {
+            addr_host.clone()
+        } else {
+            merged_binds[0].clone()
+        }
+        let extra_binds: Vec<str> = []
+        for bh in merged_binds {
+            if bh != primary_host { extra_binds.push(bh.clone()) }
+        }
+        let primary_addr_str = format_bind_addr(primary_host, primary_port)
+        let addr = std.sys.SocketAddr.parse(primary_addr_str)?
+        let has_non_loopback = !is_loopback_addr_str(primary_addr_str)
+        let listener_opts = std.sys.ListenOptions {
+            v6_only: if addr is .V6 { .. } { .Some(true) } else { .None },
+        }
+        let listener = std.sys.Net.listen(addr, listener_opts)?
         defer std.sys.Net.close_quiet(move listener)
+        let extra_listeners: Vec<i32> = []
+        let extra_addrs: Vec<str> = []
+        defer close_raw_listeners(extra_listeners)
+        for bh in extra_binds {
+            let ea_str = format_bind_addr(bh, primary_port)
+            if !is_loopback_addr_str(ea_str) { has_non_loopback = true }
+            let ea = std.sys.SocketAddr.parse(ea_str)?
+            let eopts = std.sys.ListenOptions {
+                v6_only: if ea is .V6 { .. } { .Some(true) } else { .None },
+            }
+            let efd = std.sys.Net.listen(ea, eopts)?
+            errdefer std.sys.Net.close_quiet(move efd)
+            std.sys.Net.set_nonblocking(efd, true)?
+            extra_listeners.push(std.os.into_raw(move efd))
+            extra_addrs.push(ea_str)
+        }
+        let unix_bound_path: str = ""
+        if !cfg.unixsocket.is_empty() {
+            let ufd = std.sys.Unix.listen_with_mode(cfg.unixsocket, 128, cfg.unixsocketperm)?
+            errdefer {
+                std.sys.Net.close_quiet(move ufd)
+                std.sys.Fs.remove(cfg.unixsocket) ?? ()
+            }
+            std.sys.Net.set_nonblocking(ufd, true)?
+            extra_listeners.push(std.os.into_raw(move ufd))
+            extra_addrs.push("unix:${cfg.unixsocket}")
+            unix_bound_path = cfg.unixsocket.clone()
+        }
+        defer if !unix_bound_path.is_empty() { std.sys.Fs.remove(unix_bound_path) ?? () }
         let tls_server: Option<tls.TlsServer> = if cfg.tls_port > 0u16 {
             .Some(tls_load_server(cfg.tls_cert_file, cfg.tls_key_file)?)
         } else {
@@ -453,7 +957,80 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net,
             -1
         }
         defer if tls_listen_raw >= 0 { std.sys.Net.close_quiet(std.os.from_raw(tls_listen_raw)) }
-        serve(listener, tls_listen_raw, tls_server, move store, move extra_dbs, mut aof, mut bg, cfg.max_clients, signals, cfg.force_poll, cfg.password, cfg.limits, cfg.idle_timeout_ms, cfg.rdb_dir, cfg.rdb_filename, move cfg.rdb_save_rules)?
+        let acl_loaded: Option<AclState> = if !cfg.acl_file.is_empty() && std.sys.Fs.exists(cfg.acl_file)? {
+            let acl_text = std.sys.Fs.read_text(cfg.acl_file)?
+            let st = AclState {}
+            acl_load_from_text(mut st, acl_text)?
+            .Some(move st)
+        } else {
+            .None
+        }
+        let cluster_boot = ClusterState {
+            enabled: cfg.cluster_enabled,
+            bus_port: cfg.cluster_port,
+            config_file: rdb_join_path(cfg.rdb_dir, cfg.cluster_config_file),
+            node_timeout_ms: cfg.cluster_node_timeout_ms,
+            require_full_coverage: cfg.cluster_require_full_coverage,
+            allow_reads_when_down: cfg.cluster_allow_reads_when_down,
+            bus_protected_mode: cfg.cluster_bus_protected_mode,
+            tls_cluster: cfg.tls_cluster,
+            migration_barrier: cfg.cluster_migration_barrier,
+            allow_replica_migration: cfg.cluster_allow_replica_migration,
+            slot_stats_enabled: cfg.cluster_slot_stats_enabled,
+        }
+        if cluster_boot.enabled {
+            if cbus_check_startup_allowed(cluster_boot) is .Err(msg) {
+                fail ConfigError { message: msg }
+            }
+            if cluster_boot.tls_cluster && tls_server is .None {
+                fail ConfigError { message: "tls-cluster requires tls-port, tls-cert-file, and tls-key-file" }
+            }
+            if std.sys.Fs.exists(cluster_boot.config_file)? {
+                let ntext = std.sys.Fs.read_text(cluster_boot.config_file)?
+                if cluster_parse_nodes_conf(mut cluster_boot, ntext) is .Err(msg) {
+                    fail ConfigError { message: "Corrupt cluster config file: $msg" }
+                }
+            } else {
+                let my_id = cluster_gen_node_id()
+                let my_port = std.num.parse_u16(primary_port) ?? 6380u16
+                cluster_init_myself(mut cluster_boot, my_id, primary_host.clone(), my_port, cfg.cluster_port)
+            }
+            store.cluster_enabled = true
+            store.cluster_slot_counts = Vec.filled(CLUSTER_SLOTS, 0u32)
+            for idx in 0..store_len(store) {
+                let sl = cluster_key_slot(entry_key(store, idx)).to_u64()
+                store.cluster_slot_counts[sl] += 1u32
+            }
+        }
+        let boot = BootOpts {
+            config_path: cfg.config_path.clone(),
+            aof_path: cfg.aof_path.clone(),
+            aof_filename: cfg.aof_filename.clone(),
+            acl_file: cfg.acl_file.clone(),
+            notify_flags: cfg.notify_flags,
+            slowlog_threshold_us: cfg.slowlog_threshold_us,
+            slowlog_max_len: cfg.slowlog_max_len,
+            acl_loaded: move acl_loaded,
+            protected_mode: cfg.protected_mode,
+            has_non_loopback_bind: has_non_loopback,
+            latency_threshold_ms: cfg.latency_threshold_ms,
+            extra_listeners: extra_listeners.clone(),
+            extra_addrs: extra_addrs.clone(),
+            primary_addr: primary_addr_str.clone(),
+            tls_addr: if cfg.tls_port > 0u16 { "${primary_host}:${cfg.tls_port}" } else { "" },
+            bind_host: primary_host.clone(),
+            listen_port: std.num.parse_u16(primary_port) ?? 6380u16,
+            extra_binds: extra_binds.clone(),
+            tls_port: cfg.tls_port,
+            tls_cert_file: cfg.tls_cert_file.clone(),
+            tls_key_file: cfg.tls_key_file.clone(),
+            unixsocket: cfg.unixsocket.clone(),
+            unixsocketperm: cfg.unixsocketperm,
+            backup_dirname: cfg.backup_dirname.clone(),
+            backup_sealed_ttl_s: cfg.backup_sealed_ttl_s,
+            cluster_boot: move cluster_boot,
+        }
+        serve(listener, tls_listen_raw, mut tls_server, move store, move extra_dbs, mut aof, mut bg, cfg.max_clients, signals, cfg.force_poll, cfg.password, cfg.limits, cfg.idle_timeout_ms, cfg.rdb_dir, cfg.rdb_filename, move cfg.rdb_save_rules, move boot)?
         let final_bg = std.mem.replace(mut bg, .None)
         async_aof_opt_stop(move final_bg, mut aof)
         aof_finish(mut aof)?
@@ -493,7 +1070,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net,
 test "parse_config applies CLI flags over defaults and rejects invalid input" {
     let ver = parse_config_from_base(Config {}, ["--version"])?
     assert match ver {
-        .PrintAndExit(s) => s == "x2b 0.8.0",
+        .PrintAndExit(s) => s == "x2b 0.9.0",
         .Run(_) => false,
     }
     let h = parse_config_from_base(Config {}, ["-h"])?
@@ -548,7 +1125,7 @@ test "parse_config applies CLI flags over defaults and rejects invalid input" {
         ["--max-args", "8"],
         ["--max-args", "70000"],
         ["--max-bulk-size", "512"],
-        ["--max-bulk-size", "3M"],
+        ["--max-bulk-size", "65M"],
         ["--max-req-size", "1024"],
         ["--max-bulk-size", "1M", "--max-req-size", "512K"],
         ["--pubsub-buffer", "512"],

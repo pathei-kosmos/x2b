@@ -1,5 +1,8 @@
 namespace x2b
 
+// Arena-backed HNSW Vector Sets supporting NOQUANT (f32x8), Q8 (i8x16 sdot), and BIN (u8x32 popcount) with 2x unrolled SIMD.
+// Search traverses through tombstones while skipping them in results, and VREM triggers compaction below 50% live density.
+
 priv const VQUANT_Q8: u8 = 0u8
 priv const VQUANT_NOQUANT: u8 = 1u8
 priv const VQUANT_BIN: u8 = 2u8
@@ -29,6 +32,8 @@ struct VSetVal {
     max_level: u8 = 0u8,
     live_count: u64 = 0,
     attr_count: u64 = 0,
+    attr_dead_bytes: u64 = 0,
+    gen_stamp: u32 = 0u32,
     rng: u64 = 0x517cc1b727220a95u64,
     byte_cost: u64 = 0,
     f32_arena: Vec<f32> = [],
@@ -38,6 +43,7 @@ struct VSetVal {
     names: Vec<u8> = [],
     attrs: Vec<u8> = [],
     nodes: Vec<VNode> = [],
+    visited_gen: Vec<u32> = [],
     name_to_node: Map<u64, Vec<u32>> = Map.new(),
 }
 
@@ -55,6 +61,8 @@ priv fn vset_reset(mut vs: VSetVal) {
     vs.max_level = 0u8
     vs.live_count = 0
     vs.attr_count = 0
+    vs.attr_dead_bytes = 0
+    vs.gen_stamp = 0u32
     vs.byte_cost = 0
     vs.f32_arena = []
     vs.q8_arena = []
@@ -63,6 +71,7 @@ priv fn vset_reset(mut vs: VSetVal) {
     vs.names = []
     vs.attrs = []
     vs.nodes = []
+    vs.visited_gen = []
     vs.name_to_node.clear()
 }
 
@@ -423,8 +432,60 @@ priv fn v_insert_cand_desc(mut results: Vec<VCand>, cand: VCand, max_ef: u64) {
     }
 }
 
+priv fn v_compact_attrs(mut vs: VSetVal) {
+    let live: u64 = 0
+    for n in vs.nodes {
+        if !n.deleted && n.attr_len > 0u32 { live += n.attr_len.to_u64() }
+    }
+    let na: Vec<u8> = Vec.with_capacity_u8(live)
+    for i in 0..vs.nodes.len() {
+        if !vs.nodes[i].deleted && vs.nodes[i].attr_len > 0u32 {
+            let ao = vs.nodes[i].attr_off.to_u64()
+            let al = vs.nodes[i].attr_len.to_u64()
+            vs.nodes[i].attr_off = na.len().to_u32()
+            na.push_bytes(vs.attrs[ao..ao + al])
+        }
+    }
+    vs.attrs = move na
+    vs.attr_dead_bytes = 0
+}
+
+priv fn v_min_heap_better_worse(a: VCand, b: VCand) -> bool {
+    // Returns true if a is strictly worse than b (min-sim at root, higher id breaks ties).
+    a.sim < b.sim || (a.sim == b.sim && a.id > b.id)
+}
+
+priv fn v_topk_push(mut heap: Vec<VCand>, cand: VCand, k: u64) {
+    if k == 0 { return }
+    if heap.len() < k {
+        let idx = heap.len()
+        heap.push(cand)
+        while idx > 0 {
+            let parent = (idx - 1) / 2
+            if v_min_heap_better_worse(heap[parent], heap[idx]) { break }
+            let tmp = heap[parent]; heap[parent] = heap[idx]; heap[idx] = tmp
+            idx = parent
+        }
+        return
+    }
+    if !v_min_heap_better_worse(cand, heap[0]) {
+        heap[0] = cand
+        let idx: u64 = 0
+        let n = heap.len()
+        while true {
+            let l = idx * 2 + 1
+            if l >= n { break }
+            let r = l + 1
+            let worst = if r < n && v_min_heap_better_worse(heap[r], heap[l]) { r } else { l }
+            if v_min_heap_better_worse(heap[idx], heap[worst]) { break }
+            let tmp = heap[idx]; heap[idx] = heap[worst]; heap[worst] = tmp
+            idx = worst
+        }
+    }
+}
+
 priv fn v_search_layer(
-    vs: VSetVal,
+    mut vs: VSetVal,
     qf: [f32],
     qq: [i8],
     qs: f32,
@@ -434,8 +495,18 @@ priv fn v_search_layer(
     level: u64,
 ) -> Vec<VCand> {
     let n_nodes = vs.nodes.len()
-    let visited: Vec<u8> = Vec.filled(n_nodes, 0u8)
-    visited[entry.to_u64()] = 1u8
+    if vs.visited_gen.len() < n_nodes {
+        vs.visited_gen.reserve(n_nodes - vs.visited_gen.len())
+        while vs.visited_gen.len() < n_nodes { vs.visited_gen.push(0u32) }
+    }
+    if vs.gen_stamp == std.u32.MAX {
+        for gi in 0..vs.visited_gen.len() { vs.visited_gen[gi] = 0u32 }
+        vs.gen_stamp = 1u32
+    } else {
+        vs.gen_stamp += 1u32
+    }
+    let stamp = vs.gen_stamp
+    vs.visited_gen[entry.to_u64()] = stamp
     let e_sim = v_sim_to_node(vs, entry.to_u64(), qf, qq, qs, qb)
     let cands: Vec<VCand> = []
     v_heap_push(mut cands, VCand { id: entry, sim: e_sim })
@@ -450,8 +521,8 @@ priv fn v_search_layer(
         if level >= vs.nodes[cur.id.to_u64()].links.len() { continue }
         for nb in vs.nodes[cur.id.to_u64()].links[level] {
             let nbu = nb.to_u64()
-            if nbu >= n_nodes || visited[nbu] != 0u8 { continue }
-            visited[nbu] = 1u8
+            if nbu >= n_nodes || vs.visited_gen[nbu] == stamp { continue }
+            vs.visited_gen[nbu] = stamp
             let n_sim = v_sim_to_node(vs, nbu, qf, qq, qs, qb)
             if results.len() < max_ef || n_sim > results[results.len() - 1].sim {
                 v_heap_push(mut cands, VCand { id: nb, sim: n_sim })
@@ -662,7 +733,7 @@ priv fn v_insert_elem(
     while l > 0 {
         l -= 1
         let max_deg = if l == 0 { m_base * 2 } else { m_base }
-        let neighbors = v_search_layer(vs, norm_v, qq, qs, qb, ep, ef_b, l)
+        let neighbors = v_search_layer(mut vs, norm_v, qq, qs, qb, ep, ef_b, l)
         if !neighbors.is_empty() { ep = neighbors[0].id }
         let take = if neighbors.len() < max_deg { neighbors.len() } else { max_deg }
         for i in 0..take {
@@ -777,6 +848,7 @@ priv fn json_lookup_field(json: [u8], field: [u8]) -> FVal {
         } else if c == '{' || c == '[' {
             let open_c = c
             let close_c: u8 = if c == '{' { '}' } else { ']' }
+            let val_start = p
             let depth: u64 = 1
             p += 1
             while p < json.len() && depth > 0 {
@@ -787,6 +859,9 @@ priv fn json_lookup_field(json: [u8], field: [u8]) -> FVal {
                     else if json[p] == close_c { depth -= 1 }
                     p += 1
                 }
+            }
+            if matched {
+                return FVal { kind: .Str, s: json[val_start..p].to_vec() }
             }
         } else {
             let st = p
@@ -804,20 +879,74 @@ priv fn json_lookup_field(json: [u8], field: [u8]) -> FVal {
     FVal { kind: .Null }
 }
 
-priv fn f_parse_primary_val(expr: [u8], mut p: u64, attr: [u8]) -> FVal {
+priv fn json_lookup_path(json: [u8], path: [u8]) -> FVal {
+    let cur = json.to_vec()
+    let i: u64 = 0
+    while i < path.len() {
+        let st = i
+        while i < path.len() && path[i] != '.' { i += 1 }
+        let val = json_lookup_field(cur, path[st..i])
+        if i >= path.len() { return val }
+        if !(val.kind is .Str) { return FVal { kind: .Null } }
+        cur = val.s
+        i += 1
+    }
+    FVal { kind: .Null }
+}
+
+priv fn f_to_num(v: FVal) -> Option<f64> {
+    match v.kind {
+        .Num => .Some(v.n),
+        .Bool => .Some(if v.b { 1.0 } else { 0.0 }),
+        .Str => try { .Some(parse_redis_f64(v.s)?) } catch { InvalidFloat {} => .None },
+        .Null => .None,
+    }
+}
+
+priv const FILTER_MAX_STEPS: u64 = 2048
+
+priv fn f_is_ident_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn f_kw_at(expr: [u8], p: u64, kw: str) -> bool {
+    let n = kw.len()
+    if p + n > expr.len() || !eq_letters(expr[p..p + n], kw) { return false }
+    p + n == expr.len() || !f_is_ident_char(expr[p + n])
+}
+
+priv fn f_parse_primary_val(expr: [u8], mut p: u64, attr: [u8], depth: u64, mut steps: u64) -> FVal {
+    if depth > 64 || steps >= FILTER_MAX_STEPS { return FVal { kind: .Null } }
+    steps += 1
     f_skip_ws(expr, mut p)
     if p >= expr.len() { return FVal { kind: .Null } }
     let c = expr[p]
+    if c == '-' || c == '+' {
+        let next_is_num = p + 1 < expr.len() && (expr[p + 1] >= '0' && expr[p + 1] <= '9')
+        if !next_is_num {
+            p += 1
+            let inner = f_parse_primary_val(expr, mut p, attr, depth + 1, mut steps)
+            let .Some(v) = f_to_num(inner) else { return FVal { kind: .Null } }
+            return FVal { kind: .Num, n: if c == '-' { -v } else { v } }
+        }
+    }
+    if c == '(' {
+        p += 1
+        let inner = f_eval_add(expr, mut p, attr, depth + 1, mut steps)
+        f_skip_ws(expr, mut p)
+        if p < expr.len() && expr[p] == ')' { p += 1 }
+        return inner
+    }
     if c == '.' {
         p += 1
         let st = p
         while p < expr.len() {
             let ch = expr[p]
-            if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-' {
+            if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-' || ch == '.' {
                 p += 1
             } else { break }
         }
-        return json_lookup_field(attr, expr[st..p])
+        return json_lookup_path(attr, expr[st..p])
     }
     if c == '"' || c == '\'' {
         let q = c
@@ -831,15 +960,15 @@ priv fn f_parse_primary_val(expr: [u8], mut p: u64, attr: [u8]) -> FVal {
         if p < expr.len() { p += 1 }
         return FVal { kind: .Str, s: move out }
     }
-    if p + 4 <= expr.len() && eq_letters(expr[p..p + 4], "true") {
+    if f_kw_at(expr, p, "true") {
         p += 4
         return FVal { kind: .Bool, b: true }
     }
-    if p + 5 <= expr.len() && eq_letters(expr[p..p + 5], "false") {
+    if f_kw_at(expr, p, "false") {
         p += 5
         return FVal { kind: .Bool, b: false }
     }
-    if p + 4 <= expr.len() && eq_letters(expr[p..p + 4], "null") {
+    if f_kw_at(expr, p, "null") {
         p += 4
         return FVal { kind: .Null }
     }
@@ -857,102 +986,178 @@ priv fn f_parse_primary_val(expr: [u8], mut p: u64, attr: [u8]) -> FVal {
     FVal { kind: .Null }
 }
 
+priv fn f_eval_pow(expr: [u8], mut p: u64, attr: [u8], depth: u64, mut steps: u64) -> FVal {
+    if depth > 64 || steps >= FILTER_MAX_STEPS { return FVal { kind: .Null } }
+    let lhs = f_parse_primary_val(expr, mut p, attr, depth + 1, mut steps)
+    f_skip_ws(expr, mut p)
+    if p + 2 <= expr.len() && std.bytes.eq(expr[p..p + 2], "**") {
+        p += 2
+        let rhs = f_eval_pow(expr, mut p, attr, depth + 1, mut steps)
+        let (.Some(a), .Some(b)) = (f_to_num(lhs), f_to_num(rhs)) else { return FVal { kind: .Null } }
+        return FVal { kind: .Num, n: std.f64.pow(a, b) }
+    }
+    lhs
+}
+
+priv fn f_eval_mul(expr: [u8], mut p: u64, attr: [u8], depth: u64, mut steps: u64) -> FVal {
+    if depth > 64 || steps >= FILTER_MAX_STEPS { return FVal { kind: .Null } }
+    let lhs = f_eval_pow(expr, mut p, attr, depth + 1, mut steps)
+    while steps < FILTER_MAX_STEPS {
+        f_skip_ws(expr, mut p)
+        if p >= expr.len() { break }
+        let op = expr[p]
+        if op == '*' || op == '/' || op == '%' {
+            p += 1
+            let rhs = f_eval_pow(expr, mut p, attr, depth + 1, mut steps)
+            let (.Some(a), .Some(b)) = (f_to_num(lhs), f_to_num(rhs)) else { return FVal { kind: .Null } }
+            if (op == '/' || op == '%') && b == 0.0 { return FVal { kind: .Null } }
+            let r = if op == '*' { a * b } else if op == '/' { a / b } else { a - std.f64.floor(a / b) * b }
+            lhs = FVal { kind: .Num, n: r }
+        } else { break }
+    }
+    lhs
+}
+
+priv fn f_eval_add(expr: [u8], mut p: u64, attr: [u8], depth: u64, mut steps: u64) -> FVal {
+    if depth > 64 || steps >= FILTER_MAX_STEPS { return FVal { kind: .Null } }
+    let lhs = f_eval_mul(expr, mut p, attr, depth + 1, mut steps)
+    while steps < FILTER_MAX_STEPS {
+        f_skip_ws(expr, mut p)
+        if p >= expr.len() { break }
+        let op = expr[p]
+        if op == '+' || op == '-' {
+            p += 1
+            let rhs = f_eval_mul(expr, mut p, attr, depth + 1, mut steps)
+            let (.Some(a), .Some(b)) = (f_to_num(lhs), f_to_num(rhs)) else { return FVal { kind: .Null } }
+            lhs = FVal { kind: .Num, n: if op == '+' { a + b } else { a - b } }
+        } else { break }
+    }
+    lhs
+}
+
 priv fn f_val_eq(a: FVal, b: FVal) -> bool {
     match a.kind {
         .Null => b.kind is .Null,
         .Bool => b.kind is .Bool && a.b == b.b,
-        .Num => b.kind is .Num && a.n == b.n,
+        .Num => match f_to_num(b) { .Some(y) => a.n == y, .None => false },
         .Str => b.kind is .Str && std.bytes.eq(a.s, b.s),
     }
 }
 
-priv fn f_eval_or(expr: [u8], mut p: u64, attr: [u8], depth: u64) -> bool {
-    if depth > 64 { return false }
-    let lhs = f_eval_and(expr, mut p, attr, depth + 1)
-    while true {
+priv fn f_next_is_val_op(expr: [u8], p: u64) -> bool {
+    let q = p
+    f_skip_ws(expr, mut q)
+    if q >= expr.len() { return false }
+    let c = expr[q]
+    if c == '+' || c == '-' || c == '*' || c == '/' || c == '%' || c == '<' || c == '>' {
+        return true
+    }
+    if q + 2 <= expr.len() && (std.bytes.eq(expr[q..q + 2], "==") || std.bytes.eq(expr[q..q + 2], "!=")) {
+        return true
+    }
+    f_kw_at(expr, q, "in")
+}
+
+priv fn f_eval_or(expr: [u8], mut p: u64, attr: [u8], depth: u64, mut steps: u64) -> bool {
+    if depth > 64 || steps >= FILTER_MAX_STEPS { return false }
+    let lhs = f_eval_and(expr, mut p, attr, depth + 1, mut steps)
+    while steps < FILTER_MAX_STEPS {
         f_skip_ws(expr, mut p)
-        if p + 2 <= expr.len() && eq_letters(expr[p..p + 2], "or") && (p + 2 == expr.len() || expr[p + 2] == ' ' || expr[p + 2] == '(') {
+        if f_kw_at(expr, p, "or") {
             p += 2
-            let rhs = f_eval_and(expr, mut p, attr, depth + 1)
+            let rhs = f_eval_and(expr, mut p, attr, depth + 1, mut steps)
             lhs = lhs || rhs
         } else { break }
     }
     lhs
 }
 
-priv fn f_eval_and(expr: [u8], mut p: u64, attr: [u8], depth: u64) -> bool {
-    if depth > 64 { return false }
-    let lhs = f_eval_not(expr, mut p, attr, depth + 1)
-    while true {
+priv fn f_eval_and(expr: [u8], mut p: u64, attr: [u8], depth: u64, mut steps: u64) -> bool {
+    if depth > 64 || steps >= FILTER_MAX_STEPS { return false }
+    let lhs = f_eval_not(expr, mut p, attr, depth + 1, mut steps)
+    while steps < FILTER_MAX_STEPS {
         f_skip_ws(expr, mut p)
-        if p + 3 <= expr.len() && eq_letters(expr[p..p + 3], "and") && (p + 3 == expr.len() || expr[p + 3] == ' ' || expr[p + 3] == '(') {
+        if f_kw_at(expr, p, "and") {
             p += 3
-            let rhs = f_eval_not(expr, mut p, attr, depth + 1)
+            let rhs = f_eval_not(expr, mut p, attr, depth + 1, mut steps)
             lhs = lhs && rhs
         } else { break }
     }
     lhs
 }
 
-priv fn f_eval_not(expr: [u8], mut p: u64, attr: [u8], depth: u64) -> bool {
-    if depth > 64 { return false }
+priv fn f_eval_not(expr: [u8], mut p: u64, attr: [u8], depth: u64, mut steps: u64) -> bool {
+    if depth > 64 || steps >= FILTER_MAX_STEPS { return false }
+    steps += 1
     f_skip_ws(expr, mut p)
-    if p + 3 <= expr.len() && eq_letters(expr[p..p + 3], "not") && (p + 3 == expr.len() || expr[p + 3] == ' ' || expr[p + 3] == '(') {
+    if f_kw_at(expr, p, "not") {
         p += 3
-        return !f_eval_not(expr, mut p, attr, depth + 1)
+        return !f_eval_not(expr, mut p, attr, depth + 1, mut steps)
     }
     if p < expr.len() && expr[p] == '(' {
+        let saved = p
+        let saved_steps = steps
         p += 1
-        let inner = f_eval_or(expr, mut p, attr, depth + 1)
+        let inner = f_eval_or(expr, mut p, attr, depth + 1, mut steps)
         f_skip_ws(expr, mut p)
-        if p < expr.len() && expr[p] == ')' { p += 1 }
-        return inner
+        if p < expr.len() && expr[p] == ')' {
+            p += 1
+            if !f_next_is_val_op(expr, p) {
+                return inner
+            }
+        }
+        p = saved
+        steps = saved_steps
     }
-    let lhs = f_parse_primary_val(expr, mut p, attr)
+    let lhs = f_eval_add(expr, mut p, attr, depth + 1, mut steps)
     f_skip_ws(expr, mut p)
     if p + 2 <= expr.len() && std.bytes.eq(expr[p..p + 2], "==") {
         p += 2
-        let rhs = f_parse_primary_val(expr, mut p, attr)
+        let rhs = f_eval_add(expr, mut p, attr, depth + 1, mut steps)
         return f_val_eq(lhs, rhs)
     }
     if p + 2 <= expr.len() && std.bytes.eq(expr[p..p + 2], "!=") {
         p += 2
-        let rhs = f_parse_primary_val(expr, mut p, attr)
+        let rhs = f_eval_add(expr, mut p, attr, depth + 1, mut steps)
         return !f_val_eq(lhs, rhs)
     }
     if p + 2 <= expr.len() && std.bytes.eq(expr[p..p + 2], "<=") {
         p += 2
-        let rhs = f_parse_primary_val(expr, mut p, attr)
-        return lhs.kind is .Num && rhs.kind is .Num && lhs.n <= rhs.n
+        let rhs = f_eval_add(expr, mut p, attr, depth + 1, mut steps)
+        let (.Some(a), .Some(b)) = (f_to_num(lhs), f_to_num(rhs)) else { return false }
+        return a <= b
     }
     if p + 2 <= expr.len() && std.bytes.eq(expr[p..p + 2], ">=") {
         p += 2
-        let rhs = f_parse_primary_val(expr, mut p, attr)
-        return lhs.kind is .Num && rhs.kind is .Num && lhs.n >= rhs.n
+        let rhs = f_eval_add(expr, mut p, attr, depth + 1, mut steps)
+        let (.Some(a), .Some(b)) = (f_to_num(lhs), f_to_num(rhs)) else { return false }
+        return a >= b
     }
     if p < expr.len() && expr[p] == '<' {
         p += 1
-        let rhs = f_parse_primary_val(expr, mut p, attr)
-        return lhs.kind is .Num && rhs.kind is .Num && lhs.n < rhs.n
+        let rhs = f_eval_add(expr, mut p, attr, depth + 1, mut steps)
+        let (.Some(a), .Some(b)) = (f_to_num(lhs), f_to_num(rhs)) else { return false }
+        return a < b
     }
     if p < expr.len() && expr[p] == '>' {
         p += 1
-        let rhs = f_parse_primary_val(expr, mut p, attr)
-        return lhs.kind is .Num && rhs.kind is .Num && lhs.n > rhs.n
+        let rhs = f_eval_add(expr, mut p, attr, depth + 1, mut steps)
+        let (.Some(a), .Some(b)) = (f_to_num(lhs), f_to_num(rhs)) else { return false }
+        return a > b
     }
-    if p + 2 <= expr.len() && eq_letters(expr[p..p + 2], "in") && (p + 2 == expr.len() || expr[p + 2] == ' ' || expr[p + 2] == '[') {
+    if f_kw_at(expr, p, "in") {
         p += 2
         f_skip_ws(expr, mut p)
         if p >= expr.len() || expr[p] != '[' { return false }
         p += 1
         let hit = false
-        while p < expr.len() {
+        while p < expr.len() && steps < FILTER_MAX_STEPS {
             f_skip_ws(expr, mut p)
             if p >= expr.len() || expr[p] == ']' {
                 if p < expr.len() { p += 1 }
                 break
             }
-            let item = f_parse_primary_val(expr, mut p, attr)
+            let item = f_eval_add(expr, mut p, attr, depth + 1, mut steps)
             if f_val_eq(lhs, item) { hit = true }
             f_skip_ws(expr, mut p)
             if p < expr.len() && expr[p] == ',' { p += 1 }
@@ -969,8 +1174,69 @@ priv fn f_eval_not(expr: [u8], mut p: u64, attr: [u8], depth: u64) -> bool {
 
 priv fn v_eval_filter(expr: [u8], attr: [u8]) -> bool {
     if expr.is_empty() { return true }
+    if expr.len() > 4096 { return false }
     let p: u64 = 0
-    f_eval_or(expr, mut p, attr, 0)
+    let steps: u64 = 0
+    let res = f_eval_or(expr, mut p, attr, 0, mut steps)
+    if steps >= FILTER_MAX_STEPS { return false }
+    res
+}
+
+priv fn v_append_node_raw(
+    mut vs: VSetVal,
+    sip_key: std.crypto.SipKey,
+    name: [u8],
+    attr: [u8],
+    vec_f32: [f32],
+    level: u8,
+    move links: Vec<Vec<u32>>,
+) {
+    let nid = vs.nodes.len().to_u32()
+    let name_off = vs.names.len().to_u32()
+    vs.names.push_bytes(name)
+    let attr_off = vs.attrs.len().to_u32()
+    vs.attrs.push_bytes(attr)
+    if !attr.is_empty() { vs.attr_count += 1 }
+    let vec_off = if vs.quant == VQUANT_NOQUANT {
+        let vo = vs.f32_arena.len().to_u32()
+        let norm = vec_f32.to_vec()
+        v_l2_normalize(mut norm)
+        for x in norm { vs.f32_arena.push(x) }
+        vo
+    } else if vs.quant == VQUANT_Q8 {
+        let vo = vs.q8_arena.len().to_u32()
+        let (qv, sc) = v_quantize_q8(vec_f32)
+        for q in qv { vs.q8_arena.push(q) }
+        vs.q8_scales.push(sc)
+        vo
+    } else {
+        let vo = vs.bin_arena.len().to_u32()
+        vs.bin_arena.push_bytes(v_quantize_bin(vec_f32))
+        vo
+    }
+    vs.nodes.push(VNode {
+        name_off,
+        name_len: name.len().to_u32(),
+        attr_off,
+        attr_len: attr.len().to_u32(),
+        vec_off,
+        level,
+        deleted: false,
+        links: move links,
+    })
+    vs.visited_gen.push(0u32)
+    vs.live_count += 1
+    let kh = hash_key(sip_key, name)
+    let idx_opt: Option<u64> = try { .Some(vs.name_to_node.index_of(kh)?) } catch { std.NotFound {} => .None }
+    match idx_opt {
+        .Some(bi) => {
+            let vals = vs.name_to_node.values_view_mut()
+            vals[bi].push(nid)
+        },
+        .None => {
+            vs.name_to_node.insert(kh, [nid])
+        },
+    }
 }
 
 priv fn v_parse_vec_input(bytes: [u8], spans: [Span], mut pos: u64) -> Option<Vec<f32>> fails { SyntaxError, InvalidInteger } {
@@ -1229,7 +1495,7 @@ priv fn exec_vset_cmd(
                     if has_filter && !v_eval_filter(filter_expr, v_node_attr(vs, ni)) { continue }
                     let sc = v_sim_to_node(vs, ni, query_vec, qq, qs, qb)
                     if sc >= min_sim {
-                        cands.push(VCand { id: ni.to_u32(), sim: sc })
+                        v_topk_push(mut cands, VCand { id: ni.to_u32(), sim: sc }, want_count)
                     }
                 }
                 v_sort_cands_desc(mut cands)
@@ -1252,7 +1518,8 @@ priv fn exec_vset_cmd(
                 }
                 let eff_ef = if filter_ef > ef_search { filter_ef } else { ef_search }
                 let search_ef = if want_count > eff_ef { want_count } else { eff_ef }
-                let raw_cands = v_search_layer(vs, query_vec, qq, qs, qb, ep, search_ef, 0)
+                let raw_cands = v_search_layer(mut store.vsets[store.entries[idx].val_word], query_vec, qq, qs, qb, ep, search_ef, 0)
+                vs = store.vsets[store.entries[idx].val_word]
                 for rc in raw_cands {
                     if vs.nodes[rc.id.to_u64()].deleted { continue }
                     if rc.sim < min_sim { continue }
@@ -1361,7 +1628,7 @@ priv fn exec_vset_cmd(
             let vs = store.vsets[store.entries[idx].val_word]
             let qname = if vs.quant == VQUANT_NOQUANT { "noquant" } else if vs.quant == VQUANT_Q8 { "int8" } else { "bin" }
             write_map_header(mut out, 6, session.proto)
-            out.push_str("$9\r\nquant-type\r\n")
+            bulk(mut out, "quant-type")
             bulk(mut out, qname)
             out.push_str("$10\r\nvector-dim\r\n")
             number(mut out, vs.dim.to_i64())
@@ -1369,7 +1636,7 @@ priv fn exec_vset_cmd(
             number(mut out, vs.live_count.to_i64())
             out.push_str("$9\r\nmax-level\r\n")
             number(mut out, vs.max_level.to_i64())
-            out.push_str("$11\r\nhnsw-max-m\r\n")
+            bulk(mut out, "hnsw-max-m")
             number(mut out, vs.m.to_i64())
             out.push_str("$16\r\nattributes-count\r\n")
             number(mut out, vs.attr_count.to_i64())
@@ -1483,30 +1750,54 @@ priv fn exec_vset_cmd(
             let vid = store.entries[idx].val_word
             let .Some(nid) = v_find_node(store.vsets[vid], store.sip_key, elem) else { number(mut out, 0); return }
             let nu = nid.to_u64()
-            let had_attr = store.vsets[vid].nodes[nu].attr_len > 0u32
+            let old_len = store.vsets[vid].nodes[nu].attr_len.to_u64()
+            let had_attr = old_len > 0
             let old_cost = store.vsets[vid].byte_cost
-            if !attr.is_empty() && store.max_memory > 0 {
-                ensure_memory(mut store, mut aof, attr.len(), now_ms, true, key)?
+            if attr.len() > old_len && store.max_memory > 0 {
+                ensure_memory(mut store, mut aof, attr.len() - old_len, now_ms, true, key)?
                 let .Some(idx2) = lookup(mut store, key, now_ms) else { number(mut out, 0); return }
                 if !(entry_kind(store, idx2) is .VectorSet) { fail WrongType {} }
                 vid = store.entries[idx2].val_word
                 let .Some(nid2) = v_find_node(store.vsets[vid], store.sip_key, elem) else { number(mut out, 0); return }
                 nu = nid2.to_u64()
-                had_attr = store.vsets[vid].nodes[nu].attr_len > 0u32
+                old_len = store.vsets[vid].nodes[nu].attr_len.to_u64()
+                had_attr = old_len > 0
                 old_cost = store.vsets[vid].byte_cost
             }
+            let prev_attr_len = store.vsets[vid].attrs.len()
             if attr.is_empty() {
                 store.vsets[vid].nodes[nu].attr_len = 0u32
+                store.vsets[vid].attr_dead_bytes += old_len
                 if had_attr && store.vsets[vid].attr_count > 0 { store.vsets[vid].attr_count -= 1 }
+            } else if attr.len() <= old_len {
+                let ao = store.vsets[vid].nodes[nu].attr_off.to_u64()
+                for ai in 0..attr.len() { store.vsets[vid].attrs[ao + ai] = attr[ai] }
+                store.vsets[vid].nodes[nu].attr_len = attr.len().to_u32()
+                store.vsets[vid].attr_dead_bytes += old_len - attr.len()
             } else {
-                if store.vsets[vid].attrs.len() > 2147483647u64 - attr.len() { fail OutOfMemory {} }
+                if store.vsets[vid].attrs.len() > 2147483647u64 - attr.len() {
+                    v_compact_attrs(mut store.vsets[vid])
+                    prev_attr_len = store.vsets[vid].attrs.len()
+                    if store.vsets[vid].attrs.len() > 2147483647u64 - attr.len() { fail OutOfMemory {} }
+                }
                 let off = store.vsets[vid].attrs.len().to_u32()
                 store.vsets[vid].attrs.push_bytes(attr)
                 store.vsets[vid].nodes[nu].attr_off = off
                 store.vsets[vid].nodes[nu].attr_len = attr.len().to_u32()
+                store.vsets[vid].attr_dead_bytes += old_len
                 if !had_attr { store.vsets[vid].attr_count += 1 }
             }
-            vset_recompute_cost(mut store.vsets[vid])
+            if store.vsets[vid].attr_dead_bytes > 256 && store.vsets[vid].attr_dead_bytes * 2 >= store.vsets[vid].attrs.len() {
+                v_compact_attrs(mut store.vsets[vid])
+                vset_recompute_cost(mut store.vsets[vid])
+            } else {
+                let new_attr_len = store.vsets[vid].attrs.len()
+                if new_attr_len >= prev_attr_len {
+                    store.vsets[vid].byte_cost = old_cost + (new_attr_len - prev_attr_len)
+                } else {
+                    store.vsets[vid].byte_cost = old_cost - (prev_attr_len - new_attr_len)
+                }
+            }
             adjust_used_bytes(mut store, old_cost, store.vsets[vid].byte_cost)
             aof_vsetattr(mut aof, key, elem, attr)
             note_key_mutated(mut store, key)

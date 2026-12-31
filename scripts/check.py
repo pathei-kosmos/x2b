@@ -138,7 +138,7 @@ def check_x2b(sock, reader):
     items = [read_item() for _ in range(14)]
     info = dict(zip(items[::2], items[1::2], strict=True))
     assert info[b"server"] == b"x2b", info
-    assert info[b"version"] == b"0.8.0", info
+    assert info[b"version"] == b"0.9.0", info
     assert info[b"proto"] == 2, info
     assert info[b"mode"] == b"standalone", info
     assert info[b"role"] == b"master", info
@@ -1057,6 +1057,195 @@ def check_async_aof():
                 _wait_for_pid_exit(srv_pid2)
 
 
+def _spawn_x2b(args, port, env=None):
+    proc = subprocess.Popen(
+        ["blood", "run", "--release", "--", "--port", str(port), *args],
+        start_new_session=True,
+        stdout=subprocess.DEVNULL,
+        env=_clean_env(env),
+    )
+    srv_pid = _wait_for_port(proc, port)
+    return proc, srv_pid
+
+
+def _stop_proc(proc, srv_pid):
+    if proc.poll() is None:
+        os.killpg(proc.pid, signal.SIGTERM)
+        proc.wait()
+    if srv_pid is not None and srv_pid != proc.pid:
+        _wait_for_pid_exit(srv_pid)
+
+
+def _send(sock, reader, *args):
+    sock.sendall(frame(*args))
+    return reply(reader)
+
+
+def _wait_until(fn, timeout=5.0, interval=0.05):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if fn():
+            return True
+        time.sleep(interval)
+    return False
+
+
+def check_v090_features():
+    with tempfile.TemporaryDirectory() as tmp:
+        aof_path = os.path.join(tmp, "v090.aof")
+        proc, srv_pid = _spawn_x2b(
+            ["--dir", tmp, "--dbfilename", "v090.rdb", "--aof", aof_path, "--aof-sync", "everysec"],
+            6385,
+        )
+        try:
+            with socket.create_connection(("127.0.0.1", 6385), timeout=5) as sock:
+                with sock.makefile("rb") as r:
+                    # Arrays including ARGREP RE.
+                    assert _send(sock, r, b"ARSET", b"ar", b"0", b"Alpha1", b"beta") == b":2\r\n"
+                    assert b"Alpha1" in _send(sock, r, b"ARGET", b"ar", b"0")
+                    assert _send(sock, r, b"ARMSET", b"ar", b"5", b"five", b"9", b"nine") == b"+OK\r\n"
+                    assert b"Alpha1" in _send(sock, r, b"ARSCAN", b"ar", b"0")
+                    assert b"Alpha1" in _send(sock, r, b"ARGREP", b"ar", b"^alpha[0-9]+$", b"RE", b"NOCASE")
+                    assert _send(sock, r, b"ARDELRANGE", b"ar", b"5", b"9") == b":2\r\n"
+
+                    # Streams: IDMP, IDMPAUTO, XREADGROUP CLAIM, XACKDEL, XDELEX.
+                    id1 = _send(sock, r, b"XADD", b"st", b"IDMP", b"p1", b"i1", b"1-0", b"k", b"v1")
+                    assert _send(sock, r, b"XADD", b"st", b"IDMP", b"p1", b"i1", b"2-0", b"k", b"v2") == id1
+                    auto1 = _send(sock, r, b"XADD", b"st", b"IDMPAUTO", b"p2", b"2-0", b"k", b"same")
+                    assert _send(sock, r, b"XADD", b"st", b"IDMPAUTO", b"p2", b"3-0", b"k", b"same") == auto1
+                    assert _send(sock, r, b"XGROUP", b"CREATE", b"st", b"g", b"0") == b"+OK\r\n"
+                    assert b"1-0" in _send(sock, r, b"XREADGROUP", b"GROUP", b"g", b"c1", b"COUNT", b"1", b"STREAMS", b"st", b">")
+                    assert b"1-0" in _send(sock, r, b"XREADGROUP", b"GROUP", b"g", b"c2", b"CLAIM", b"0", b"COUNT", b"1", b"STREAMS", b"st", b">")
+                    assert _send(sock, r, b"XACKDEL", b"st", b"g", b"IDS", b"1", b"1-0") == b"*1\r\n:1\r\n"
+                    assert _send(sock, r, b"XDELEX", b"st", b"IDS", b"1", b"2-0") == b"*1\r\n:1\r\n"
+
+                    # Vector Sets with FILTER and VINFO.
+                    assert _send(sock, r, b"VADD", b"vs", b"VALUES", b"2", b"1", b"0", b"dog1", b"SETATTR", b'{"cat":"dog","n":10}') == b":1\r\n"
+                    assert _send(sock, r, b"VADD", b"vs", b"VALUES", b"2", b"0.9", b"0.1", b"cat1", b"SETATTR", b'{"cat":"cat","n":2}') == b":1\r\n"
+                    vs_res = _send(sock, r, b"VSIM", b"vs", b"VALUES", b"2", b"1", b"0", b"FILTER", b'.cat == "dog" and (.n + 1) == 11')
+                    assert b"dog1" in vs_res and b"cat1" not in vs_res
+                    assert b"vector-dim" in _send(sock, r, b"VINFO", b"vs")
+
+                    # Set member expiry.
+                    assert _send(sock, r, b"SADDEX", b"se", b"EX", b"30", b"MEMBERS", b"1", b"m1") == b":1\r\n"
+                    assert _send(sock, r, b"SEXPIRE", b"se", b"60", b"MEMBERS", b"1", b"m1") == b"*1\r\n:1\r\n"
+                    assert _send(sock, r, b"STTL", b"se", b"MEMBERS", b"1", b"m1").startswith(b"*1\r\n:")
+
+                    # Lua cmsgpack, struct, FUNCTION DUMP/RESTORE.
+                    assert _send(sock, r, b"EVAL", b"local u=cmsgpack.unpack(cmsgpack.pack({x=7})) return u.x", b"0") == b":7\r\n"
+                    assert _send(sock, r, b"EVAL", b"local n,s=struct.unpack('<I4c2',struct.pack('<I4c2',42,'ok')) return n..':'..s", b"0") == b"$5\r\n42:ok\r\n"
+                    assert _send(sock, r, b"FUNCTION", b"LOAD", b"#!lua name=ml\nredis.register_function('inc', function(k,a) return tonumber(a[1])+1 end)") == b"$2\r\nml\r\n"
+                    fdump = _send(sock, r, b"FUNCTION", b"DUMP")
+                    payload = fdump.split(b"\r\n", 1)[1][:-2]
+                    assert _send(sock, r, b"FUNCTION", b"FLUSH") == b"+OK\r\n"
+                    assert _send(sock, r, b"FUNCTION", b"RESTORE", payload) == b"+OK\r\n"
+                    assert _send(sock, r, b"FCALL", b"inc", b"0", b"4") == b":5\r\n"
+
+                    # Ops, stats, client controls, HIMPORT, SUNIONCARD.
+                    assert _send(sock, r, b"HOTKEYS", b"START", b"METRICS", b"2", b"CPU", b"NET", b"COUNT", b"10") == b"+OK\r\n"
+                    assert _send(sock, r, b"SET", b"hk", b"val") == b"+OK\r\n"
+                    assert b"hk" in _send(sock, r, b"HOTKEYS", b"GET")
+                    assert _send(sock, r, b"HOTKEYS", b"STOP") == b"+OK\r\n"
+                    assert _send(sock, r, b"HOTKEYS", b"RESET") == b"+OK\r\n"
+                    assert b"total.allocated" in _send(sock, r, b"MEMORY", b"STATS")
+                    assert b"memory" in _send(sock, r, b"MEMORY", b"DOCTOR").lower()
+                    assert _send(sock, r, b"MEMORY", b"PURGE") == b"+OK\r\n"
+                    assert b"cmdstat_set:" in _send(sock, r, b"INFO", b"commandstats")
+                    assert b"latency_percentiles_usec_set:" in _send(sock, r, b"INFO", b"latencystats")
+                    sock.sendall(frame(b"CLIENT", b"REPLY", b"OFF"))
+                    sock.sendall(frame(b"PING"))
+                    assert _send(sock, r, b"CLIENT", b"REPLY", b"ON") == b"+OK\r\n"
+                    assert _send(sock, r, b"CLIENT", b"UNBLOCK", b"99999") == b":0\r\n"
+                    assert _send(sock, r, b"HIMPORT", b"hi", b"f1", b"v1", b"f2", b"v2") == b":2\r\n"
+                    assert _send(sock, r, b"SADD", b"s1", b"a", b"b") == b":2\r\n"
+                    assert _send(sock, r, b"SADD", b"s2", b"b", b"c") == b":2\r\n"
+                    assert _send(sock, r, b"SUNIONCARD", b"2", b"s1", b"s2") == b":3\r\n"
+                    assert _send(sock, r, b"MODULE", b"LIST").find(b"vectorset") >= 0
+                    assert _send(sock, r, b"BACKUP", b"START").startswith(b"+")
+                    assert _wait_until(lambda: b"active" in _send(sock, r, b"BACKUP", b"STATUS"))
+                    assert _send(sock, r, b"BACKUP", b"SEAL").startswith(b"+")
+                    assert _send(sock, r, b"BACKUP", b"LIST").startswith(b"*")
+                    assert _send(sock, r, b"BACKUP", b"CLEANUP").startswith(b":")
+
+                    # RDB save + restart check.
+                    assert _send(sock, r, b"SET", b"rdb_k", b"saved") == b"+OK\r\n"
+                    assert _send(sock, r, b"BGSAVE").startswith(b"+")
+                    assert _wait_until(lambda: b"rdb_bgsave_in_progress:0" in _send(sock, r, b"INFO", b"persistence"))
+        finally:
+            _stop_proc(proc, srv_pid)
+
+        # Restart without AOF to verify RDB reload.
+        proc2, srv_pid2 = _spawn_x2b(["--dir", tmp, "--dbfilename", "v090.rdb"], 6385)
+        try:
+            with socket.create_connection(("127.0.0.1", 6385), timeout=5) as sock:
+                with sock.makefile("rb") as r:
+                    assert _send(sock, r, b"GET", b"rdb_k") == b"$5\r\nsaved\r\n"
+        finally:
+            _stop_proc(proc2, srv_pid2)
+
+
+def check_replication_and_migrate():
+    m_proc, m_pid = _spawn_x2b([], 6386)
+    r_proc, r_pid = _spawn_x2b([], 6387)
+    try:
+        with socket.create_connection(("127.0.0.1", 6386), timeout=5) as ms, socket.create_connection(("127.0.0.1", 6387), timeout=5) as rs:
+            with ms.makefile("rb") as mr, rs.makefile("rb") as rr:
+                assert _send(rs, rr, b"REPLICAOF", b"127.0.0.1", b"6386") == b"+OK\r\n"
+                assert _wait_until(lambda: b"master_link_status:up" in _send(rs, rr, b"INFO", b"replication"))
+                assert _send(ms, mr, b"SET", b"rk", b"rv") == b"+OK\r\n"
+                assert _send(ms, mr, b"WAIT", b"1", b"3000") == b":1\r\n"
+                assert _send(rs, rr, b"GET", b"rk") == b"$2\r\nrv\r\n"
+                assert _send(rs, rr, b"SET", b"rw", b"no").startswith(b"-READONLY")
+                assert _send(ms, mr, b"SET", b"migk", b"mv") == b"+OK\r\n"
+                assert _send(rs, rr, b"REPLICAOF", b"NO", b"ONE") == b"+OK\r\n"
+                assert _send(ms, mr, b"MIGRATE", b"127.0.0.1", b"6387", b"migk", b"0", b"3000", b"COPY", b"REPLACE") == b"+OK\r\n"
+                assert _send(rs, rr, b"GET", b"migk") == b"$2\r\nmv\r\n"
+    finally:
+        _stop_proc(r_proc, r_pid)
+        _stop_proc(m_proc, m_pid)
+
+
+def check_cluster_mode():
+    with tempfile.TemporaryDirectory() as tmp:
+        conf = os.path.join(tmp, "cluster.conf")
+        with open(conf, "w") as f:
+            f.write(
+                f"dir {tmp}\n"
+                "cluster-enabled yes\n"
+                "cluster-port 16388\n"
+                "cluster-bus-port-protected-mode no\n"
+                "cluster-config-file nodes.conf\n"
+            )
+        proc = subprocess.Popen(
+            ["blood", "run", "--release", "--", conf, "--port", "6388"],
+            start_new_session=True,
+            stdout=subprocess.DEVNULL,
+            env=_clean_env(),
+        )
+        srv_pid = _wait_for_port(proc, 6388)
+        try:
+            with socket.create_connection(("127.0.0.1", 6388), timeout=5) as sock:
+                with sock.makefile("rb") as r:
+                    assert _send(sock, r, b"CLUSTER", b"KEYSLOT", b"foo") == b":12182\r\n"
+                    assert _send(sock, r, b"CLUSTER", b"ADDSLOTSRANGE", b"0", b"16383") == b"+OK\r\n"
+                    assert _send(sock, r, b"SET", b"{t}a", b"1") == b"+OK\r\n"
+                    assert _send(sock, r, b"MGET", b"foo", b"bar").startswith(b"-CROSSSLOT")
+                    assert _send(sock, r, b"CLUSTER", b"MEET", b"127.0.0.1", b"6389", b"16389") == b"+OK\r\n"
+                    nodes = _send(sock, r, b"CLUSTER", b"NODES").decode()
+                    peer_id = next(ln.split()[0] for ln in nodes.splitlines() if "6389" in ln).encode()
+                    fslot = b"12182"
+                    assert _send(sock, r, b"CLUSTER", b"SETSLOT", fslot, b"MIGRATING", peer_id) == b"+OK\r\n"
+                    assert _send(sock, r, b"GET", b"foo").startswith(b"-ASK 12182 ")
+                    assert _send(sock, r, b"ASKING") == b"+OK\r\n"
+                    assert _send(sock, r, b"GET", b"foo") == b"$-1\r\n"
+                    assert _send(sock, r, b"CLUSTER", b"SETSLOT", fslot, b"NODE", peer_id) == b"+OK\r\n"
+                    assert _send(sock, r, b"GET", b"foo").startswith(b"-MOVED 12182 ")
+                    assert _send(sock, r, b"READONLY") == b"+OK\r\n"
+                    assert _send(sock, r, b"READWRITE") == b"+OK\r\n"
+        finally:
+            _stop_proc(proc, srv_pid)
+
+
 if __name__ == "__main__":
     key = os.urandom(8) + b"\x00\xff"
     reference = trace(True, key)
@@ -1069,4 +1258,7 @@ if __name__ == "__main__":
     check_auth()
     check_wave3_and_limits()
     check_async_aof()
-    print(f"{len(actual)} replies matched Redis, 64 KiB binary, slow consumer, FD recovery, AOF crash/compaction, async AOF/BGREWRITEAOF, SIGTERM flush, X2B_ADDR, maxmemory/eviction, pub/sub, auth/pre-auth bounds, 1 MiB/200-arg limits, and extended differential checks passed")
+    check_v090_features()
+    check_replication_and_migrate()
+    check_cluster_mode()
+    print(f"{len(actual)} replies matched Redis, 64 KiB binary, slow consumer, FD recovery, AOF crash/compaction, async AOF/BGREWRITEAOF, SIGTERM flush, X2B_ADDR, maxmemory/eviction, pub/sub, auth/pre-auth bounds, 1 MiB/200-arg limits, v0.9.0 features, replication/migrate, and cluster checks passed")

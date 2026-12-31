@@ -225,7 +225,8 @@ test "FUNCTION LOAD/LIST/DELETE/FLUSH, FCALL/FCALL_RO, AOF replay and compaction
         let aof2 = aof_open_dbs("funcs.aof", .Always, 0, mut s2, mut ex2, 30, 1030)?
         defer aof_close(move aof2)
         let ctrl2 = ServerControl {}
-        scripts_restore_from_aof(mut ctrl2.scripts, s2.sip_key, aof2.funcs)
+        let errs = scripts_restore_from_aof(mut ctrl2.scripts, s2.sip_key, aof2.funcs)
+        assert errs.is_empty()
         assert ctrl2.scripts.libs.len() == 1
         b.clear(); sp.clear(); out.clear()
         for p in ["FCALL", "myadd", "1", "k", "5"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
@@ -281,5 +282,103 @@ test "Lua sandbox hardening: ReDoS, format width, RESP sanitize, cjson escapes a
         for p in ["EVAL", "return pcall(cjson.decode, 'NaN')", "0"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
         execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 0, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()? == "$-1\r\n"
+    }
+}
+
+test "Lua precedence, captured for-loop var, gmatch/gsub/random, and cjson conformance" {
+    provide { std.sys.MemFs() } {
+        let store = Store {}
+        let ctrl = ServerControl {}
+        let pubsub = PubSub {}
+        let aof = aof_disabled()
+        defer aof_close(move aof)
+        let s = Session { id: 1 }
+        let out = std.bytes.Bytes.new()
+        let b = std.bytes.Bytes.new()
+        let sp: Vec<Span> = []
+        // Left-associative arithmetic vs right-associative power/concat.
+        b.clear(); sp.clear(); out.clear()
+        for p in ["EVAL", "return (10-3-2)*1000 + (20/5/2)*100 + (8/2*2)*10 + (2^3^2 == 512 and 1 or 0)", "0"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == ":5281\r\n"
+        // Captured loop variable keeps per-iteration value and bounds see outer name.
+        b.clear(); sp.clear(); out.clear()
+        for p in ["EVAL", "local t={} for i=1,3 do t[i]=function() return i end end local i=2 local s=0 for i=i,3 do s=s+i end return t[1]()*1000+t[2]()*100+t[3]()*10+s", "0"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == ":1235\r\n"
+        // Standalone gmatch iterator, gsub implicit %1 and table replacement, random bounds.
+        b.clear(); sp.clear(); out.clear()
+        for p in ["EVAL", "local it=string.gmatch('ab','.') return it()..it()..':'..string.gsub('a','a','%1')..':'..string.gsub('xy','.',{x='1',y='2'})", "0"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == "$7\r\nab:a:12\r\n"
+        b.clear(); sp.clear(); out.clear()
+        for p in ["EVAL", "local a=pcall(math.random,0) local b=pcall(math.random,5,2) return (a or b) and 1 or 0", "0"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == ":0\r\n"
+        // UTF-16 surrogate pair decoding and strict JSON validation.
+        b.clear(); sp.clear(); out.clear()
+        for p in ["EVAL", "local s=cjson.decode('\"\\\\uD83D\\\\uDE00\"') return string.byte(s,1)*16777216+string.byte(s,2)*65536+string.byte(s,3)*256+string.byte(s,4)", "0"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == ":4036991104\r\n"
+        b.clear(); sp.clear(); out.clear()
+        for p in ["EVAL", "local bad = pcall(cjson.decode,'\"\\\\uD83D\"') or pcall(cjson.decode,'01') or pcall(cjson.decode,'1.') or pcall(cjson.decode,'\"\\\\x\"') return bad and 1 or 0", "0"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == ":0\r\n"
+        // Empty object round-trip and table.remove array length.
+        b.clear(); sp.clear(); out.clear()
+        for p in ["EVAL", "local t={1,2} table.remove(t) return cjson.encode(cjson.decode('{}'))..':'..cjson.encode(t)", "0"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == "$6\r\n{}:[1]\r\n"
+
+        // cmsgpack and struct round-trips.
+        b.clear(); sp.clear(); out.clear()
+        for p in ["EVAL", "local p=cmsgpack.pack({a=42,b='hi'}) local u=cmsgpack.unpack(p) return u.a..':'..u.b", "0"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == "$5\r\n42:hi\r\n"
+
+        b.clear(); sp.clear(); out.clear()
+        for p in ["EVAL", "local p=struct.pack('<I4c2',1234,'ok') local n,t=struct.unpack('<I4c2',p) return n..':'..t", "0"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == "$7\r\n1234:ok\r\n"
+
+        // FUNCTION DUMP and RESTORE (REPLACE / FLUSH).
+        b.clear(); sp.clear(); out.clear()
+        for p in ["FUNCTION", "LOAD", "#!lua name=mylib\nredis.register_function('fadd', function(k,a) return tonumber(a[1])+1 end)"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == "$5\r\nmylib\r\n"
+
+        b.clear(); sp.clear(); out.clear()
+        for p in ["FUNCTION", "DUMP"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 0, ServerStats {}, mut ctrl, mut out)
+        let dump_resp = out.view_of().to_vec()
+        let nl = for i in 0..dump_resp.len() { if dump_resp[i] == '\n' { break i } } else { 0 }
+        let dump_payload = dump_resp[nl + 1..dump_resp.len() - 2]
+
+        b.clear(); sp.clear(); out.clear()
+        for p in ["FUNCTION", "FLUSH"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == "+OK\r\n"
+
+        b.clear(); sp.clear(); out.clear()
+        let p0 = b.len(); b.push_str("FUNCTION"); sp.push(Span { start: p0, end: b.len() })
+        let p1 = b.len(); b.push_str("RESTORE"); sp.push(Span { start: p1, end: b.len() })
+        let p2 = b.len(); b.push_bytes(dump_payload); sp.push(Span { start: p2, end: b.len() })
+        execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == "+OK\r\n"
+
+        b.clear(); sp.clear(); out.clear()
+        for p in ["FCALL", "fadd", "0", "9"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == ":10\r\n"
+
+        // Explicit Lua VM memory cap fails cleanly with not enough memory.
+        let vm = LuaVm {}
+        let oom_hit = try {
+            lua_mem_charge(mut vm, LUA_DEFAULT_MEM_LIMIT + 1)?
+            false
+        } catch {
+            LuaError { message } => message == "not enough memory",
+        }
+        assert oom_hit
     }
 }

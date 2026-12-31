@@ -153,11 +153,12 @@ test "Pub/Sub supports RESP2/RESP3 push, pattern subs, subscribed-mode gating, a
         assert pubsub.pending.len() == 2
         let out2 = std.bytes.Bytes.new()
         let out3 = std.bytes.Bytes.new()
-        pubsub_format_delivery(pubsub.pending[0], .Resp2, mut out2)
-        pubsub_format_delivery(pubsub.pending[1], .Resp3, mut out3)
+        pubsub_format_delivery(pubsub, pubsub.pending[0], .Resp2, mut out2)
+        pubsub_format_delivery(pubsub, pubsub.pending[1], .Resp3, mut out3)
         assert out2.to_str()? == "*3\r\n$7\r\nmessage\r\n$4\r\nnews\r\n$5\r\nhello\r\n"
         assert out3.to_str()? == ">4\r\n$8\r\npmessage\r\n$3\r\nne*\r\n$4\r\nnews\r\n$5\r\nhello\r\n"
         pubsub.pending.clear()
+        pubsub.payloads.clear()
 
         // RESET clears subscriptions and proto back to RESP2.
         assert run_feature_cmd(mut store, mut s3, mut pubsub, mut aof, mut ctrl, 0, ["RESET"]) == "+RESET\r\n"
@@ -331,5 +332,276 @@ test "Geo GEOADD, GEOPOS, GEODIST, GEOHASH, GEOSEARCH, GEOSEARCHSTORE, and AOF r
         defer aof_close(move aof2)
         assert run_command(mut s2, 0, ["GEOHASH", "sicily", "Palermo", "Catania"]) == "*2\r\n$11\r\nsqc8b49rny0\r\n$11\r\nsqdtr74hyu0\r\n"
         assert run_command(mut s2, 0, ["GEOSEARCH", "sicily", "FROMLONLAT", "15", "37", "BYRADIUS", "100", "km"]) == "*1\r\n$7\r\nCatania\r\n"
+    }
+}
+
+test "Journal segments handle multi-segment appends, oversized writes, zero-copy peeks, and clear" {
+    let j = Journal {}
+    assert !journal_has_pending(j)
+    assert journal_pending_bytes(j) == 0
+    let big: Vec<u8> = Vec.filled(600000, 'a')
+    journal_append(mut j, big)
+    journal_append(mut j, big)
+    assert j.segments.len() == 2
+    assert journal_pending_bytes(j) == 1200000
+    let first_peek = journal_peek_aof(j)
+    assert first_peek.len() == JOURNAL_SEG_BYTES
+    journal_advance_aof(mut j, first_peek.len())
+    assert j.segments.len() == 1
+    assert journal_pending_bytes(j) == 1200000 - JOURNAL_SEG_BYTES
+    // Oversized single write occupies its own segment.
+    let huge: Vec<u8> = Vec.filled(JOURNAL_SEG_BYTES + 17, 'z')
+    journal_append(mut j, huge)
+    assert j.segments.len() == 2
+    journal_advance_aof(mut j, journal_pending_bytes(j))
+    assert !journal_has_pending(j)
+    assert j.segments.is_empty()
+    journal_append(mut j, "abc")
+    journal_clear(mut j)
+    assert j.tail_offset == 0 && j.aof_cursor == 0 && j.segments.is_empty()
+}
+
+priv fn test_lp_push_backlen(mut out: std.bytes.Bytes, elem_len: u64) {
+    if elem_len <= 127 {
+        out.push_byte(elem_len.to_u8())
+    } else {
+        out.push_byte(((elem_len & 0x7f) | 0x80).to_u8())
+        out.push_byte((elem_len >> 7).to_u8())
+    }
+}
+
+priv fn test_lp_push_str(mut out: std.bytes.Bytes, s: [u8]) {
+    out.push_byte((0x80 | s.len().to_u8()))
+    out.push_bytes(s)
+    test_lp_push_backlen(mut out, 1 + s.len())
+}
+
+priv fn test_id_be16(ms: u64, seq: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(16)
+    b.push_u64_be(ms)
+    b.push_u64_be(seq)
+    b.view_of().to_vec()
+}
+
+test "Streaming RDB handles >128 KiB payloads and decodes RDB_TYPE_STREAM_LISTPACKS_3" {
+    provide { std.sys.MemFs() } {
+        let store = Store {}
+        let big_val: Vec<u8> = Vec.filled(140000, 'Q')
+        set(mut store, "huge", big_val, NO_EXPIRY, 10)
+        let extra: Vec<Store> = []
+        let libs: Vec<FunctionLib> = []
+        rdb_save_file_stream("stream_big.rdb", store, extra, libs, 10, 1010, 1)?
+        let raw = std.sys.Fs.read("stream_big.rdb")?
+        assert raw.len() > 140000
+        let stored_crc = std.bytes.load_u64_le(raw, raw.len() - 8)
+        assert rdb_crc64_with_table(rdb_crc64_table(), raw[0..raw.len() - 8]) == stored_crc
+        let loaded = Store {}
+        let lex: Vec<Store> = []
+        let lfn: Vec<FuncAofEntry> = []
+        rdb_load_file("stream_big.rdb", mut loaded, mut lex, mut lfn, 10, 1010)?
+        let .Some(idx) = lookup(mut loaded, "huge", 10) else { assert false }
+        assert entry_value_len(loaded, idx) == 140000
+
+        // Synthesize a minimal RDB_TYPE_STREAM_LISTPACKS_3 payload with 1 entry, 1 group, 1 consumer, 1 PEL.
+        let lp = std.bytes.Bytes.new()
+        lp.push_u32_le(0u32)
+        lp.push_u16_le(0xffffu16)
+        // Master entry: count=1, deleted=0, num_fields=1, field="f", term="0"
+        test_lp_push_str(mut lp, "1")
+        test_lp_push_str(mut lp, "0")
+        test_lp_push_str(mut lp, "1")
+        test_lp_push_str(mut lp, "f")
+        test_lp_push_str(mut lp, "0")
+        // Entry: flags=2 (same_fields), ms_delta=0, seq_delta=0, val="v", lp_count="4"
+        test_lp_push_str(mut lp, "2")
+        test_lp_push_str(mut lp, "0")
+        test_lp_push_str(mut lp, "0")
+        test_lp_push_str(mut lp, "v")
+        test_lp_push_str(mut lp, "4")
+        lp.push_byte(0xffu8)
+
+        let body = std.bytes.Bytes.new()
+        rdb_write_len(mut body, 1)
+        rdb_write_str(mut body, test_id_be16(1000, 1))
+        rdb_write_str(mut body, lp)
+        // length, last_id, first_id, max_deleted_id, entries_added
+        rdb_write_len(mut body, 1)
+        rdb_write_len(mut body, 1000); rdb_write_len(mut body, 1)
+        rdb_write_len(mut body, 1000); rdb_write_len(mut body, 1)
+        rdb_write_len(mut body, 0); rdb_write_len(mut body, 0)
+        rdb_write_len(mut body, 1)
+        // 1 group, 1 global PEL, 1 consumer with active_ms (v3)
+        rdb_write_len(mut body, 1)
+        rdb_write_str(mut body, "g1")
+        rdb_write_len(mut body, 1000); rdb_write_len(mut body, 1)
+        rdb_write_len(mut body, 1)
+        rdb_write_len(mut body, 1)
+        body.push_bytes(test_id_be16(1000, 1))
+        body.push_u64_le(555u64)
+        rdb_write_len(mut body, 2)
+        rdb_write_len(mut body, 1)
+        rdb_write_str(mut body, "c1")
+        body.push_u64_le(600u64)
+        body.push_u64_le(700u64)
+        rdb_write_len(mut body, 1)
+        body.push_bytes(test_id_be16(1000, 1))
+
+        let s2 = Store {}
+        let dummy_aof = aof_disabled()
+        defer aof_close(move dummy_aof)
+        let pos: u64 = 0
+        rdb_decode_and_insert(mut s2, mut dummy_aof, "rs", RDB_TYPE_STREAM_LISTPACKS_3, body, mut pos, NO_EXPIRY, 10, 1010, 1000, true)?
+        let .Some(sidx) = lookup(mut s2, "rs", 10) else { assert false }
+        let st = s2.streams[s2.entries[sidx].val_word]
+        assert st.length == 1
+        assert st.groups.len() == 1
+        assert st.groups[0].pel.len() == 1
+        assert st.groups[0].consumers[0].active_ms == -300
+        assert st.groups[0].pel[0].delivery_count == 2
+    }
+}
+
+test "Time-sliced compaction scan_revisit preserves swap-moved untouched keys" {
+    let store = Store {}
+    for i in 0..10 {
+        set(mut store, "k$i", "v$i", NO_EXPIRY, 0)
+    }
+    store.scan_active = true
+    store.scan_cursor = 0
+    store.scan_revisit.clear()
+    let cs = CompactStream { active: true }
+    let (done1, used1) = compact_stream_step_store(mut cs, mut store, 0u8, 0, 1000, 5)
+    assert !done1 && used1 == 5 && store.scan_cursor == 5
+    // Remove index 1 so the tail key at index 9 (>= scan_cursor) swap-moves into slot 1.
+    let tail_key = entry_key(store, 9).to_vec()
+    remove_at(mut store, 1)
+    assert !store.scan_revisit.is_empty()
+    let (done2, _) = compact_stream_step_store(mut cs, mut store, 0u8, 0, 1000, 100)
+    assert done2
+    let full = std.bytes.Bytes.new()
+    push_header(mut full)
+    full.push_bytes(cs.chunk_buf)
+    let replayed = Store {}
+    let extra_r: Vec<Store> = []
+    let _ = replay_aof_dbs_full(full, mut replayed, mut extra_r, mut [], 0, 1000)?
+    assert lookup(mut replayed, tail_key, 0) is .Some(_)
+}
+
+test "aof_write_err pauses writes with MISCONF while allowing reads and recovers" {
+    provide { std.sys.MemFs() } {
+        let store = Store {}
+        let aof = aof_disabled()
+        defer aof_close(move aof)
+        let s = Session {}
+        let ps = PubSub {}
+        let ctrl = ServerControl {}
+        let b = std.bytes.Bytes.new()
+        let sp: Vec<Span> = []
+        let out = std.bytes.Bytes.new()
+        for p in ["SET", "rk", "rv"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s, mut aof, mut ps, b, sp, 0, 1000, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == "+OK\r\n"
+
+        aof.aof_write_err = true
+        aof.aof_last_err = "disk full"
+        b.clear(); sp.clear(); out.clear()
+        for p in ["SET", "rk2", "rv2"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s, mut aof, mut ps, b, sp, 0, 1000, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()?.starts_with("-MISCONF")
+        b.clear(); sp.clear(); out.clear()
+        for p in ["GET", "rk"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s, mut aof, mut ps, b, sp, 0, 1000, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == "$2\r\nrv\r\n"
+        b.clear(); sp.clear(); out.clear()
+        for p in ["INFO", "persistence"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s, mut aof, mut ps, b, sp, 0, 1000, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()?.contains("aof_last_write_status:err")
+
+        aof.aof_write_err = false
+        b.clear(); sp.clear(); out.clear()
+        for p in ["SET", "rk2", "rv2"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s, mut aof, mut ps, b, sp, 0, 1000, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == "+OK\r\n"
+    }
+}
+
+test "Config file parsing, CLI override, CONFIG REWRITE, and ACL SAVE/LOAD/LOG/DRYRUN" {
+    provide { std.sys.MemFs() } {
+        let conf_text = "# comment\nport 7000\nmaxmemory 8M\nrequirepass \"p@ss word\"\ndir \"/data\"\nsave 60 10\nappendonly yes\nappendfilename \"my.aof\"\naclfile \"users.acl\"\n"
+        let cfg = Config {}
+        parse_conf_text(conf_text, mut cfg)?
+        assert cfg.addr == "127.0.0.1:7000"
+        assert cfg.max_memory == 8388608
+        assert cfg.password == "p@ss word"
+        assert cfg.rdb_dir == "/data"
+        assert cfg.rdb_save_rules.len() == 1
+        assert cfg.aof_filename == "my.aof"
+        assert cfg.acl_file == "users.acl"
+        let overridden = parse_config_from_base(move cfg, ["--port", "7001"])?
+        assert match overridden {
+            .Run(c) => c.addr == "127.0.0.1:7001" && c.max_memory == 8388608,
+            .PrintAndExit(_) => false,
+        }
+
+        let store = Store { max_memory: 4096 }
+        let aof = aof_disabled()
+        defer aof_close(move aof)
+        let s = Session {}
+        let ps = PubSub {}
+        let ctrl = ServerControl { config_path: "x2b.conf", acl_file: "users.acl" }
+        let b = std.bytes.Bytes.new()
+        let sp: Vec<Span> = []
+        let out = std.bytes.Bytes.new()
+
+        for p in ["CONFIG", "REWRITE"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s, mut aof, mut ps, b, sp, 0, 1000, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == "+OK\r\n"
+        apply_deferred_ops(mut ctrl, mut store, mut aof, 0, 1000)
+        let rewritten = std.sys.Fs.read_text("x2b.conf")?
+        let cfg2 = Config {}
+        parse_conf_text(rewritten, mut cfg2)?
+        assert cfg2.max_memory == 4096 && cfg2.acl_file == "users.acl"
+
+        b.clear(); sp.clear(); out.clear()
+        for p in ["ACL", "SETUSER", "alice", "on", ">secret", "~app:*", "+@read", "-@write"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s, mut aof, mut ps, b, sp, 0, 1000, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == "+OK\r\n"
+        b.clear(); sp.clear(); out.clear()
+        for p in ["ACL", "DRYRUN", "alice", "GET", "app:1"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s, mut aof, mut ps, b, sp, 0, 1000, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == "+OK\r\n"
+        b.clear(); sp.clear(); out.clear()
+        for p in ["ACL", "DRYRUN", "alice", "SET", "app:1", "v"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s, mut aof, mut ps, b, sp, 0, 1000, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()?.contains("no permissions")
+        assert ctrl.acl.log.is_empty()
+
+        let alice_s = Session { user: ['a', 'l', 'i', 'c', 'e'] }
+        b.clear(); sp.clear(); out.clear()
+        for p in ["ACL", "DRYRUN", "alice", "GET", "other:1"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s, mut aof, mut ps, b, sp, 0, 1000, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()?.contains("keys")
+        b.clear(); sp.clear(); out.clear()
+        for p in ["SET", "app:1", "v"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut alice_s, mut aof, mut ps, b, sp, 0, 1000, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()?.starts_with("-NOPERM")
+        b.clear(); sp.clear(); out.clear()
+        for p in ["ACL", "LOG", "1"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s, mut aof, mut ps, b, sp, 0, 1000, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()?.contains("alice") && !out.to_str()?.contains("secret")
+
+        b.clear(); sp.clear(); out.clear()
+        for p in ["ACL", "SAVE"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s, mut aof, mut ps, b, sp, 0, 1000, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == "+OK\r\n"
+        apply_deferred_ops(mut ctrl, mut store, mut aof, 0, 1000)
+        ctrl.acl.users.clear()
+        acl_ensure_default(mut ctrl.acl)
+        b.clear(); sp.clear(); out.clear()
+        for p in ["ACL", "LOAD"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s, mut aof, mut ps, b, sp, 0, 1000, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == "+OK\r\n"
+        apply_deferred_ops(mut ctrl, mut store, mut aof, 0, 1000)
+        assert acl_find_user(ctrl.acl, "alice") is .Some(_)
     }
 }

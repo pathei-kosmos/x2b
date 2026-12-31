@@ -1,10 +1,13 @@
 namespace x2b
 
+// Zero-copy RESP2/RESP3 and inline command parser emitting byte Spans into the caller's input buffer.
+// Enforces pre-auth bounds before allocating argument storage or parsing oversized bulk strings.
+
 const DEFAULT_ARG_LIMIT: u64 = 1024
 const DEFAULT_BULK_LIMIT: u64 = 1048576
 const DEFAULT_REQ_LIMIT: u64 = 4194304
 const DEFAULT_PUBSUB_LIMIT: u64 = 524288
-const MAX_BULK_CAP: u64 = 1310720
+const MAX_BULK_CAP: u64 = 536870912
 const PRE_AUTH_LIMITS: Limits = Limits {
     arg_limit: 10,
     bulk_limit: 16384,
@@ -93,6 +96,80 @@ priv fn length(bytes: [u8], mut at: u64, marker: u8, limit: u64) -> u64 fails { 
 }
 
 @cold
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10u8) }
+    else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10u8) }
+    else { .None }
+}
+
+@cold
+fn inline_unescape_bytes(raw: [u8], mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    let n = raw.len()
+    while i < n {
+        let c = raw[i]
+        if c == '\\' && i + 1 < n {
+            let e = raw[i + 1]
+            if e == 'n' { out.push_byte('\n'); i += 2 }
+            else if e == 'r' { out.push_byte('\r'); i += 2 }
+            else if e == 't' { out.push_byte('\t'); i += 2 }
+            else if e == 'b' { out.push_byte(8u8); i += 2 }
+            else if e == 'a' { out.push_byte(7u8); i += 2 }
+            else if e == '"' { out.push_byte('"'); i += 2 }
+            else if e == '\'' { out.push_byte('\''); i += 2 }
+            else if e == '\\' { out.push_byte('\\'); i += 2 }
+            else if e == 'x' && i + 3 < n {
+                match (hex_val(raw[i + 2]), hex_val(raw[i + 3])) {
+                    (.Some(hi), .Some(lo)) => {
+                        out.push_byte((hi << 4) | lo)
+                        i += 4
+                    },
+                    _ => { out.push_byte(c); i += 1 },
+                }
+            } else {
+                out.push_byte(e)
+                i += 2
+            }
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+}
+
+@cold
+priv fn inline_has_escape(raw: [u8]) -> bool {
+    for b in raw {
+        if b == '\\' { return true }
+    }
+    false
+}
+
+@cold
+fn inline_materialize_escapes(bytes: [u8], spans: [Span], mut scratch: std.bytes.Bytes, mut out_spans: Vec<Span>) -> bool {
+    let any = for sp in spans {
+        if sp.start > 0 && bytes[sp.start - 1] == '"' && inline_has_escape(bytes[sp.start..sp.end]) {
+            break true
+        }
+    } else { false }
+    if !any { return false }
+    scratch.clear()
+    out_spans.clear()
+    for sp in spans {
+        let s = scratch.len()
+        let raw = bytes[sp.start..sp.end]
+        if sp.start > 0 && bytes[sp.start - 1] == '"' && inline_has_escape(raw) {
+            inline_unescape_bytes(raw, mut scratch)
+        } else {
+            scratch.push_bytes(raw)
+        }
+        out_spans.push(Span { start: s, end: scratch.len() })
+    }
+    true
+}
+
+@cold
 priv fn read_inline(bytes: [u8], mut at: u64, mut spans: Vec<Span>, limits: Limits) fails { Incomplete, Invalid } {
     let len = bytes.len()
     let line_start = at
@@ -118,7 +195,11 @@ priv fn read_inline(bytes: [u8], mut at: u64, mut spans: Vec<Span>, limits: Limi
             p += 1
             let start = p
             while p < line_end && bytes[p] != quote {
-                p += 1
+                if quote == '"' && bytes[p] == '\\' && p + 1 < line_end {
+                    p += 2
+                } else {
+                    p += 1
+                }
             }
             if p >= line_end { fail Invalid {} }
             spans.push(Span { start, end: p })

@@ -1,5 +1,9 @@
 namespace x2b
 
+// Linux io_uring server loop. Defers register TLS and client cleanup before ring close so LIFO cancels kernel ops first.
+// User-data words pack operation kind, slot index, and a generation counter to ignore stale CQEs after slot reuse.
+// TLS clients drain pending rx ciphertext inside pump_client whenever input drops below req_limit.
+
 priv const UD_ACCEPT: u64 = 0u64
 priv const UD_TIMEOUT: u64 = 1u64
 priv const UD_CANCEL: u64 = 2u64
@@ -7,6 +11,7 @@ priv const UD_KIND_RECV: u64 = 3u64
 priv const UD_KIND_SEND: u64 = 4u64
 priv const UD_SIGNAL: u64 = 5u64
 priv const UD_TLS_ACCEPT: u64 = 6u64
+priv const UD_KIND_EXTRA_ACCEPT: u64 = 7u64
 priv const TIMEOUT_NS: u64 = 10000000u64
 
 @inline
@@ -67,6 +72,7 @@ priv struct UringClient {
     next: Next = .Read,
     last_active_ms: i64 = 0,
     tls_idx: Option<u64> = .None,
+    paused: bool = false,
 }
 
 @inline
@@ -229,6 +235,7 @@ priv fn finish_slot_close(
     slots[idx].tls_idx = .None
     session_cleanup(mut store, mut ctrl, mut slots[idx].session)
     pubsub_unsubscribe_all(mut pubsub, cid)
+    repl_remove_replica(mut ctrl.repl, cid)
     block_remove_client(mut ctrl.blocked, cid)
     client_meta_remove(mut ctrl, cid)
     slots[idx].raw = -1
@@ -399,11 +406,11 @@ priv fn drain_pubsub_uring(
     mut tls_active: u64,
     pubsub_limit: u64,
 ) needs { std.sys.Net } {
-    if pubsub.pending.is_empty() && pubsub.raw_pushes.is_empty() { return }
+    if pubsub.pending.is_empty() && pubsub.raw_pushes.is_empty() && ctrl.blocked.wake_replies.is_empty() { return }
     let to_close: Vec<u64> = []
     let plain_tmp = std.bytes.Bytes.new()
     for d in pubsub.pending {
-        let msg_len = pubsub_format_delivery_len(d)
+        let msg_len = pubsub_format_delivery_len(pubsub, d)
         for cid in d.targets {
             let idx_opt: Option<u64> = try { .Some(id_to_slot.get(cid)?) } catch { std.NotFound {} => .None }
             let .Some(idx) = idx_opt else { continue }
@@ -414,7 +421,7 @@ priv fn drain_pubsub_uring(
                         to_close.push(idx)
                     } else {
                         let proto = slots[idx].session.proto
-                        pubsub_format_delivery(d, proto, mut slots[idx].output)
+                        pubsub_format_delivery(pubsub, d, proto, mut slots[idx].output)
                         enqueue_send(mut slots, mut send_queue, idx)
                     }
                 },
@@ -425,7 +432,7 @@ priv fn drain_pubsub_uring(
                     } else {
                         plain_tmp.clear()
                         let proto = slots[idx].session.proto
-                        pubsub_format_delivery(d, proto, mut plain_tmp)
+                        pubsub_format_delivery(pubsub, d, proto, mut plain_tmp)
                         if !tls_seal_plain(mut tls_slots, tidx, mut plain_tmp, mut slots[idx].output) {
                             to_close.push(idx)
                         } else {
@@ -437,6 +444,7 @@ priv fn drain_pubsub_uring(
         }
     }
     pubsub.pending.clear()
+    pubsub.payloads.clear()
     for rp in pubsub.raw_pushes {
         let idx_opt: Option<u64> = try { .Some(id_to_slot.get(rp.target)?) } catch { std.NotFound {} => .None }
         let .Some(idx) = idx_opt else { continue }
@@ -467,6 +475,91 @@ priv fn drain_pubsub_uring(
         }
     }
     pubsub.raw_pushes.clear()
+    for rp in ctrl.blocked.wake_replies {
+        let idx_opt: Option<u64> = try { .Some(id_to_slot.get(rp.target)?) } catch { std.NotFound {} => .None }
+        let .Some(idx) = idx_opt else { continue }
+        if idx >= slots.len() || !slots[idx].is_active() || slots[idx].is_closing() { continue }
+        match slots[idx].tls_idx {
+            .None => {
+                if slots[idx].inflight_bytes + slots[idx].output.len() + rp.payload.len() > ctrl.limits.reply_limit {
+                    to_close.push(idx)
+                } else {
+                    slots[idx].output.push_bytes(rp.payload)
+                    enqueue_send(mut slots, mut send_queue, idx)
+                }
+            },
+            .Some(tidx) => {
+                if !tls_is_established(tls_slots, tidx) { continue }
+                if slots[idx].inflight_bytes + slots[idx].output.len() + tls.sealed_len(rp.payload.len()) > ctrl.limits.reply_limit {
+                    to_close.push(idx)
+                } else {
+                    plain_tmp.clear()
+                    plain_tmp.push_bytes(rp.payload)
+                    if !tls_seal_plain(mut tls_slots, tidx, mut plain_tmp, mut slots[idx].output) {
+                        to_close.push(idx)
+                    } else {
+                        enqueue_send(mut slots, mut send_queue, idx)
+                    }
+                }
+            },
+        }
+    }
+    ctrl.blocked.wake_replies.clear()
+    for idx in to_close {
+        if idx < slots.len() && slots[idx].is_active() && !slots[idx].is_closing() {
+            begin_slot_close(mut ring, mut store, mut pubsub, mut ctrl, mut slots, mut free_slots, mut id_to_slot, mut tls_slots, mut tls_free, idx, mut active_clients, mut tls_active)
+        }
+    }
+}
+
+@cold
+priv fn drain_repl_pushes_uring(
+    mut ring: std.sys.Uring,
+    mut ctrl: ServerControl,
+    mut store: Store,
+    mut pubsub: PubSub,
+    mut slots: Vec<UringClient>,
+    mut free_slots: Vec<u64>,
+    mut id_to_slot: Map<u64, u64>,
+    mut tls_slots: Vec<ClientTls>,
+    mut tls_free: Vec<u64>,
+    mut send_queue: Vec<u64>,
+    mut active_clients: u64,
+    mut tls_active: u64,
+) needs { std.sys.Net } {
+    if ctrl.repl.repl_pushes.is_empty() { return }
+    let pushes = std.mem.replace(mut ctrl.repl.repl_pushes, [])
+    let to_close: Vec<u64> = []
+    let plain_tmp = std.bytes.Bytes.new()
+    for rp in pushes {
+        let idx_opt: Option<u64> = try { .Some(id_to_slot.get(rp.target)?) } catch { std.NotFound {} => .None }
+        let .Some(idx) = idx_opt else { continue }
+        if idx >= slots.len() || !slots[idx].is_active() || slots[idx].is_closing() { continue }
+        match slots[idx].tls_idx {
+            .None => {
+                if slots[idx].inflight_bytes + slots[idx].output.len() + rp.payload.len() > REPL_CLIENT_BUF_LIMIT {
+                    to_close.push(idx)
+                } else {
+                    slots[idx].output.push_bytes(rp.payload)
+                    enqueue_send(mut slots, mut send_queue, idx)
+                }
+            },
+            .Some(tidx) => {
+                if !tls_is_established(tls_slots, tidx) { continue }
+                if slots[idx].inflight_bytes + slots[idx].output.len() + tls.sealed_len(rp.payload.len()) > REPL_CLIENT_BUF_LIMIT {
+                    to_close.push(idx)
+                } else {
+                    plain_tmp.clear()
+                    plain_tmp.push_bytes(rp.payload)
+                    if !tls_seal_plain(mut tls_slots, tidx, mut plain_tmp, mut slots[idx].output) {
+                        to_close.push(idx)
+                    } else {
+                        enqueue_send(mut slots, mut send_queue, idx)
+                    }
+                }
+            },
+        }
+    }
     for idx in to_close {
         if idx < slots.len() && slots[idx].is_active() && !slots[idx].is_closing() {
             begin_slot_close(mut ring, mut store, mut pubsub, mut ctrl, mut slots, mut free_slots, mut id_to_slot, mut tls_slots, mut tls_free, idx, mut active_clients, mut tls_active)
@@ -495,7 +588,7 @@ priv fn drain_unblocked_uring(
     mut ctrl: ServerControl,
     mut active_clients: u64,
     mut tls_active: u64,
-) needs { std.sys.Clock, std.sys.Net } {
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net } {
     if ctrl.blocked.unblocked_ids.is_empty() { return }
     let ids = std.mem.replace(mut ctrl.blocked.unblocked_ids, [])
     for cid in ids {
@@ -592,7 +685,7 @@ priv fn pump_client(
     mut ctrl: ServerControl,
     mut active_clients: u64,
     mut tls_active: u64,
-) needs { std.sys.Clock, std.sys.Net } requires idx < slots.len() {
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net } requires idx < slots.len() {
     if !slots[idx].is_active() || slots[idx].is_closing() { return }
     let lim = if slots[idx].session.authenticated { ctrl.limits } else { PRE_AUTH_LIMITS }
     if !slots[idx].is_send_inflight() && (slots[idx].output.len() == 0 || slots[idx].output.len() + lim.bulk_limit + 64 <= lim.reply_limit) {
@@ -613,6 +706,7 @@ priv fn pump_client(
                         mut ctrl,
                         mut slots[idx].output,
                     )
+                    slots[idx].paused = ctrl.pause_until_ms != 0 && now < ctrl.pause_until_ms && slots[idx].next is .Resume
                 },
                 .Some(tidx) => {
                     if tls_has_pending_rx(tls_slots, tidx) && slots[idx].input.len() < lim.req_limit {
@@ -637,6 +731,7 @@ priv fn pump_client(
                             mut ctrl,
                             mut plain_out,
                         )
+                        slots[idx].paused = ctrl.pause_until_ms != 0 && now < ctrl.pause_until_ms && slots[idx].next is .Resume
                         if !tls_seal_plain(mut tls_slots, tidx, mut plain_out, mut slots[idx].output) {
                             slots[idx].next = .Close
                         }
@@ -683,6 +778,7 @@ priv fn uring_accept(
     max_clients: u64,
     now: i64,
     requirepass: str,
+    peer_label: str,
     mut next_id: u64,
     mut active_clients: u64,
     mut tls_active: u64,
@@ -740,7 +836,7 @@ priv fn uring_accept(
                 fresh_idx
             }
             id_to_slot.insert(id, idx)
-            client_meta_add(mut ctrl, id, now)
+            client_meta_add_addr(mut ctrl, id, now, peer_label)
             active_clients += 1
             if idx < slots.len() {
                 enqueue_rearm(mut slots, mut rearm_queue, idx)
@@ -778,12 +874,25 @@ priv fn uring_housekeeping(
     mut accept_armed: bool,
     mut tls_accept_armed: bool,
     mut retry_at_ms: i64,
+    mut tls_retry_at_ms: i64,
     mut next_tick_ms: i64,
-) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Signals } fails { AofError } {
-    reclaim(mut store, now)
-    for i in 0..ctrl.extra_dbs.len() {
-        if store_len(ctrl.extra_dbs[i]) > 0 {
-            reclaim(mut ctrl.extra_dbs[i], now)
+) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Signals } {
+    let want_ev = pubsub.tracking_active > 0 || (ctrl.notify_flags & (NOTIFY_K | NOTIFY_E)) != 0u32
+    if ctrl.active_expire_enabled {
+        store.track_events = want_ev
+        reclaim(mut store, now)
+        store.track_events = false
+        let evicted0 = std.mem.replace(mut store.evicted_or_expired_keys, [])
+        drain_store_events(evicted0, store.sip_key, mut pubsub, ctrl, 0u8)
+        for i in 0..ctrl.extra_dbs.len() {
+            if store_len(ctrl.extra_dbs[i]) > 0 {
+                ctrl.extra_dbs[i].track_events = want_ev
+                reclaim(mut ctrl.extra_dbs[i], now)
+                ctrl.extra_dbs[i].track_events = false
+                let ev_i = std.mem.replace(mut ctrl.extra_dbs[i].evicted_or_expired_keys, [])
+                let sip_i = ctrl.extra_dbs[i].sip_key
+                drain_store_events(ev_i, sip_i, mut pubsub, ctrl, (i + 1).to_u8())
+            }
         }
     }
     if ctrl.pause_until_ms != 0 && now >= ctrl.pause_until_ms {
@@ -796,6 +905,9 @@ priv fn uring_housekeeping(
     if ctrl.blocked.min_deadline_ms > 0 && now >= ctrl.blocked.min_deadline_ms {
         block_expire_timeouts(mut ctrl.blocked, mut pubsub, now)
     }
+    if !ctrl.blocked.pending_wake_keys.is_empty() {
+        drain_pending_wakes(mut store, mut aof, mut pubsub, mut ctrl, now)
+    }
     if idle_timeout_ms > 0 || tls_active > 0 {
         for idx in 0..slots.len() {
             if !slots[idx].is_active() || slots[idx].is_closing() { continue }
@@ -803,23 +915,56 @@ priv fn uring_housekeeping(
                 .Some(tidx) => tls_is_handshake_expired(tls_slots, tidx, now),
                 .None => false,
             }
-            let idle_expired = idle_timeout_ms > 0 && slots[idx].session.sub_count == 0 && now - slots[idx].last_active_ms >= idle_timeout_ms
+            let idle_expired = idle_timeout_ms > 0 && slots[idx].session.sub_count == 0 && !slots[idx].session.blocked && now - slots[idx].last_active_ms >= idle_timeout_ms
             if hs_expired || idle_expired {
                 begin_slot_close(mut ring, mut store, mut pubsub, mut ctrl, mut slots, mut free_slots, mut id_to_slot, mut tls_slots, mut tls_free, idx, mut active_clients, mut tls_active)
             }
         }
     }
-    if !aof.async_mode {
-        aof_tick(mut aof, now)?
-        aof_maybe_compact_dbs(mut aof, mut store, ctrl.extra_dbs, now, now + wall_offset_ms)?
+    if aof.aof_write_err && (journal_has_pending(aof.journal) || aof.dirty) {
+        try {
+            aof_flush(mut aof, now)?
+            if aof.dirty && !journal_has_pending(aof.journal) && !aof.async_mode {
+                if aof.fd is .Some(fd) {
+                    try { std.sys.Fs.sync(fd, .Ordered)? } catch {
+                        err => fail AofError { message: err.kind.message() },
+                    }
+                    aof.dirty = false
+                    aof.aof_write_err = false
+                    aof.aof_last_err = ""
+                }
+            }
+        } catch {
+            AofError { message } => {
+                aof.aof_write_err = true
+                aof.aof_last_err = message
+            },
+        }
+    }
+    if !aof.async_mode && !aof.aof_write_err {
+        try {
+            aof_tick(mut aof, now)?
+            aof_maybe_compact_dbs(mut aof, mut store, ctrl.extra_dbs, now, now + wall_offset_ms)?
+        } catch {
+            AofError { message } => {
+                aof.aof_write_err = true
+                aof.aof_last_err = message
+            },
+        }
+        if rdb_rules_due(ctrl, (now + wall_offset_ms) / 1000) {
+            rdb_sync_save_now(mut ctrl, store, now, wall_offset_ms)
+        }
     }
     if retry_at_ms != 0 && now >= retry_at_ms {
         retry_at_ms = 0
     }
+    if tls_retry_at_ms != 0 && now >= tls_retry_at_ms {
+        tls_retry_at_ms = 0
+    }
     if !accept_armed && active_clients < max_clients && retry_at_ms == 0 {
         accept_armed = std.sys.Uring.push_accept(mut ring, listen_nfd, UD_ACCEPT)
     }
-    if tls_listen_raw >= 0 && !tls_accept_armed && active_clients < max_clients && retry_at_ms == 0 {
+    if tls_listen_raw >= 0 && !tls_accept_armed && active_clients < max_clients && tls_retry_at_ms == 0 {
         let tfd = std.os.from_raw(tls_listen_raw)
         if std.sys.Net.native_fd(tfd) is .Some(tnfd) {
             tls_accept_armed = std.sys.Uring.push_accept(mut ring, tnfd, UD_TLS_ACCEPT)
@@ -834,7 +979,7 @@ priv fn uring_housekeeping(
 fn serve_uring(
     listener: std.os.Fd,
     tls_listen_raw: i32,
-    tls_server: Option<tls.TlsServer>,
+    mut tls_server: Option<tls.TlsServer>,
     move ring: std.sys.Uring,
     move store: Store,
     move extra_dbs: Vec<Store>,
@@ -848,7 +993,8 @@ fn serve_uring(
     rdb_dir: str,
     rdb_filename: str,
     move rdb_save_rules: Vec<SaveRule>,
-) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Signals } fails { AofError } {
+    move boot: BootOpts,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Signals, std.sys.Stdio } fails { AofError } {
     let slots: Vec<UringClient> = Vec.with_capacity(64)
     let tls_slots: Vec<ClientTls> = []
     let tls_free: Vec<u64> = []
@@ -865,16 +1011,55 @@ fn serve_uring(
     let spans: Vec<Span> = Vec.with_capacity(64)
     let batch = batch_frames_new()
     let pubsub = PubSub {}
-    let ctrl = ServerControl { requirepass: requirepass.clone(), limits, idle_timeout_ms, max_clients, extra_dbs: move extra_dbs, rdb_dir: rdb_dir.clone(), rdb_filename: rdb_filename.clone(), rdb_save_rules: move rdb_save_rules, last_save_sec: wall_ms() / 1000 }
+    let BootOpts { config_path, aof_path, aof_filename, acl_file, notify_flags, slowlog_threshold_us, slowlog_max_len, acl_loaded, protected_mode, has_non_loopback_bind, latency_threshold_ms, extra_listeners, extra_addrs, primary_addr, tls_addr, bind_host, listen_port, extra_binds, tls_port, tls_cert_file, tls_key_file, unixsocket, unixsocketperm, backup_dirname, backup_sealed_ttl_s, cluster_boot } = move boot
+    let ctrl = ServerControl {
+        requirepass: requirepass.clone(),
+        limits,
+        idle_timeout_ms,
+        max_clients,
+        notify_flags,
+        slowlog_threshold_us,
+        slowlog_max_len,
+        extra_dbs: move extra_dbs,
+        rdb_dir: rdb_dir.clone(),
+        rdb_filename: rdb_filename.clone(),
+        rdb_save_rules: move rdb_save_rules,
+        bind_host,
+        listen_port,
+        extra_binds,
+        tls_port,
+        tls_cert_file,
+        tls_key_file,
+        unixsocket,
+        unixsocketperm,
+        backup_dirname,
+        backup_sealed_ttl_s,
+        last_save_sec: wall_ms() / 1000,
+        config_path,
+        aof_path,
+        aof_filename,
+        acl_file,
+        protected_mode,
+        has_non_loopback_bind,
+        latency_threshold_ms,
+        cluster: move cluster_boot,
+    }
+    if acl_loaded is .Some(loaded_acl) { ctrl.acl = move loaded_acl }
     if !acl_seed_rng(mut ctrl.acl) {
         fail AofError { message: "failed to seed ACL CSPRNG from OS randomness" }
     }
-    if !aof.funcs.is_empty() { scripts_restore_from_aof(mut ctrl.scripts, store.sip_key, aof.funcs) }
+    let _ = backlog_init_replid(mut ctrl.repl.backlog)
+    if !aof.funcs.is_empty() {
+        let errs = scripts_restore_from_aof(mut ctrl.scripts, store.sip_key, aof.funcs)
+        for e in errs { std.sys.Stdio.eprintln("warn: failed to restore Lua library: $e") }
+    }
     let hard_input_limit = limits.req_limit * 2
     let started_at_ms = now_ms()
     let wall_offset_ms = (std.sys.Clock.wall().ns - std.sys.Clock.now().to_i64()) / 1000000
     let next_tick_ms = started_at_ms + RECLAIM_MS
     let retry_at_ms: i64 = 0
+    let tls_retry_at_ms: i64 = 0
+    let extra_retry_at_ms: Vec<i64> = Vec.filled(extra_listeners.len(), 0)
     let next_id: u64 = 1
     let active_clients: u64 = 0
     let tls_active: u64 = 0
@@ -887,6 +1072,17 @@ fn serve_uring(
         }
         let _ = std.os.into_raw(move tfd)
     }
+    let extra_armed: Vec<bool> = Vec.filled(extra_listeners.len(), false)
+    for ei in 0..extra_listeners.len() {
+        let eraw = extra_listeners[ei]
+        if eraw >= 0 {
+            let efd = std.os.from_raw(eraw)
+            if std.sys.Net.native_fd(efd) is .Some(enfd) {
+                extra_armed[ei] = std.sys.Uring.push_accept(mut ring, enfd, ud_pack(UD_KIND_EXTRA_ACCEPT, ei, 0))
+            }
+            let _ = std.os.into_raw(move efd)
+        }
+    }
     let sig_raw: i32 = match std.sys.Signals.poll_fd(signals) {
         .Some(b) => b.raw_fd(),
         .None => -1,
@@ -894,12 +1090,20 @@ fn serve_uring(
     let has_signal_fd = uring_push_signal_poll(mut ring, sig_raw)
     let signal_armed = has_signal_fd
     let timeout_armed = false
+    let repl_tls: ReplTls = .Closed
+    defer repl_tls_close(move repl_tls)
+    defer migrate_state_close(mut ctrl.migrate)
+    let cbus = ClusterBusState {}
+    if ctrl.cluster.enabled {
+        cbus.listen_raw = cluster_bus_listen(ctrl.bind_host, ctrl.cluster.bus_port)
+    }
+    defer cluster_bus_close(move cbus)
 
     while true {
         if !accept_armed && active_clients < ctrl.max_clients && retry_at_ms == 0 {
             accept_armed = std.sys.Uring.push_accept(mut ring, listen_nfd, UD_ACCEPT)
         }
-        if tls_listen_raw >= 0 && !tls_accept_armed && active_clients < ctrl.max_clients && retry_at_ms == 0 {
+        if tls_listen_raw >= 0 && !tls_accept_armed && active_clients < ctrl.max_clients && tls_retry_at_ms == 0 {
             let tfd = std.os.from_raw(tls_listen_raw)
             if std.sys.Net.native_fd(tfd) is .Some(tnfd) {
                 tls_accept_armed = std.sys.Uring.push_accept(mut ring, tnfd, UD_TLS_ACCEPT)
@@ -909,16 +1113,32 @@ fn serve_uring(
         if has_signal_fd && !signal_armed {
             signal_armed = uring_push_signal_poll(mut ring, sig_raw)
         }
+        for ei in 0..extra_listeners.len() {
+            if !extra_armed[ei] && active_clients < ctrl.max_clients && extra_retry_at_ms[ei] == 0 && extra_listeners[ei] >= 0 {
+                let efd = std.os.from_raw(extra_listeners[ei])
+                if std.sys.Net.native_fd(efd) is .Some(enfd) {
+                    extra_armed[ei] = std.sys.Uring.push_accept(mut ring, enfd, ud_pack(UD_KIND_EXTRA_ACCEPT, ei, 0))
+                }
+                let _ = std.os.into_raw(move efd)
+            }
+        }
         let first_cqe = std.sys.Uring.pop_cqe(mut ring)
         if !first_cqe.ok {
-            let need_timeout = store.expiring_count > 0 || store.expiring_hashes > 0 || aof.dirty || aof.bg_sync_inflight || aof.bg_compact_inflight || retry_at_ms != 0 || !has_signal_fd || (idle_timeout_ms > 0 && active_clients > 0) || ctrl.blocked.min_deadline_ms > 0 || tls_active > 0 || !ctrl.lazy_free.is_empty()
+            let extra_exp = for i in 0..ctrl.extra_dbs.len() {
+                let d = ctrl.extra_dbs[i]
+                if d.expiring_count > 0 || d.expiring_hashes > 0 || d.expiring_sets > 0 { break true }
+            } else { false }
+            let rdb_pending_rule = !ctrl.rdb_filename.is_empty() && !ctrl.rdb_save_rules.is_empty() && ctrl.dirty_changes > 0
+            let need_timeout = store.expiring_count > 0 || store.expiring_hashes > 0 || store.expiring_sets > 0 || extra_exp || rdb_pending_rule || ctrl.bgsave_inflight || aof.dirty || aof.aof_write_err || aof.bg_sync_inflight || aof.bg_compact_inflight || aof.compact_stream.active || retry_at_ms != 0 || !has_signal_fd || (ctrl.idle_timeout_ms > 0 && active_clients > 0) || ctrl.blocked.min_deadline_ms > 0 || tls_active > 0 || !ctrl.lazy_free.is_empty() || ctrl.repl.is_replica || ctrl.repl.has_replicas || !ctrl.repl.waiters.is_empty() || !ctrl.blocked.pending_wake_keys.is_empty()
             if need_timeout && !timeout_armed {
-                let wait_ns: u64 = if ctrl.blocked.min_deadline_ms > 0 {
+                let wait_ns: u64 = if aof.compact_stream.active {
+                    1000000u64
+                } else if ctrl.blocked.min_deadline_ms > 0 {
                     let cur = now_ms()
                     let rem = ctrl.blocked.min_deadline_ms - cur
                     let clamped: i64 = if rem < 1 { 1 } else if rem > 100 { 100 } else { rem }
                     clamped.to_u64() * 1000000u64
-                } else if store.expiring_count > 0 && store.expiring_hashes == 0 && !aof.dirty && !aof.bg_sync_inflight && !aof.bg_compact_inflight && retry_at_ms == 0 && has_signal_fd {
+                } else if store.expiring_count > 0 && store.expiring_hashes == 0 && store.expiring_sets == 0 && !extra_exp && !rdb_pending_rule && !ctrl.bgsave_inflight && !aof.dirty && !aof.bg_sync_inflight && !aof.bg_compact_inflight && retry_at_ms == 0 && has_signal_fd {
                     match next_expiry_ms(store) {
                         .Some(dl) => {
                             let cur = now_ms()
@@ -933,7 +1153,7 @@ fn serve_uring(
                 }
                 timeout_armed = std.sys.Uring.push_timeout(mut ring, wait_ns, UD_TIMEOUT)
             }
-            let wait_min: u32 = if !send_queue.is_empty() || !rearm_queue.is_empty() { 0u32 } else { 1u32 }
+            let wait_min: u32 = if !send_queue.is_empty() || !rearm_queue.is_empty() || aof.compact_stream.active { 0u32 } else { 1u32 }
             let _ = std.sys.Uring.submit_and_wait(mut ring, wait_min)
             first_cqe = std.sys.Uring.pop_cqe(mut ring)
         }
@@ -967,27 +1187,32 @@ fn serve_uring(
                 }
             } else if ud == UD_ACCEPT || ud == UD_TLS_ACCEPT {
                 let is_tls = ud == UD_TLS_ACCEPT
-                if is_tls { tls_accept_armed = false } else { accept_armed = false }
-                uring_accept(
-                    ring,
-                    mut ctrl,
-                    mut slots,
-                    mut free_slots,
-                    mut id_to_slot,
-                    mut tls_slots,
-                    mut tls_free,
-                    mut rearm_queue,
-                    cqe.res,
-                    is_tls,
-                    tls_server,
-                    ctrl.max_clients,
-                    now,
-                    ctrl.requirepass,
-                    mut next_id,
-                    mut active_clients,
-                    mut tls_active,
-                    mut retry_at_ms,
-                )
+                if is_tls {
+                    tls_accept_armed = false
+                    uring_accept(
+                        ring, mut ctrl, mut slots, mut free_slots, mut id_to_slot, mut tls_slots, mut tls_free, mut rearm_queue,
+                        cqe.res, true, tls_server, ctrl.max_clients, now, ctrl.requirepass, tls_addr,
+                        mut next_id, mut active_clients, mut tls_active, mut tls_retry_at_ms,
+                    )
+                } else {
+                    accept_armed = false
+                    uring_accept(
+                        ring, mut ctrl, mut slots, mut free_slots, mut id_to_slot, mut tls_slots, mut tls_free, mut rearm_queue,
+                        cqe.res, false, tls_server, ctrl.max_clients, now, ctrl.requirepass, primary_addr,
+                        mut next_id, mut active_clients, mut tls_active, mut retry_at_ms,
+                    )
+                }
+            } else if kind == UD_KIND_EXTRA_ACCEPT {
+                let ei = ud_idx(ud)
+                if ei < extra_armed.len() { extra_armed[ei] = false }
+                let eaddr = if ei < extra_addrs.len() { extra_addrs[ei].clone() } else { "127.0.0.1:0" }
+                if ei < extra_retry_at_ms.len() {
+                    uring_accept(
+                        ring, mut ctrl, mut slots, mut free_slots, mut id_to_slot, mut tls_slots, mut tls_free, mut rearm_queue,
+                        cqe.res, false, tls_server, ctrl.max_clients, now, ctrl.requirepass, eaddr,
+                        mut next_id, mut active_clients, mut tls_active, mut extra_retry_at_ms[ei],
+                    )
+                }
             } else if kind == UD_KIND_RECV {
                 let idx = ud_idx(ud)
                 let gen = ud_gen(ud)
@@ -1197,28 +1422,50 @@ fn serve_uring(
         }
 
         // Flush durable AOF writes once per CQE batch before posting any replies.
-        aof_flush(mut aof, now)?
+        try { aof_flush(mut aof, now)? } catch {
+            AofError { message } => {
+                aof.aof_write_err = true
+                aof.aof_last_err = message
+                if aof.sync is .Always {
+                    for idx in send_queue {
+                        if slots[idx].is_active() && !slots[idx].is_closing() {
+                            begin_slot_close(mut ring, mut store, mut pubsub, mut ctrl, mut slots, mut free_slots, mut id_to_slot, mut tls_slots, mut tls_free, idx, mut active_clients, mut tls_active)
+                        }
+                    }
+                    send_queue.clear()
+                }
+            },
+        }
+        if ctrl.appendonly_toggle is .Some(_) || ctrl.acl_save_pending || ctrl.acl_load_pending || ctrl.config_rewrite_pending {
+            apply_deferred_ops(mut ctrl, mut store, mut aof, now, wall_offset_ms)
+        }
         if aof.async_mode || bg is .Some(_) {
             let cur_bg = std.mem.replace(mut bg, .None)
             match move cur_bg {
                 .Some(w) => {
-                    let tick_err: Option<AofError> = try {
+                    try {
                         async_aof_tick(mut w, mut aof, mut store, mut ctrl, now, wall_offset_ms)?
-                        .None
                     } catch {
-                        err => .Some(err),
+                        AofError { message } => {
+                            aof.aof_write_err = true
+                            aof.aof_last_err = message
+                        },
                     }
                     let prev = std.mem.replace(mut bg, .Some(move w))
                     match move prev {
                         .Some(extra) => async_aof_stop(move extra, mut aof),
                         .None => (),
                     }
-                    if tick_err is .Some(err) { fail err }
                 },
                 .None => (),
             }
-        } else if aof.compact_requested {
-            aof_compact_dbs(mut aof, mut store, ctrl.extra_dbs, now, now + wall_offset_ms)?
+        } else if aof.compact_requested && !aof.aof_write_err {
+            try { aof_compact_dbs(mut aof, mut store, ctrl.extra_dbs, now, now + wall_offset_ms)? } catch {
+                AofError { message } => {
+                    aof.aof_write_err = true
+                    aof.aof_last_err = message
+                },
+            }
         }
         if ctrl.rdb_save_pending {
             ctrl.rdb_save_pending = false
@@ -1230,7 +1477,7 @@ fn serve_uring(
         }
 
         // Deliver any Pub/Sub fanout messages before queueing sends.
-        if !pubsub.pending.is_empty() || !pubsub.raw_pushes.is_empty() {
+        if !ctrl.blocked.wake_replies.is_empty() || !pubsub.pending.is_empty() || !pubsub.raw_pushes.is_empty() {
             drain_pubsub_uring(mut ring, mut pubsub, mut store, mut ctrl, mut slots, mut free_slots, mut id_to_slot, mut tls_slots, mut tls_free, mut send_queue, mut active_clients, mut tls_active, limits.pubsub_limit)
         }
         if !ctrl.blocked.unblocked_ids.is_empty() {
@@ -1244,16 +1491,12 @@ fn serve_uring(
             drain_kills_uring(mut ring, mut ctrl, mut store, mut pubsub, mut slots, mut free_slots, mut id_to_slot, mut tls_slots, mut tls_free, mut active_clients, mut tls_active)
         }
 
-        // Queue replies and re-arms into the SQ. The top-of-loop submit_and_wait submits them in one syscall.
-        flush_send_queue(mut ring, mut store, mut pubsub, mut ctrl, mut slots, mut free_slots, mut id_to_slot, mut tls_slots, mut tls_free, mut send_queue, mut active_clients, mut tls_active)
-        flush_rearm_queue(mut ring, mut slots, mut rearm_queue)
-
         if ctrl.shutdown_requested {
             return
         }
 
-        if now >= next_tick_ms || store.expiring_count > 0 || aof.dirty || retry_at_ms != 0 || (ctrl.blocked.min_deadline_ms > 0 && now >= ctrl.blocked.min_deadline_ms) || !ctrl.lazy_free.is_empty() {
-            if now >= next_tick_ms || (ctrl.blocked.min_deadline_ms > 0 && now >= ctrl.blocked.min_deadline_ms) || !ctrl.lazy_free.is_empty() {
+        if now >= next_tick_ms || store.expiring_count > 0 || aof.dirty || aof.aof_write_err || retry_at_ms != 0 || (ctrl.blocked.min_deadline_ms > 0 && now >= ctrl.blocked.min_deadline_ms) || !ctrl.lazy_free.is_empty() {
+            if now >= next_tick_ms || aof.aof_write_err || (ctrl.blocked.min_deadline_ms > 0 && now >= ctrl.blocked.min_deadline_ms) || !ctrl.lazy_free.is_empty() {
                 if uring_housekeeping(
                     mut ring,
                     listen_nfd,
@@ -1273,26 +1516,64 @@ fn serve_uring(
                     ctrl.max_clients,
                     mut active_clients,
                     mut tls_active,
-                    idle_timeout_ms,
+                    ctrl.idle_timeout_ms,
                     mut accept_armed,
                     mut tls_accept_armed,
                     mut retry_at_ms,
+                    mut tls_retry_at_ms,
                     mut next_tick_ms,
-                )? {
+                ) {
                     return
                 }
-                if !pubsub.raw_pushes.is_empty() {
-                    drain_pubsub_uring(mut ring, mut pubsub, mut store, mut ctrl, mut slots, mut free_slots, mut id_to_slot, mut tls_slots, mut tls_free, mut send_queue, mut active_clients, mut tls_active, limits.pubsub_limit)
+                if ctrl.pause_until_ms == 0 {
+                    for pidx in 0..slots.len() {
+                        if slots[pidx].is_active() && !slots[pidx].is_closing() && slots[pidx].paused {
+                            slots[pidx].paused = false
+                            pump_client(
+                                mut ring, mut store, mut aof, mut pubsub, mut spans, mut batch,
+                                mut slots, mut free_slots, mut id_to_slot, mut tls_slots, mut tls_free, mut send_queue, mut rearm_queue,
+                                pidx, now, wall_offset_ms, stats, mut ctrl, mut active_clients, mut tls_active,
+                            )
+                        }
+                    }
                 }
-                if !ctrl.blocked.unblocked_ids.is_empty() {
-                    drain_unblocked_uring(
-                        mut ring, mut store, mut aof, mut pubsub, mut spans, mut batch,
-                        mut slots, mut free_slots, mut id_to_slot, mut tls_slots, mut tls_free, mut send_queue, mut rearm_queue,
-                        now, wall_offset_ms, stats, mut ctrl, mut active_clients, mut tls_active,
-                    )
+                for ei in 0..extra_retry_at_ms.len() {
+                    if extra_retry_at_ms[ei] != 0 && now >= extra_retry_at_ms[ei] {
+                        extra_retry_at_ms[ei] = 0
+                    }
                 }
             }
         }
+        if ctrl.tls_reload_pending {
+            maybe_reload_tls(mut ctrl, mut tls_server)
+        }
+        if ctrl.backup.active_base_pending || ctrl.backup.active_seal_pending || ctrl.backup.active_abort_pending || ctrl.backup.cleanup_pending || !aof.backup_delta.is_empty() {
+            backup_tick(mut ctrl, store, mut aof, now, wall_offset_ms)
+        }
+        if ctrl.repl.has_replicas || !ctrl.repl.waiters.is_empty() || ctrl.repl.rdb_snapshot_pending || ctrl.repl.is_replica || ctrl.repl.link_disconnect_req {
+            repl_tick(mut ctrl, mut store, mut aof, mut pubsub, mut repl_tls, now, wall_offset_ms, stats)
+        }
+        if !ctrl.repl.repl_pushes.is_empty() {
+            drain_repl_pushes_uring(mut ring, mut ctrl, mut store, mut pubsub, mut slots, mut free_slots, mut id_to_slot, mut tls_slots, mut tls_free, mut send_queue, mut active_clients, mut tls_active)
+        }
+        if !ctrl.migrate.pending.is_empty() || !ctrl.migrate.pool.is_empty() {
+            migrate_tick(mut ctrl, mut store, mut aof, now)
+        }
+        if ctrl.cluster.enabled {
+            cluster_bus_tick(mut cbus, mut ctrl.cluster, mut pubsub, tls_server, ctrl.repl.tls_ca_cert_file, now)
+        }
+        if !ctrl.blocked.wake_replies.is_empty() || !pubsub.raw_pushes.is_empty() {
+            drain_pubsub_uring(mut ring, mut pubsub, mut store, mut ctrl, mut slots, mut free_slots, mut id_to_slot, mut tls_slots, mut tls_free, mut send_queue, mut active_clients, mut tls_active, limits.pubsub_limit)
+        }
+        if !ctrl.blocked.unblocked_ids.is_empty() {
+            drain_unblocked_uring(
+                mut ring, mut store, mut aof, mut pubsub, mut spans, mut batch,
+                mut slots, mut free_slots, mut id_to_slot, mut tls_slots, mut tls_free, mut send_queue, mut rearm_queue,
+                now, wall_offset_ms, stats, mut ctrl, mut active_clients, mut tls_active,
+            )
+        }
+        flush_send_queue(mut ring, mut store, mut pubsub, mut ctrl, mut slots, mut free_slots, mut id_to_slot, mut tls_slots, mut tls_free, mut send_queue, mut active_clients, mut tls_active)
+        flush_rearm_queue(mut ring, mut slots, mut rearm_queue)
     }
 }
 

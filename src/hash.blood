@@ -1,0 +1,604 @@
+namespace x2b
+
+// Small hashes stay inline in a BytePool listpack (<= 32 fields and <= 4 KiB).
+// Larger hashes promote to HashVal with a SwissTable index and optional per-field TTLs.
+// min_field_exp lets read/reclaim skip scanning field_exp when nothing has expired yet.
+
+const HASH_PACKED_MAX_FIELDS: u64 = 32
+const HASH_PACKED_MAX_BYTES: u64 = 4096
+priv const HASH_DEMOTE_FIELDS: u64 = 16
+priv const HASH_DEMOTE_BYTES: u64 = 2048
+
+priv const COLL_OVERHEAD: u64 = 64
+priv const ARENA_MAX_BYTES: u64 = 0x7fffffffu64
+
+@inline
+@overflow(wrap)
+priv fn coll_table_cap(ctrl: [u8]) -> u64 {
+    let n = ctrl.len()
+    if n <= 32 { 0 } else { n - 32 }
+}
+
+@inline
+@overflow(wrap)
+priv fn coll_set_ctrl(mut ctrl: Vec<u8>, cap: u64, slot: u64, val: u8) requires cap >= 32 && slot < cap && ctrl.len() == cap + 32 {
+    ctrl[slot] = val
+    if slot < 32 {
+        ctrl[cap + slot] = val
+    }
+}
+
+priv fn vec_push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xffu16).to_u8())
+    out.push(((v >> 8) & 0xffu16).to_u8())
+}
+
+priv fn vec_put_u16_le(mut out: Vec<u8>, at: u64, v: u16) {
+    out[at] = (v & 0xffu16).to_u8()
+    out[at + 1] = ((v >> 8) & 0xffu16).to_u8()
+}
+
+priv fn vec_push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8) & 0xffu32).to_u8())
+    out.push(((v >> 16) & 0xffu32).to_u8())
+    out.push(((v >> 24) & 0xffu32).to_u8())
+}
+
+priv fn vec_put_u32_le(mut out: Vec<u8>, at: u64, v: u32) {
+    out[at] = (v & 0xffu32).to_u8()
+    out[at + 1] = ((v >> 8) & 0xffu32).to_u8()
+    out[at + 2] = ((v >> 16) & 0xffu32).to_u8()
+    out[at + 3] = ((v >> 24) & 0xffu32).to_u8()
+}
+
+priv fn vec_push_u64_le(mut out: Vec<u8>, v: u64) {
+    vec_push_u32_le(mut out, (v & 0xffffffffu64).to_u32())
+    vec_push_u32_le(mut out, (v >> 32).to_u32())
+}
+
+priv fn vec_put_u64_le(mut out: Vec<u8>, at: u64, v: u64) {
+    vec_put_u32_le(mut out, at, (v & 0xffffffffu64).to_u32())
+    vec_put_u32_le(mut out, at + 4, (v >> 32).to_u32())
+}
+
+// Compact hash (HashPacked in BytePool)
+
+priv fn hash_packed_count(bytes: [u8]) -> u64 {
+    if bytes.len() < 2 { return 0 }
+    std.bytes.load_u16_le(bytes, 0).to_u64()
+}
+
+priv fn hash_packed_find(bytes: [u8], field: [u8]) -> Option<(u64, u64, u64)> {
+    let count = hash_packed_count(bytes)
+    let pos: u64 = 2
+    for _ in 0..count {
+        if pos + 4 > bytes.len() { return .None }
+        let flen = std.bytes.load_u16_le(bytes, pos).to_u64()
+        let vlen = std.bytes.load_u16_le(bytes, pos + 2).to_u64()
+        let fstart = pos + 4
+        let vstart = fstart + flen
+        let next = vstart + vlen
+        if next > bytes.len() { return .None }
+        if flen == field.len() && std.bytes.eq(bytes[fstart..vstart], field) {
+            return .Some((pos, vstart, vlen))
+        }
+        pos = next
+    }
+    .None
+}
+
+priv fn hash_packed_get(bytes: [u8], field: [u8]) -> Option<[u8]> from { bytes } {
+    let .Some((_, vstart, vlen)) = hash_packed_find(bytes, field) else { return .None }
+    .Some(bytes[vstart..vstart + vlen])
+}
+
+priv fn hash_packed_set_into(bytes: [u8], field: [u8], value: [u8], mut out: Vec<u8>) -> bool {
+    out.clear()
+    let count = hash_packed_count(bytes)
+    let updated = false
+    vec_push_u16_le(mut out, 0u16)
+    let pos: u64 = 2
+    for _ in 0..count {
+        let flen = std.bytes.load_u16_le(bytes, pos).to_u64()
+        let vlen = std.bytes.load_u16_le(bytes, pos + 2).to_u64()
+        let fstart = pos + 4
+        let vstart = fstart + flen
+        let next = vstart + vlen
+        let fbytes = bytes[fstart..vstart]
+        if !updated && flen == field.len() && std.bytes.eq(fbytes, field) {
+            vec_push_u16_le(mut out, field.len().to_u16())
+            vec_push_u16_le(mut out, value.len().to_u16())
+            out.push_bytes(field)
+            out.push_bytes(value)
+            updated = true
+        } else {
+            vec_push_u16_le(mut out, flen.to_u16())
+            vec_push_u16_le(mut out, vlen.to_u16())
+            out.push_bytes(fbytes)
+            out.push_bytes(bytes[vstart..next])
+        }
+        pos = next
+    }
+    let new_count = if updated { count } else {
+        vec_push_u16_le(mut out, field.len().to_u16())
+        vec_push_u16_le(mut out, value.len().to_u16())
+        out.push_bytes(field)
+        out.push_bytes(value)
+        count + 1
+    }
+    vec_put_u16_le(mut out, 0, new_count.to_u16())
+    !updated
+}
+
+priv fn hash_packed_del_into(bytes: [u8], field: [u8], mut out: Vec<u8>) -> bool {
+    out.clear()
+    let count = hash_packed_count(bytes)
+    let removed = false
+    vec_push_u16_le(mut out, 0u16)
+    let pos: u64 = 2
+    for _ in 0..count {
+        let flen = std.bytes.load_u16_le(bytes, pos).to_u64()
+        let vlen = std.bytes.load_u16_le(bytes, pos + 2).to_u64()
+        let fstart = pos + 4
+        let vstart = fstart + flen
+        let next = vstart + vlen
+        let fbytes = bytes[fstart..vstart]
+        if !removed && flen == field.len() && std.bytes.eq(fbytes, field) {
+            removed = true
+        } else {
+            vec_push_u16_le(mut out, flen.to_u16())
+            vec_push_u16_le(mut out, vlen.to_u16())
+            out.push_bytes(fbytes)
+            out.push_bytes(bytes[vstart..next])
+        }
+        pos = next
+    }
+    let new_count = if removed { count - 1 } else { count }
+    vec_put_u16_le(mut out, 0, new_count.to_u16())
+    removed
+}
+
+priv fn hash_packed_can_fit(bytes: [u8], field: [u8], value: [u8]) -> bool {
+    let count = hash_packed_count(bytes)
+    let cur_len = if bytes.len() < 2 { 2 } else { bytes.len() }
+    match hash_packed_find(bytes, field) {
+        .Some((_, _, old_vlen)) => {
+            if value.len() > 65535 || field.len() > 65535 { return false }
+            let projected = cur_len - old_vlen + value.len()
+            count <= HASH_PACKED_MAX_FIELDS && projected <= HASH_PACKED_MAX_BYTES
+        },
+        .None => {
+            if value.len() > 65535 || field.len() > 65535 { return false }
+            let projected = cur_len + 4 + field.len() + value.len()
+            count + 1 <= HASH_PACKED_MAX_FIELDS && projected <= HASH_PACKED_MAX_BYTES
+        },
+    }
+}
+
+// Large hash (HashVal with SIMD u8x32 SwissTable)
+
+@derive(Copy)
+struct HashEntry {
+    f_off: u32,
+    f_len: u32,
+    v_off: u32,
+    v_len: u32,
+    h32: u32,
+}
+
+struct HashVal {
+    data: Vec<u8> = [],
+    live_bytes: u64 = 0,
+    fields: Vec<HashEntry> = [],
+    field_exp: Vec<i64> = [],
+    field_exp_count: u64 = 0,
+    min_field_exp: i64 = NO_EXPIRY,
+    ctrl: Vec<u8> = [],
+    slots: Vec<u32> = [],
+    byte_cost: u64 = 0,
+}
+
+priv fn hash_val_reset(mut h: HashVal) {
+    h.data = []
+    h.live_bytes = 0
+    h.fields = []
+    h.field_exp = []
+    h.field_exp_count = 0
+    h.min_field_exp = NO_EXPIRY
+    h.ctrl = []
+    h.slots = []
+    h.byte_cost = 0
+}
+
+priv fn hash_val_recompute_cost(mut h: HashVal) {
+    let exp_bytes: u64 = if h.field_exp_count > 0 { h.fields.len() * 8 } else { 0 }
+    h.byte_cost = COLL_OVERHEAD + h.live_bytes + h.fields.len() * 20 + exp_bytes
+}
+
+fn hash_val_allocated_bytes(h: HashVal) -> u64 {
+    h.data.cap() + h.fields.cap() * 20 + h.field_exp.cap() * 8 + h.ctrl.cap() + h.slots.cap() * 4
+}
+
+@inline
+priv fn hash_val_field_expiry(h: HashVal, idx: u64) -> i64 {
+    if h.field_exp_count == 0 || idx >= h.field_exp.len() { NO_EXPIRY } else { h.field_exp[idx] }
+}
+
+@inline
+priv fn hash_val_field_is_expired(h: HashVal, idx: u64, now_ms: i64) -> bool {
+    if now_ms == NO_EXPIRY || h.field_exp_count == 0 || idx >= h.field_exp.len() { return false }
+    let exp = h.field_exp[idx]
+    exp != NO_EXPIRY && now_ms >= exp
+}
+
+priv fn hash_val_set_field_expiry(mut h: HashVal, idx: u64, exp: i64) {
+    if exp == NO_EXPIRY {
+        if h.field_exp_count == 0 || idx >= h.field_exp.len() { return }
+        if h.field_exp[idx] != NO_EXPIRY {
+            h.field_exp[idx] = NO_EXPIRY
+            h.field_exp_count -= 1
+            if h.field_exp_count == 0 {
+                h.field_exp = []
+                h.min_field_exp = NO_EXPIRY
+                hash_val_recompute_cost(mut h)
+            }
+        }
+        return
+    }
+    if h.field_exp.len() < h.fields.len() {
+        let filled: Vec<i64> = Vec.filled(h.fields.len(), NO_EXPIRY)
+        for i in 0..h.field_exp.len() {
+            filled[i] = h.field_exp[i]
+        }
+        h.field_exp = move filled
+    }
+    if h.field_exp[idx] == NO_EXPIRY {
+        h.field_exp_count += 1
+    }
+    h.field_exp[idx] = exp
+    if h.min_field_exp == NO_EXPIRY || exp < h.min_field_exp {
+        h.min_field_exp = exp
+    }
+    hash_val_recompute_cost(mut h)
+}
+
+priv fn hash_val_purge_expired(mut h: HashVal, sip_key: std.crypto.SipKey, now_ms: i64) -> u64 {
+    if now_ms == NO_EXPIRY || h.field_exp_count == 0 || (h.min_field_exp != NO_EXPIRY && now_ms < h.min_field_exp) { return 0 }
+    let removed: u64 = 0
+    let i = h.fields.len()
+    while i > 0 {
+        i -= 1
+        if hash_val_field_is_expired(h, i, now_ms) {
+            let fe = h.fields[i]
+            let fb = h.data[fe.f_off.to_u64()..fe.f_off.to_u64() + fe.f_len.to_u64()].to_vec()
+            let _ = hash_val_del(mut h, sip_key, fb)
+            removed += 1
+        }
+    }
+    if h.field_exp_count == 0 {
+        h.min_field_exp = NO_EXPIRY
+    } else {
+        let next_min: i64 = NO_EXPIRY
+        for fe in h.field_exp {
+            if fe != NO_EXPIRY && (next_min == NO_EXPIRY || fe < next_min) {
+                next_min = fe
+            }
+        }
+        h.min_field_exp = next_min
+    }
+    removed
+}
+
+@overflow(wrap)
+priv fn hash_val_rehash(mut h: HashVal, new_cap: u64) {
+    let cap: u64 = if new_cap < 32 { 32 } else { new_cap }
+    let ctrl: Vec<u8> = Vec.filled(cap + 32, CTRL_EMPTY)
+    let slots: Vec<u32> = Vec.filled(cap, 0u32)
+    let mask = cap - 1
+    let empty_vec = std.simd.u8x32.splat(CTRL_EMPTY)
+    for i in 0..h.fields.len() {
+        let h32 = h.fields[i].h32.to_u64()
+        let tag = ctrl_tag(h32)
+        let pos = h32 & mask
+        let slot = pos
+        while true {
+            let group = std.simd.u8x32.load_slice(ctrl, pos)
+            let empties = std.simd.boolx32.bitmask(group == empty_vec)
+            if empties != 0u32 {
+                let bit = std.u32.trailing_zeros(empties).to_u64()
+                slot = (pos + bit) & mask
+                break
+            }
+            pos = (pos + 32) & mask
+        }
+        coll_set_ctrl(mut ctrl, cap, slot, tag)
+        slots[slot] = i.to_u32()
+    }
+    h.ctrl = move ctrl
+    h.slots = move slots
+}
+
+priv fn hash_val_ensure_cap(mut h: HashVal) {
+    let cap = coll_table_cap(h.ctrl)
+    if cap == 0 {
+        hash_val_rehash(mut h, 32)
+    } else if (h.fields.len() + 1) * 4 > cap * 3 {
+        hash_val_rehash(mut h, cap * 2)
+    }
+}
+
+@overflow(wrap)
+priv fn hash_val_insert_slot(mut h: HashVal, idx: u64, h32: u64) {
+    let cap = coll_table_cap(h.ctrl)
+    let mask = cap - 1
+    let tag = ctrl_tag(h32)
+    let empty_vec = std.simd.u8x32.splat(CTRL_EMPTY)
+    let pos = h32 & mask
+    let slot = pos
+    while true {
+        let group = std.simd.u8x32.load_slice(h.ctrl, pos)
+        let empties = std.simd.boolx32.bitmask(group == empty_vec)
+        if empties != 0u32 {
+            let bit = std.u32.trailing_zeros(empties).to_u64()
+            slot = (pos + bit) & mask
+            break
+        }
+        pos = (pos + 32) & mask
+    }
+    coll_set_ctrl(mut h.ctrl, cap, slot, tag)
+    h.slots[slot] = idx.to_u32()
+}
+
+@overflow(wrap)
+priv fn hash_val_find(h: HashVal, field: [u8], h32: u64) -> Option<(u64, u64)> {
+    let cap = coll_table_cap(h.ctrl)
+    if cap == 0 { return .None }
+    let mask = cap - 1
+    let tag = ctrl_tag(h32)
+    let tag_vec = std.simd.u8x32.splat(tag)
+    let empty_vec = std.simd.u8x32.splat(CTRL_EMPTY)
+    let pos = h32 & mask
+    let scanned: u64 = 0
+    while scanned < cap {
+        let group = std.simd.u8x32.load_slice(h.ctrl, pos)
+        let matches = std.simd.boolx32.bitmask(group == tag_vec)
+        while matches != 0u32 {
+            let bit = std.u32.trailing_zeros(matches).to_u64()
+            let s = (pos + bit) & mask
+            let idx = h.slots[s].to_u64()
+            let fe = h.fields[idx]
+            if fe.h32.to_u64() == h32 && fe.f_len.to_u64() == field.len() {
+                let fo = fe.f_off.to_u64()
+                if std.bytes.eq(h.data[fo..fo + fe.f_len.to_u64()], field) {
+                    return .Some((idx, s))
+                }
+            }
+            matches = matches & (matches - 1u32)
+        }
+        if std.simd.boolx32.bitmask(group == empty_vec) != 0u32 {
+            return .None
+        }
+        pos = (pos + 32) & mask
+        scanned += 32
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn hash_val_find_slot_by_idx(h: HashVal, entry_idx: u64, h32: u64) -> u64 {
+    let cap = coll_table_cap(h.ctrl)
+    let mask = cap - 1
+    let tag = ctrl_tag(h32)
+    let target = entry_idx.to_u32()
+    let tag_vec = std.simd.u8x32.splat(tag)
+    let pos = h32 & mask
+    let scanned: u64 = 0
+    while scanned < cap {
+        let group = std.simd.u8x32.load_slice(h.ctrl, pos)
+        let matches = std.simd.boolx32.bitmask(group == tag_vec)
+        while matches != 0u32 {
+            let bit = std.u32.trailing_zeros(matches).to_u64()
+            let s = (pos + bit) & mask
+            if h.slots[s] == target {
+                return s
+            }
+            matches = matches & (matches - 1u32)
+        }
+        pos = (pos + 32) & mask
+        scanned += 32
+    }
+    pos
+}
+
+@overflow(wrap)
+priv fn hash_val_delete_slot(mut h: HashVal, slot: u64) {
+    let cap = coll_table_cap(h.ctrl)
+    let mask = cap - 1
+    let hole = slot
+    let scan = (hole + 1) & mask
+    while h.ctrl[scan] != CTRL_EMPTY {
+        let eidx = h.slots[scan].to_u64()
+        let home = h.fields[eidx].h32.to_u64() & mask
+        let dist_scan = (scan - home) & mask
+        let dist_hole = (scan - hole) & mask
+        if dist_scan >= dist_hole {
+            coll_set_ctrl(mut h.ctrl, cap, hole, h.ctrl[scan])
+            h.slots[hole] = h.slots[scan]
+            hole = scan
+        }
+        scan = (scan + 1) & mask
+    }
+    coll_set_ctrl(mut h.ctrl, cap, hole, CTRL_EMPTY)
+}
+
+priv fn hash_val_compact_now(mut h: HashVal) {
+    let ndata: Vec<u8> = Vec.with_capacity_u8(h.live_bytes)
+    for i in 0..h.fields.len() {
+        let fe = h.fields[i]
+        let nfo = ndata.len().to_u32()
+        ndata.push_bytes(h.data[fe.f_off.to_u64()..fe.f_off.to_u64() + fe.f_len.to_u64()])
+        let nvo = ndata.len().to_u32()
+        ndata.push_bytes(h.data[fe.v_off.to_u64()..fe.v_off.to_u64() + fe.v_len.to_u64()])
+        h.fields[i].f_off = nfo
+        h.fields[i].v_off = nvo
+    }
+    h.data = move ndata
+}
+
+priv fn hash_val_maybe_compact(mut h: HashVal) {
+    if h.data.len() <= h.live_bytes * 2 + 4096 { return }
+    hash_val_compact_now(mut h)
+}
+
+priv fn hash_val_ensure_arena(mut h: HashVal, add_len: u64) fails { OutOfMemory } {
+    if add_len > ARENA_MAX_BYTES { fail OutOfMemory {} }
+    if h.data.len() <= ARENA_MAX_BYTES - add_len { return }
+    hash_val_compact_now(mut h)
+    if h.data.len() > ARENA_MAX_BYTES - add_len { fail OutOfMemory {} }
+}
+
+fn hash_val_can_fit_arena(h: HashVal, add_bytes: u64) -> bool {
+    add_bytes <= ARENA_MAX_BYTES && h.live_bytes <= ARENA_MAX_BYTES - add_bytes
+}
+
+fn hash_val_get(h: HashVal, sip_key: std.crypto.SipKey, field: [u8]) -> Option<[u8]> from { h } {
+    let h32 = hash_key(sip_key, field)
+    let .Some((idx, _)) = hash_val_find(h, field, h32) else { return .None }
+    let fe = h.fields[idx]
+    let vo = fe.v_off.to_u64()
+    .Some(h.data[vo..vo + fe.v_len.to_u64()])
+}
+
+fn hash_val_set(mut h: HashVal, sip_key: std.crypto.SipKey, field: [u8], value: [u8]) -> bool fails { OutOfMemory } {
+    let h32 = hash_key(sip_key, field)
+    if hash_val_find(h, field, h32) is .Some((idx, _)) {
+        let fe = h.fields[idx]
+        let old_vlen = fe.v_len.to_u64()
+        let nlen = value.len()
+        if old_vlen >= nlen {
+            if nlen > 0 {
+                std.Vec.copy_from_slice(mut h.data, fe.v_off.to_u64(), value, 0, nlen)
+            }
+            h.fields[idx].v_len = nlen.to_u32()
+            h.live_bytes = h.live_bytes - old_vlen + nlen
+            hash_val_maybe_compact(mut h)
+        } else {
+            hash_val_ensure_arena(mut h, nlen)?
+            let vo = h.data.len().to_u32()
+            h.data.push_bytes(value)
+            h.fields[idx].v_off = vo
+            h.fields[idx].v_len = nlen.to_u32()
+            h.live_bytes = h.live_bytes - old_vlen + nlen
+            hash_val_maybe_compact(mut h)
+        }
+        hash_val_set_field_expiry(mut h, idx, NO_EXPIRY)
+        hash_val_recompute_cost(mut h)
+        false
+    } else {
+        hash_val_ensure_arena(mut h, field.len() + value.len())?
+        hash_val_ensure_cap(mut h)
+        let fo = h.data.len().to_u32()
+        h.data.push_bytes(field)
+        let vo = h.data.len().to_u32()
+        h.data.push_bytes(value)
+        let idx = h.fields.len()
+        h.fields.push(HashEntry {
+            f_off: fo,
+            f_len: field.len().to_u32(),
+            v_off: vo,
+            v_len: value.len().to_u32(),
+            h32: h32.to_u32(),
+        })
+        if h.field_exp_count > 0 {
+            h.field_exp.push(NO_EXPIRY)
+        }
+        hash_val_insert_slot(mut h, idx, h32)
+        h.live_bytes += field.len() + value.len()
+        hash_val_recompute_cost(mut h)
+        true
+    }
+}
+
+fn hash_val_del(mut h: HashVal, sip_key: std.crypto.SipKey, field: [u8]) -> bool {
+    let h32 = hash_key(sip_key, field)
+    let .Some((idx, slot)) = hash_val_find(h, field, h32) else { return false }
+    let fe = h.fields[idx]
+    hash_val_delete_slot(mut h, slot)
+    h.live_bytes -= fe.f_len.to_u64() + fe.v_len.to_u64()
+    let last = h.fields.len() - 1
+    if h.field_exp_count > 0 && idx < h.field_exp.len() {
+        if h.field_exp[idx] != NO_EXPIRY {
+            h.field_exp_count -= 1
+        }
+        if idx != last && last < h.field_exp.len() {
+            h.field_exp[idx] = h.field_exp[last]
+        }
+        if last < h.field_exp.len() {
+            h.field_exp.truncate(last)
+        }
+        if h.field_exp_count == 0 {
+            h.field_exp = []
+            h.min_field_exp = NO_EXPIRY
+        }
+    }
+    if idx != last {
+        let moved = h.fields[last]
+        h.fields[idx] = moved
+        let mslot = hash_val_find_slot_by_idx(h, last, moved.h32.to_u64())
+        h.slots[mslot] = idx.to_u32()
+    }
+    h.fields.truncate(last)
+    hash_val_maybe_compact(mut h)
+    hash_val_recompute_cost(mut h)
+    true
+}
+
+priv fn hash_val_can_demote(h: HashVal) -> bool {
+    if h.field_exp_count > 0 { return false }
+    let n = h.fields.len()
+    if n == 0 || n > HASH_DEMOTE_FIELDS { return false }
+    let projected: u64 = 2
+    for fe in h.fields {
+        let fl = fe.f_len.to_u64()
+        let vl = fe.v_len.to_u64()
+        if fl > 65535 || vl > 65535 { return false }
+        projected += 4 + fl + vl
+        if projected > HASH_DEMOTE_BYTES { return false }
+    }
+    true
+}
+
+priv fn hash_val_demote_into(h: HashVal, mut out: Vec<u8>) {
+    out.clear()
+    let n = h.fields.len()
+    vec_push_u16_le(mut out, n.to_u16())
+    for fe in h.fields {
+        let fo = fe.f_off.to_u64()
+        let fl = fe.f_len.to_u64()
+        let vo = fe.v_off.to_u64()
+        let vl = fe.v_len.to_u64()
+        vec_push_u16_le(mut out, fl.to_u16())
+        vec_push_u16_le(mut out, vl.to_u16())
+        out.push_bytes(h.data[fo..fo + fl])
+        out.push_bytes(h.data[vo..vo + vl])
+    }
+}
+
+priv fn hash_promote_from_packed(packed: [u8], sip_key: std.crypto.SipKey) -> HashVal fails { OutOfMemory } {
+    let h = HashVal {}
+    let count = hash_packed_count(packed)
+    let pos: u64 = 2
+    for _ in 0..count {
+        let flen = std.bytes.load_u16_le(packed, pos).to_u64()
+        let vlen = std.bytes.load_u16_le(packed, pos + 2).to_u64()
+        let fstart = pos + 4
+        let vstart = fstart + flen
+        let next = vstart + vlen
+        let _ = hash_val_set(mut h, sip_key, packed[fstart..vstart], packed[vstart..next])?
+        pos = next
+    }
+    h
+}
+
+// Compact list (ListPacked in BytePool: [count: u16][len0: u16][bytes0]...)

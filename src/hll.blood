@@ -1,5 +1,7 @@
 namespace x2b
 
+// HyperLogLog uses a compact sparse run-length encoding until growth triggers promotion to 16384 dense 6-bit registers.
+
 priv const HLL_REGISTERS: u64 = 16384
 priv const HLL_SPARSE_MAX: u64 = 512
 priv const HLL_OVERHEAD: u64 = 64
@@ -276,13 +278,12 @@ fn exec_hll_cmd(
                     let est: u64 = 0
                     if !h0.is_dense {
                         let new_regs: u64 = 0
-                        let seen: Vec<u64> = Vec.with_capacity(count - 2)
+                        let seen: [u64; 256] = [0u64; 256]
                         for i in 2..count {
                             let (reg, _) = hll_pat_len(arg(bytes, spans, i))
-                            let dup = for sr in seen {
-                                if sr == reg { break true }
-                            } else { false }
-                            if dup { continue }
+                            let word_i = reg >> 6
+                            let bit = 1u64 << (reg & 63u64)
+                            if (seen[word_i] & bit) != 0u64 { continue }
                             let target_reg = reg.to_u32()
                             let lo: u64 = 0
                             let hi: u64 = h0.sparse.len()
@@ -292,7 +293,7 @@ fn exec_hll_cmd(
                             }
                             let already = lo < h0.sparse.len() && (h0.sparse[lo] >> 8) == target_reg
                             if !already {
-                                seen.push(reg)
+                                seen[word_i] = seen[word_i] | bit
                                 new_regs += 1
                             }
                         }
@@ -429,6 +430,81 @@ fn exec_hll_cmd(
             note_key_mutated(mut store, dst)
             out.push_str("+OK\r\n")
         },
+        .PfDebug => {
+            if count != 3 { return wrong_arity(mut out, "pfdebug") }
+            let sub = arg(bytes, spans, 1)
+            let key = arg(bytes, spans, 2)
+            let .Some(idx) = lookup(mut store, key, now_ms) else {
+                out.push_str("-ERR The specified key does not exist\r\n")
+                return
+            }
+            if !(entry_kind(store, idx) is .Hll) { fail WrongType {} }
+            let h = store.hlls[store.entries[idx].val_word]
+            if eq_letters(sub, "getreg") {
+                out.push_str("*${HLL_REGISTERS}\r\n")
+                if h.is_dense {
+                    for i in 0..HLL_REGISTERS { number(mut out, h.dense[i].to_i64()) }
+                } else {
+                    let sidx: u64 = 0
+                    for i in 0..HLL_REGISTERS {
+                        let v: i64 = 0
+                        if sidx < h.sparse.len() && (h.sparse[sidx] >> 8).to_u64() == i {
+                            v = (h.sparse[sidx] & 0xffu32).to_i64()
+                            sidx += 1
+                        }
+                        number(mut out, v)
+                    }
+                }
+            } else if eq_letters(sub, "encoding") {
+                out.push_str(if h.is_dense { "+dense\r\n" } else { "+sparse\r\n" })
+            } else if eq_letters(sub, "decode") {
+                let s = ""
+                if h.is_dense {
+                    let i: u64 = 0
+                    while i < HLL_REGISTERS {
+                        let v = h.dense[i]
+                        let run: u64 = 1
+                        while i + run < HLL_REGISTERS && h.dense[i + run] == v { run += 1 }
+                        if !s.is_empty() { s.push(" ") }
+                        s.push("v:${v}x${run}")
+                        i += run
+                    }
+                } else {
+                    for entry in h.sparse {
+                        if !s.is_empty() { s.push(" ") }
+                        s.push("r:${entry >> 8}v:${entry & 0xffu32}")
+                    }
+                }
+                bulk(mut out, s)
+            } else if eq_letters(sub, "simdcache") {
+                out.push_str("+disabled\r\n")
+            } else {
+                out.push_str("-ERR unknown PFDEBUG subcommand\r\n")
+            }
+        },
+        .PfSelftest => {
+            if count != 1 { return wrong_arity(mut out, "pfselftest") }
+            if hll_selftest() { out.push_str("+OK\r\n") }
+            else { out.push_str("-ERR HLL self test failed\r\n") }
+        },
         _ => out.push_str("-ERR unknown command\r\n"),
     }
+}
+
+priv fn hll_selftest() -> bool {
+    let h = HllVal {}
+    for i in 0..1000 {
+        let s = "hll-elem-$i"
+        let _ = hll_add(mut h, s)
+    }
+    let c = hll_count(h)
+    if c < 920 || c > 1080 { return false }
+    let raw = std.bytes.Bytes.new()
+    hll_encode_payload(h, mut raw)
+    let .Some(decoded) = hll_decode_payload(h.is_dense, raw) else { return false }
+    hll_count(decoded) == c
+}
+
+test "HLL PFSELFTEST passes" {
+    assert hll_selftest()
 }

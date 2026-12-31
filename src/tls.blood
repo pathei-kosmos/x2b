@@ -1,5 +1,9 @@
 namespace x2b
 
+// Pure-Blood TLS 1.3 state machine built on pkg/tls with zero C FFI.
+// ClientTls keeps Failed distinct from Closed so broken handshakes/sessions always recycle their slot index.
+// Handshakes expire after TLS_HANDSHAKE_TIMEOUT_MS, and PeerClosed sends a reciprocal close_notify alert.
+
 priv const TLS_HANDSHAKE_TIMEOUT_MS: i64 = 5000
 
 @derive(Copy)
@@ -290,6 +294,142 @@ priv fn tls_seal_plain(
         other => {
             plain_out.clear()
             tls_entry_close(move other)
+            false
+        },
+    }
+}
+
+enum ReplTls {
+    Closed
+    Handshaking { hs: tls.TlsHandshake, rx: std.bytes.Bytes }
+    Established { session: tls.Session, rx: std.bytes.Bytes }
+}
+
+priv fn repl_tls_close(move st: ReplTls) {
+    match move st {
+        .Handshaking { hs, rx: _ } => { let _ = tls.TlsHandshake.abort(move hs) },
+        .Established { session, rx: _ } => tls.Session.abort(move session),
+        .Closed => (),
+    }
+}
+
+priv fn repl_tls_reset(mut st: ReplTls) {
+    let old = std.mem.replace(mut st, .Closed)
+    repl_tls_close(move old)
+}
+
+priv fn repl_tls_start(host: str, ca_cert_path: str) -> ReplTls needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { ConfigError } {
+    if ca_cert_path.is_empty() {
+        fail ConfigError { message: "tls-replication requires tls-ca-cert-file" }
+    }
+    let ca_pem = std.bytes.Bytes.new()
+    try {
+        std.sys.Fs.read_into(ca_cert_path, mut ca_pem)?
+    } catch {
+        err => fail ConfigError { message: "Cannot read tls-ca-cert-file '$ca_cert_path': ${err.kind.message()}" },
+    }
+    let roots = try { tls.TrustStore.from_pem(ca_pem)? } catch {
+        _ => fail ConfigError { message: "Invalid PEM in tls-ca-cert-file '$ca_cert_path'" },
+    }
+    let sname = try { tls.ServerName.parse(host)? } catch {
+        _ => fail ConfigError { message: "Invalid TLS server name '$host'" },
+    }
+    let seed = try { tls_random_seed()? } catch {
+        errno => fail ConfigError { message: "RNG failure starting TLS client: OS error ${errno.code}" },
+    }
+    let cfg = tls.ClientConfig { server_name: move sname, roots: move roots }
+    let now_ts = std.sys.Clock.wall()
+    let hs = tls.TlsHandshake.client(move cfg, seed, now_ts)
+    .Handshaking { hs: move hs, rx: std.bytes.Bytes.new() }
+}
+
+priv fn repl_tls_step(mut st: ReplTls, wire_in: [u8], mut plain_in: std.bytes.Bytes, mut wire_out: std.bytes.Bytes) -> TlsStep {
+    let cur = std.mem.replace(mut st, .Closed)
+    match move cur {
+        .Handshaking { hs, rx } => {
+            let rx_buf = rx
+            if !wire_in.is_empty() { rx_buf.push_bytes(wire_in) }
+            let step_res: Result<tls.Progress, tls.Error> = try {
+                .Ok(tls.TlsHandshake.step(move hs, mut rx_buf, mut wire_out)?)
+            } catch {
+                e => .Err(e),
+            }
+            match move step_res {
+                .Ok(.NeedMore { hs: nhs }) => {
+                    let prev = std.mem.replace(mut st, .Handshaking { hs: move nhs, rx: move rx_buf })
+                    repl_tls_close(move prev)
+                    .NeedMore
+                },
+                .Ok(.Established { session, peer: _ }) => {
+                    let prev = std.mem.replace(mut st, .Established { session: move session, rx: move rx_buf })
+                    repl_tls_close(move prev)
+                    .Established
+                },
+                .Err(_) => .Error,
+            }
+        },
+        .Established { session, rx } => {
+            let sess = session
+            let rx_buf = rx
+            if !wire_in.is_empty() { rx_buf.push_bytes(wire_in) }
+            let got_data = false
+            let out_step = TlsStep.NeedMore
+            while true {
+                let prev_len = plain_in.len()
+                let op_res: Result<tls.Opened, tls.Error> = try {
+                    .Ok(tls.Session.open(mut sess, mut rx_buf, mut plain_in, mut wire_out)?)
+                } catch {
+                    e => .Err(e),
+                }
+                match op_res {
+                    .Ok(.NeedMore) => break,
+                    .Ok(.Data) => { if plain_in.len() > prev_len { got_data = true } },
+                    .Ok(.Handled) => continue,
+                    .Ok(.PeerClosed) => {
+                        tls.Session.close_notify_in_place(mut sess, mut wire_out)
+                        out_step = .PeerClosed
+                        break
+                    },
+                    .Err(_) => {
+                        tls.Session.abort(move sess)
+                        return .Error
+                    },
+                }
+            }
+            let prev = std.mem.replace(mut st, .Established { session: move sess, rx: move rx_buf })
+            repl_tls_close(move prev)
+            if out_step is .PeerClosed { .PeerClosed }
+            else if got_data { .Data }
+            else { out_step }
+        },
+        .Closed => .Error,
+    }
+}
+
+priv fn repl_tls_seal(mut st: ReplTls, mut plain_out: std.bytes.Bytes, mut wire_out: std.bytes.Bytes) -> bool {
+    if plain_out.is_empty() { return true }
+    let cur = std.mem.replace(mut st, .Closed)
+    match move cur {
+        .Established { session, rx } => {
+            let sess = session
+            let need = tls.sealed_len(plain_out.len())
+            if wire_out.cap() - wire_out.len() < need { wire_out.reserve(need) }
+            let ok = match tls.Session.seal(mut sess, plain_out, mut wire_out) {
+                .Ok(()) => true,
+                .Err(_) => false,
+            }
+            plain_out.clear()
+            if ok {
+                let prev = std.mem.replace(mut st, .Established { session: move sess, rx: move rx })
+                repl_tls_close(move prev)
+            } else {
+                tls.Session.abort(move sess)
+            }
+            ok
+        },
+        other => {
+            plain_out.clear()
+            repl_tls_close(move other)
             false
         },
     }

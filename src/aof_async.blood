@@ -1,17 +1,35 @@
 namespace x2b
 
+priv const COMPACT_SLICE_ENTRIES: u64 = 512
+priv const COMPACT_CHUNK_BYTES: u64 = 65536
+
 priv enum BgJob {
     Sync { path: str, seq: u64 },
-    Compact { path: str, mode: u32, snapshot: Vec<u8> },
-    RdbSave { path: str, data: Vec<u8>, saved_at_sec: i64, seq: u64 },
+    CompactBegin { path: str, mode: u32, gen: u64 },
+    CompactChunk { bytes: Vec<u8> },
+    CompactEnd,
+    CompactAbort,
+    RdbBegin { path: str, seq: u64 },
+    RdbChunk { bytes: Vec<u8> },
+    RdbEnd { saved_at_sec: i64 },
+    RdbAbort,
     Stop,
 }
 
 priv enum BgResult {
     SyncDone { ok: bool, message: str, seq: u64 },
-    CompactReady { tmp_path: str, written: u64 },
-    CompactErr { message: str },
+    CompactReady { tmp_path: str, written: u64, gen: u64 },
+    CompactErr { message: str, gen: u64 },
     RdbDone { ok: bool, message: str, saved_at_sec: i64 },
+}
+
+priv linear struct BgOutHandle {
+    path: str,
+    tmp_path: str,
+    fd: std.os.Fd,
+    written: u64,
+    failed: bool,
+    gen: u64 = 0,
 }
 
 priv linear struct BgWorkerArgs {
@@ -19,16 +37,41 @@ priv linear struct BgWorkerArgs {
     tx: std.sync.Sink<BgResult>,
 }
 
+struct RdbStreamState {
+    active: bool = false,
+    db_idx: u8 = 0u8,
+    wrote_header: bool = false,
+    wrote_db_header: bool = false,
+    saved_at_sec: i64 = 0,
+    w: RdbStreamWriter = RdbStreamWriter { crc_table: [] },
+}
+
 linear struct AsyncAof {
     tx: std.sync.Sink<BgJob>,
     rx: std.sync.Channel<BgResult>,
     worker: std.sys.Thread<()>,
+    rdb_stream: RdbStreamState = RdbStreamState {},
+}
+
+priv fn bg_out_abort(move h: Option<BgOutHandle>) needs { std.sys.Fs } {
+    match move h {
+        .Some(out) => {
+            let BgOutHandle { tmp_path, fd, .. } = move out
+            std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.remove(tmp_path) ?? ()
+        },
+        .None => (),
+    }
 }
 
 priv fn bg_worker_run(move args: BgWorkerArgs) needs { std.sys.Fs } {
     let BgWorkerArgs { rx, tx } = move args
     defer std.sync.Channel.release(move rx)
     defer std.sync.Sink.release(move tx)
+    let compact_out: Option<BgOutHandle> = .None
+    let rdb_out: Option<BgOutHandle> = .None
+    defer bg_out_abort(move compact_out)
+    defer bg_out_abort(move rdb_out)
     while true {
         let job = try {
             std.sync.Channel.recv(rx)?
@@ -47,36 +90,153 @@ priv fn bg_worker_run(move args: BgWorkerArgs) needs { std.sys.Fs } {
                 }
                 let _ = std.sync.Sink.send(tx, move res)
             },
-            .Compact { path, mode, snapshot } => {
-                let res: BgResult = try {
+            .CompactBegin { path, mode, gen } => {
+                let prev = std.mem.replace(mut compact_out, .None)
+                bg_out_abort(move prev)
+                try {
                     let (tmp_path, tmp_fd) = open_compacted_tmp(path, mode)?
-                    let write_ok: BgResult = try {
-                        std.sys.set_file_mode(tmp_fd, mode) ?? ()
-                        std.sys.Fs.write_all(tmp_fd, snapshot)?
-                        std.sys.Fs.sync(tmp_fd, .Ordered)?
-                        std.sys.Fs.close_quiet(move tmp_fd)
-                        .CompactReady { tmp_path, written: snapshot.len() }
-                    } catch {
-                        err => {
-                            std.sys.Fs.close_quiet(move tmp_fd)
-                            std.sys.Fs.remove(tmp_path) ?? ()
-                            .CompactErr { message: err.kind.message() }
-                        },
-                    }
-                    write_ok
+                    std.sys.set_file_mode(tmp_fd, mode) ?? ()
+                    let old_c = std.mem.replace(mut compact_out, .Some(BgOutHandle { path, tmp_path, fd: move tmp_fd, written: 0, failed: false, gen }))
+                    bg_out_abort(move old_c)
                 } catch {
-                    err => .CompactErr { message: err.kind.message() },
+                    err => {
+                        let _ = std.sync.Sink.send(tx, .CompactErr { message: err.kind.message(), gen })
+                    },
                 }
-                let _ = std.sync.Sink.send(tx, move res)
             },
-            .RdbSave { path, data, saved_at_sec, seq } => {
-                let res: BgResult = try {
-                    rdb_save_file(path, data, seq)?
-                    .RdbDone { ok: true, message: "", saved_at_sec }
-                } catch {
-                    RdbError { message } => .RdbDone { ok: false, message, saved_at_sec },
+            .CompactChunk { bytes } => {
+                if !bytes.is_empty() {
+                    let cur = std.mem.replace(mut compact_out, .None)
+                    match move cur {
+                        .Some(h) => {
+                            let BgOutHandle { path, tmp_path, fd, written, failed, gen } = move h
+                            if !failed {
+                                try {
+                                    std.sys.Fs.write_all(fd, bytes)?
+                                    written += bytes.len()
+                                } catch {
+                                    err => {
+                                        failed = true
+                                        let _ = std.sync.Sink.send(tx, .CompactErr { message: err.kind.message(), gen })
+                                    },
+                                }
+                            }
+                            let prev_c = std.mem.replace(mut compact_out, .Some(BgOutHandle { path, tmp_path, fd: move fd, written, failed, gen }))
+                            bg_out_abort(move prev_c)
+                        },
+                        .None => (),
+                    }
                 }
-                let _ = std.sync.Sink.send(tx, move res)
+            },
+            .CompactEnd => {
+                let cur = std.mem.replace(mut compact_out, .None)
+                match move cur {
+                    .Some(h) => {
+                        let BgOutHandle { tmp_path, fd, written, failed, gen, .. } = move h
+                        if failed {
+                            std.sys.Fs.close_quiet(move fd)
+                            std.sys.Fs.remove(tmp_path) ?? ()
+                        } else {
+                            let sync_err: Option<str> = try {
+                                std.sys.Fs.sync(fd, .Ordered)?
+                                .None
+                            } catch {
+                                err => .Some(err.kind.message()),
+                            }
+                            std.sys.Fs.close_quiet(move fd)
+                            let res: BgResult = if sync_err is .Some(msg) {
+                                std.sys.Fs.remove(tmp_path) ?? ()
+                                .CompactErr { message: msg, gen }
+                            } else {
+                                .CompactReady { tmp_path: tmp_path.clone(), written, gen }
+                            }
+                            let _ = std.sync.Sink.send(tx, move res)
+                        }
+                    },
+                    .None => (),
+                }
+            },
+            .CompactAbort => {
+                let prev = std.mem.replace(mut compact_out, .None)
+                bg_out_abort(move prev)
+            },
+            .RdbBegin { path, seq } => {
+                let prev = std.mem.replace(mut rdb_out, .None)
+                bg_out_abort(move prev)
+                let tmp_path = "${path}.tmp.${seq}"
+                try {
+                    let fd = std.sys.Fs.open(tmp_path, .ReadWriteCreateTrunc)?
+                    let old_r = std.mem.replace(mut rdb_out, .Some(BgOutHandle { path, tmp_path, fd: move fd, written: 0, failed: false }))
+                    bg_out_abort(move old_r)
+                } catch {
+                    err => {
+                        let _ = std.sync.Sink.send(tx, .RdbDone { ok: false, message: err.kind.message(), saved_at_sec: 0 })
+                    },
+                }
+            },
+            .RdbChunk { bytes } => {
+                if !bytes.is_empty() {
+                    let cur = std.mem.replace(mut rdb_out, .None)
+                    match move cur {
+                        .Some(h) => {
+                            let BgOutHandle { path, tmp_path, fd, written, failed } = move h
+                            if !failed {
+                                try {
+                                    std.sys.Fs.write_all(fd, bytes)?
+                                    written += bytes.len()
+                                } catch {
+                                    err => {
+                                        failed = true
+                                        let _ = std.sync.Sink.send(tx, .RdbDone { ok: false, message: err.kind.message(), saved_at_sec: 0 })
+                                    },
+                                }
+                            }
+                            let prev_r = std.mem.replace(mut rdb_out, .Some(BgOutHandle { path, tmp_path, fd: move fd, written, failed }))
+                            bg_out_abort(move prev_r)
+                        },
+                        .None => (),
+                    }
+                }
+            },
+            .RdbEnd { saved_at_sec } => {
+                let cur = std.mem.replace(mut rdb_out, .None)
+                match move cur {
+                    .Some(h) => {
+                        let BgOutHandle { path, tmp_path, fd, failed, .. } = move h
+                        if failed {
+                            std.sys.Fs.close_quiet(move fd)
+                            std.sys.Fs.remove(tmp_path) ?? ()
+                        } else {
+                            let sync_err: Option<str> = try {
+                                std.sys.Fs.sync(fd, .Ordered)?
+                                .None
+                            } catch {
+                                err => .Some(err.kind.message()),
+                            }
+                            std.sys.Fs.close_quiet(move fd)
+                            let res: BgResult = if sync_err is .Some(msg) {
+                                std.sys.Fs.remove(tmp_path) ?? ()
+                                .RdbDone { ok: false, message: msg, saved_at_sec }
+                            } else {
+                                try {
+                                    std.sys.Fs.rename(tmp_path, path)?
+                                    .RdbDone { ok: true, message: "", saved_at_sec }
+                                } catch {
+                                    err => {
+                                        std.sys.Fs.remove(tmp_path) ?? ()
+                                        .RdbDone { ok: false, message: err.kind.message(), saved_at_sec }
+                                    },
+                                }
+                            }
+                            let _ = std.sync.Sink.send(tx, move res)
+                        }
+                    },
+                    .None => (),
+                }
+            },
+            .RdbAbort => {
+                let prev = std.mem.replace(mut rdb_out, .None)
+                bg_out_abort(move prev)
             },
             .Stop => break,
         }
@@ -161,6 +321,9 @@ priv fn finalize_compact_ready(mut aof: Aof, tmp_path: str, written: u64, now_ms
         .Some(h) => std.sys.Fs.close_quiet(move h),
         .None => (),
     }
+    if aof.rewrite_buf.is_empty() {
+        aof.current_db = 0u8
+    }
     aof.rewrite_buf.clear()
     aof.rewriting = false
     aof.bg_compact_inflight = false
@@ -170,8 +333,338 @@ priv fn finalize_compact_ready(mut aof: Aof, tmp_path: str, written: u64, now_ms
     aof.dirty = false
     aof.compact_retry_at_ms = 0
     aof.last_sync_ms = now_ms
+    aof.aof_write_err = false
+    aof.aof_last_err = ""
     try { sync_parent_dir(aof.path)? } catch {
         err => fail AofError { message: err.kind.message() },
+    }
+}
+
+priv fn bg_reset_scans(mut store: Store, mut extra_dbs: Vec<Store>) {
+    store.scan_active = false
+    store.scan_rdb = false
+    store.scan_cursor = 0
+    store.scan_revisit.clear()
+    store.scan_emitted.clear()
+    store.scan_cow_buf.clear()
+    for i in 0..extra_dbs.len() {
+        extra_dbs[i].scan_active = false
+        extra_dbs[i].scan_rdb = false
+        extra_dbs[i].scan_cursor = 0
+        extra_dbs[i].scan_revisit.clear()
+        extra_dbs[i].scan_emitted.clear()
+        extra_dbs[i].scan_cow_buf.clear()
+    }
+}
+
+priv fn compact_stream_drain_cow(mut cs: CompactStream, mut s: Store, db_num: u8) {
+    if s.scan_cow_buf.is_empty() { return }
+    if db_num > 0u8 {
+        encode_select(mut cs.chunk_buf, db_num)
+        cs.wrote_extra = true
+        cs.wrote_db_header = false
+    } else if cs.wrote_extra {
+        encode_select(mut cs.chunk_buf, 0u8)
+        cs.wrote_db_header = false
+    }
+    cs.chunk_buf.push_bytes(s.scan_cow_buf)
+    s.scan_cow_buf.clear()
+}
+
+priv fn compact_stream_flush(mut bg: AsyncAof, mut cs: CompactStream) -> bool {
+    if cs.chunk_buf.is_empty() { return true }
+    let data = cs.chunk_buf.view_of().to_vec()
+    cs.chunk_buf.clear()
+    match std.sync.Sink.try_send(bg.tx, .CompactChunk { bytes: move data }) {
+        .Ok(()) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn compact_stream_step_store(
+    mut cs: CompactStream,
+    mut s: Store,
+    db_num: u8,
+    mono_now_ms: i64,
+    wall_now_ms: i64,
+    budget: u64,
+) -> (bool, u64) {
+    let used: u64 = 0
+    while used < budget {
+        let idx: u64 = 0
+        if !s.scan_revisit.is_empty() {
+            let last = s.scan_revisit.len() - 1
+            idx = s.scan_revisit[last]
+            s.scan_revisit.truncate(last)
+            if idx >= store_len(s) { continue }
+        } else if s.scan_cursor < store_len(s) {
+            idx = s.scan_cursor
+            s.scan_cursor += 1
+        } else {
+            return (true, used)
+        }
+        used += 1
+        if scan_bit_get(s, idx) { continue }
+        scan_bit_set(mut s, idx)
+        if entry_is_expired(s, idx, mono_now_ms) { continue }
+        if hash_all_fields_expired(s, idx, mono_now_ms) { continue }
+        if set_all_members_expired(s, idx, mono_now_ms) { continue }
+        if db_num > 0u8 && !cs.wrote_db_header {
+            encode_select(mut cs.chunk_buf, db_num)
+            cs.wrote_db_header = true
+            cs.wrote_extra = true
+        } else if db_num == 0u8 && cs.wrote_extra && !cs.wrote_db_header {
+            encode_select(mut cs.chunk_buf, 0u8)
+            cs.wrote_db_header = true
+        }
+        encode_compacted_entry(mut cs.chunk_buf, s, idx, mono_now_ms, wall_now_ms)
+        if cs.chunk_buf.len() >= COMPACT_CHUNK_BYTES {
+            return (false, used)
+        }
+    }
+    (false, used)
+}
+
+priv fn compact_stream_tick(
+    mut bg: AsyncAof,
+    mut aof: Aof,
+    mut store: Store,
+    mut ctrl: ServerControl,
+    now_ms: i64,
+    wall_offset_ms: i64,
+) {
+    let wall_now_ms = now_ms + wall_offset_ms
+    if !aof.rewriting {
+        // Rewrite was aborted (for example rewrite_buf cap exceeded).
+        let _ = std.sync.Sink.try_send(bg.tx, .CompactAbort)
+        aof.compact_stream.active = false
+        aof.bg_compact_inflight = false
+        bg_reset_scans(mut store, mut ctrl.extra_dbs)
+        return
+    }
+    if !aof.compact_stream.wrote_funcs {
+        push_header(mut aof.compact_stream.chunk_buf)
+        for fe in aof.funcs {
+            encode_func_load(mut aof.compact_stream.chunk_buf, fe.name, fe.code)
+        }
+        aof.compact_stream.wrote_funcs = true
+    }
+    compact_stream_drain_cow(mut aof.compact_stream, mut store, 0u8)
+    for di in 0..ctrl.extra_dbs.len() {
+        compact_stream_drain_cow(mut aof.compact_stream, mut ctrl.extra_dbs[di], (di + 1).to_u8())
+    }
+    let rem = COMPACT_SLICE_ENTRIES
+    while rem > 0 {
+        let d = aof.compact_stream.db_idx
+        if d == 0u8 {
+            let (done, used) = compact_stream_step_store(mut aof.compact_stream, mut store, 0u8, now_ms, wall_now_ms, rem)
+            rem = if used < rem { rem - used } else { 0 }
+            if aof.compact_stream.chunk_buf.len() >= COMPACT_CHUNK_BYTES {
+                if !compact_stream_flush(mut bg, mut aof.compact_stream) {
+                    let _ = std.sync.Sink.try_send(bg.tx, .CompactAbort)
+                    aof.compact_stream.active = false
+                    aof.rewriting = false
+                    aof.bg_compact_inflight = false
+                    bg_reset_scans(mut store, mut ctrl.extra_dbs)
+                    return
+                }
+            }
+            if done {
+                aof.compact_stream.db_idx = 1u8
+                aof.compact_stream.wrote_db_header = false
+            } else {
+                break
+            }
+        } else {
+            let slot = (d - 1u8).to_u64()
+            if slot >= ctrl.extra_dbs.len() {
+                compact_stream_drain_cow(mut aof.compact_stream, mut store, 0u8)
+                for di in 0..ctrl.extra_dbs.len() {
+                    compact_stream_drain_cow(mut aof.compact_stream, mut ctrl.extra_dbs[di], (di + 1).to_u8())
+                }
+                if aof.compact_stream.wrote_extra {
+                    encode_select(mut aof.compact_stream.chunk_buf, 0u8)
+                }
+                let flushed = compact_stream_flush(mut bg, mut aof.compact_stream)
+                aof.compact_stream.active = false
+                bg_reset_scans(mut store, mut ctrl.extra_dbs)
+                if !flushed || !(std.sync.Sink.try_send(bg.tx, .CompactEnd) is .Ok(())) {
+                    let _ = std.sync.Sink.try_send(bg.tx, .CompactAbort)
+                    aof.rewriting = false
+                    aof.bg_compact_inflight = false
+                }
+                return
+            }
+            let (done, used) = compact_stream_step_store(mut aof.compact_stream, mut ctrl.extra_dbs[slot], d, now_ms, wall_now_ms, rem)
+            rem = if used < rem { rem - used } else { 0 }
+            if aof.compact_stream.chunk_buf.len() >= COMPACT_CHUNK_BYTES {
+                if !compact_stream_flush(mut bg, mut aof.compact_stream) {
+                    let _ = std.sync.Sink.try_send(bg.tx, .CompactAbort)
+                    aof.compact_stream.active = false
+                    aof.rewriting = false
+                    aof.bg_compact_inflight = false
+                    bg_reset_scans(mut store, mut ctrl.extra_dbs)
+                    return
+                }
+            }
+            if done {
+                aof.compact_stream.db_idx = d + 1u8
+                aof.compact_stream.wrote_db_header = false
+            } else {
+                break
+            }
+        }
+    }
+}
+
+priv fn bg_send_rdb_slice_or_abort(mut bg: AsyncAof, mut store: Store, mut extra_dbs: Vec<Store>) -> bool {
+    if bg.rdb_stream.w.buf.is_empty() { return true }
+    bg.rdb_stream.w.crc = rdb_crc64_update(bg.rdb_stream.w.crc_table, bg.rdb_stream.w.crc, bg.rdb_stream.w.buf)
+    let chunk = bg.rdb_stream.w.buf.view_of().to_vec()
+    bg.rdb_stream.w.written += bg.rdb_stream.w.buf.len()
+    bg.rdb_stream.w.buf.clear()
+    match std.sync.Sink.try_send(bg.tx, .RdbChunk { bytes: move chunk }) {
+        .Ok(()) => true,
+        .Err(_) => {
+            let _ = std.sync.Sink.try_send(bg.tx, .RdbAbort)
+            bg.rdb_stream.active = false
+            bg_reset_scans(mut store, mut extra_dbs)
+            false
+        },
+    }
+}
+
+priv fn rdb_append_item(mut buf: std.bytes.Bytes, s: Store, idx: u64, item: std.bytes.Bytes, mono_now_ms: i64, wall_now_ms: i64) {
+    let exp_mono = entry_expiry(s, idx)
+    if exp_mono != NO_EXPIRY {
+        buf.push_byte(RDB_OP_EXPIRETIME_MS)
+        buf.push_u64_le(abs_from_mono(mono_now_ms, wall_now_ms, exp_mono).to_u64())
+    }
+    buf.push_byte(item.view_of()[0])
+    rdb_write_str(mut buf, entry_key(s, idx))
+    buf.push_bytes(item.view_of()[1..item.len()])
+}
+
+priv fn rdb_drain_snapshot(mut rs: RdbStreamState, mut s: Store, db: u8) {
+    if s.scan_cow_buf.is_empty() { return }
+    rs.w.buf.push_byte(RDB_OP_SELECTDB)
+    rdb_write_len(mut rs.w.buf, db.to_u64())
+    rs.w.buf.push_bytes(s.scan_cow_buf)
+    s.scan_cow_buf.clear()
+    rs.wrote_db_header = false
+}
+
+priv fn rdb_stream_step_store(
+    mut rs: RdbStreamState,
+    mut s: Store,
+    db_num: u8,
+    mono_now_ms: i64,
+    wall_now_ms: i64,
+    budget: u64,
+) -> (bool, u64) {
+    let used: u64 = 0
+    let item = std.bytes.Bytes.new()
+    while used < budget {
+        let idx: u64 = 0
+        if !s.scan_revisit.is_empty() {
+            let last = s.scan_revisit.len() - 1
+            idx = s.scan_revisit[last]
+            s.scan_revisit.truncate(last)
+            if idx >= store_len(s) { continue }
+        } else if s.scan_cursor < store_len(s) {
+            idx = s.scan_cursor
+            s.scan_cursor += 1
+        } else {
+            return (true, used)
+        }
+        used += 1
+        if scan_bit_get(s, idx) { continue }
+        scan_bit_set(mut s, idx)
+        if entry_is_expired(s, idx, mono_now_ms) { continue }
+        item.clear()
+        if !rdb_write_value(mut item, s, idx, mono_now_ms, wall_now_ms) { continue }
+        if !rs.wrote_db_header {
+            rs.w.buf.push_byte(RDB_OP_SELECTDB)
+            rdb_write_len(mut rs.w.buf, db_num.to_u64())
+            rs.wrote_db_header = true
+        }
+        rdb_append_item(mut rs.w.buf, s, idx, item, mono_now_ms, wall_now_ms)
+        if rs.w.buf.len() >= RDB_CHUNK_BYTES {
+            return (false, used)
+        }
+    }
+    (false, used)
+}
+
+priv fn rdb_stream_tick(
+    mut bg: AsyncAof,
+    mut store: Store,
+    mut ctrl: ServerControl,
+    now_ms: i64,
+    wall_offset_ms: i64,
+) {
+    let wall_now_ms = now_ms + wall_offset_ms
+    if !bg.rdb_stream.wrote_header {
+        bg.rdb_stream.w = rdb_sw_new()
+        rdb_sw_write_header(mut bg.rdb_stream.w, ctrl.scripts.libs)
+        bg.rdb_stream.wrote_header = true
+    }
+    rdb_drain_snapshot(mut bg.rdb_stream, mut store, 0u8)
+    for i in 0..ctrl.extra_dbs.len() {
+        rdb_drain_snapshot(mut bg.rdb_stream, mut ctrl.extra_dbs[i], (i + 1).to_u8())
+    }
+    let rem = COMPACT_SLICE_ENTRIES
+    while rem > 0 {
+        let d = bg.rdb_stream.db_idx
+        if d == 0u8 {
+            let (done, used) = rdb_stream_step_store(mut bg.rdb_stream, mut store, 0u8, now_ms, wall_now_ms, rem)
+            rem = if used < rem { rem - used } else { 0 }
+            if bg.rdb_stream.w.buf.len() >= RDB_CHUNK_BYTES {
+                if !bg_send_rdb_slice_or_abort(mut bg, mut store, mut ctrl.extra_dbs) {
+                    ctrl.bgsave_inflight = false
+                    return
+                }
+            }
+            if done {
+                bg.rdb_stream.db_idx = 1u8
+                bg.rdb_stream.wrote_db_header = false
+            } else {
+                break
+            }
+        } else {
+            let slot = (d - 1u8).to_u64()
+            if slot >= ctrl.extra_dbs.len() {
+                if !bg_send_rdb_slice_or_abort(mut bg, mut store, mut ctrl.extra_dbs) {
+                    ctrl.bgsave_inflight = false
+                    return
+                }
+                rdb_sw_write_eof(mut bg.rdb_stream.w)
+                let tail = bg.rdb_stream.w.buf.view_of().to_vec()
+                bg.rdb_stream.w.buf.clear()
+                let saved_at_sec = bg.rdb_stream.saved_at_sec
+                bg.rdb_stream.active = false
+                bg_reset_scans(mut store, mut ctrl.extra_dbs)
+                if !(std.sync.Sink.try_send(bg.tx, .RdbChunk { bytes: move tail }) is .Ok(())) || !(std.sync.Sink.try_send(bg.tx, .RdbEnd { saved_at_sec }) is .Ok(())) {
+                    let _ = std.sync.Sink.try_send(bg.tx, .RdbAbort)
+                    ctrl.bgsave_inflight = false
+                }
+                return
+            }
+            let (done, used) = rdb_stream_step_store(mut bg.rdb_stream, mut ctrl.extra_dbs[slot], d, now_ms, wall_now_ms, rem)
+            rem = if used < rem { rem - used } else { 0 }
+            if bg.rdb_stream.w.buf.len() >= RDB_CHUNK_BYTES {
+                if !bg_send_rdb_slice_or_abort(mut bg, mut store, mut ctrl.extra_dbs) {
+                    ctrl.bgsave_inflight = false
+                    return
+                }
+            }
+            if done {
+                bg.rdb_stream.db_idx = d + 1u8
+                bg.rdb_stream.wrote_db_header = false
+            } else {
+                break
+            }
+        }
     }
 }
 
@@ -185,25 +678,42 @@ fn async_aof_poll(mut bg: AsyncAof, mut aof: Aof, mut ctrl: ServerControl, now_m
                         if ok {
                             aof.sync_seq = seq
                             aof.dirty = aof.write_seq != aof.sync_seq
+                            if !aof.dirty {
+                                aof.aof_write_err = false
+                                aof.aof_last_err = ""
+                            }
                         } else {
+                            aof.aof_write_err = true
+                            aof.aof_last_err = message.clone()
                             fail AofError { message }
                         }
                     },
-                    .CompactReady { tmp_path, written } => {
-                        finalize_compact_ready(mut aof, tmp_path, written, now_ms)?
+                    .CompactReady { tmp_path, written, gen } => {
+                        if gen != aof.gen {
+                            std.sys.Fs.remove(tmp_path) ?? ()
+                        } else {
+                            finalize_compact_ready(mut aof, tmp_path, written, now_ms)?
+                        }
                     },
-                    .CompactErr { .. } => {
-                        aof.rewrite_buf.clear()
-                        aof.rewriting = false
-                        aof.bg_compact_inflight = false
-                        aof.compact_retry_at_ms = now_ms + 5000
+                    .CompactErr { message: _, gen } => {
+                        if gen == aof.gen {
+                            aof.rewrite_buf.clear()
+                            aof.rewriting = false
+                            aof.bg_compact_inflight = false
+                            aof.compact_stream.active = false
+                            aof.compact_retry_at_ms = now_ms + 5000
+                        }
                     },
                     .RdbDone { ok, message: _, saved_at_sec } => {
                         ctrl.bgsave_inflight = false
                         ctrl.last_bgsave_ok = ok
                         if ok {
                             ctrl.last_save_sec = saved_at_sec
-                            ctrl.dirty_changes = 0
+                            if ctrl.dirty_changes > ctrl.bgsave_start_dirty {
+                                ctrl.dirty_changes -= ctrl.bgsave_start_dirty
+                            } else {
+                                ctrl.dirty_changes = 0
+                            }
                         }
                         if ctrl.bgsave_scheduled {
                             ctrl.bgsave_scheduled = false
@@ -230,17 +740,18 @@ priv fn rdb_rules_due(ctrl: ServerControl, now_sec: i64) -> bool {
 
 fn rdb_sync_save_now(mut ctrl: ServerControl, store: Store, now_ms: i64, wall_offset_ms: i64) needs { std.sys.Fs } {
     let path = rdb_join_path(ctrl.rdb_dir, ctrl.rdb_filename)
-    let snap = rdb_serialize_dbs(store, ctrl.extra_dbs, ctrl.scripts.libs, now_ms, now_ms + wall_offset_ms)
     ctrl.rdb_save_seq += 1
     let seq = ctrl.rdb_save_seq
     try {
-        rdb_save_file(path, snap, seq)?
+        rdb_save_file_stream(path, store, ctrl.extra_dbs, ctrl.scripts.libs, now_ms, now_ms + wall_offset_ms, seq)?
         ctrl.last_bgsave_ok = true
+        ctrl.last_rdb_err = ""
         ctrl.last_save_sec = (now_ms + wall_offset_ms) / 1000
         ctrl.dirty_changes = 0
     } catch {
-        RdbError { .. } => {
+        RdbError { message } => {
             ctrl.last_bgsave_ok = false
+            ctrl.last_rdb_err = message
         },
     }
 }
@@ -259,45 +770,85 @@ fn async_aof_tick(
         ctrl.rdb_save_pending = false
         rdb_sync_save_now(mut ctrl, store, now_ms, wall_offset_ms)
     }
-    if (ctrl.bgsave_requested || rdb_rules_due(ctrl, now_sec)) && !ctrl.bgsave_inflight {
+    if bg.rdb_stream.active {
+        rdb_stream_tick(mut bg, mut store, mut ctrl, now_ms, wall_offset_ms)
+    }
+    if (ctrl.bgsave_requested || rdb_rules_due(ctrl, now_sec)) && !ctrl.bgsave_inflight && !aof.compact_stream.active {
         ctrl.bgsave_requested = false
         let path = rdb_join_path(ctrl.rdb_dir, ctrl.rdb_filename)
-        let data = rdb_serialize_dbs(store, ctrl.extra_dbs, ctrl.scripts.libs, now_ms, now_ms + wall_offset_ms)
         ctrl.rdb_save_seq += 1
         let seq = ctrl.rdb_save_seq
+        ctrl.bgsave_start_dirty = ctrl.dirty_changes
         ctrl.bgsave_inflight = true
-        let job = BgJob.RdbSave { path, data: move data, saved_at_sec: now_sec, seq }
-        match std.sync.Sink.try_send(bg.tx, move job) {
-            .Ok(()) => (),
-            .Err(_) => {
-                ctrl.bgsave_inflight = false
-                rdb_sync_save_now(mut ctrl, store, now_ms, wall_offset_ms)
-            },
+        if std.sync.Sink.try_send(bg.tx, .RdbBegin { path: path.clone(), seq }) is .Ok(()) {
+            bg.rdb_stream = RdbStreamState { active: true, saved_at_sec: now_sec, w: rdb_sw_new() }
+            store.scan_active = true
+            store.scan_rdb = true
+            store.scan_cursor = 0
+            store.scan_revisit.clear()
+            store.scan_emitted.clear()
+            store.scan_cow_buf.clear()
+            store.scan_mono_now_ms = now_ms
+            store.scan_wall_now_ms = now_ms + wall_offset_ms
+            for di in 0..ctrl.extra_dbs.len() {
+                ctrl.extra_dbs[di].scan_active = true
+                ctrl.extra_dbs[di].scan_rdb = true
+                ctrl.extra_dbs[di].scan_cursor = 0
+                ctrl.extra_dbs[di].scan_revisit.clear()
+                ctrl.extra_dbs[di].scan_emitted.clear()
+                ctrl.extra_dbs[di].scan_cow_buf.clear()
+                ctrl.extra_dbs[di].scan_mono_now_ms = now_ms
+                ctrl.extra_dbs[di].scan_wall_now_ms = now_ms + wall_offset_ms
+            }
+            rdb_stream_tick(mut bg, mut store, mut ctrl, now_ms, wall_offset_ms)
+        } else {
+            ctrl.bgsave_inflight = false
+            rdb_sync_save_now(mut ctrl, store, now_ms, wall_offset_ms)
         }
     }
     if !aof_enabled(aof) { return }
+    if aof.compact_stream.active {
+        compact_stream_tick(mut bg, mut aof, mut store, mut ctrl, now_ms, wall_offset_ms)
+    }
     let growth_target = if aof.base_bytes > std.u64.MAX / 2 { std.u64.MAX } else { aof.base_bytes * 2 }
     let auto_due = now_ms >= aof.compact_retry_at_ms && aof.auto_compact_min_bytes > 0 && aof.file_bytes >= aof.auto_compact_min_bytes && aof.file_bytes >= growth_target
     let want_compact = aof.compact_requested || auto_due
-    if want_compact && !aof.bg_compact_inflight {
+    if want_compact && !bg.rdb_stream.active && !aof.bg_compact_inflight {
         aof_flush(mut aof, now_ms)?
         let mode = aof_file_mode(aof)
-        let snapshot = serialize_compacted_aof_dbs(store, ctrl.extra_dbs, aof.funcs, now_ms, now_ms + wall_offset_ms)
-        aof.rewriting = true
-        aof.rewrite_buf.clear()
         aof.compact_requested = false
-        aof.bg_compact_inflight = true
-        let job = BgJob.Compact { path: aof.path.clone(), mode, snapshot: move snapshot }
-        match std.sync.Sink.try_send(bg.tx, move job) {
-            .Ok(()) => (),
+        let cur_gen = aof.gen
+        match std.sync.Sink.try_send(bg.tx, .CompactBegin { path: aof.path.clone(), mode, gen: cur_gen }) {
+            .Ok(()) => {
+                aof.rewriting = true
+                aof.rewrite_buf.clear()
+                aof.rewrite_start_db = aof.current_db
+                aof.bg_compact_inflight = true
+                aof.compact_stream = CompactStream { active: true }
+                store.scan_active = true
+                store.scan_cursor = 0
+                store.scan_revisit.clear()
+                store.scan_emitted.clear()
+                store.scan_cow_buf.clear()
+                store.scan_mono_now_ms = now_ms
+                store.scan_wall_now_ms = now_ms + wall_offset_ms
+                for di in 0..ctrl.extra_dbs.len() {
+                    ctrl.extra_dbs[di].scan_active = true
+                    ctrl.extra_dbs[di].scan_cursor = 0
+                    ctrl.extra_dbs[di].scan_revisit.clear()
+                    ctrl.extra_dbs[di].scan_emitted.clear()
+                    ctrl.extra_dbs[di].scan_cow_buf.clear()
+                    ctrl.extra_dbs[di].scan_mono_now_ms = now_ms
+                    ctrl.extra_dbs[di].scan_wall_now_ms = now_ms + wall_offset_ms
+                }
+                compact_stream_tick(mut bg, mut aof, mut store, mut ctrl, now_ms, wall_offset_ms)
+            },
             .Err(_) => {
-                aof.rewriting = false
-                aof.bg_compact_inflight = false
                 aof_compact_dbs(mut aof, mut store, ctrl.extra_dbs, now_ms, now_ms + wall_offset_ms)?
             },
         }
     }
-    if aof.sync is .EverySec && aof.dirty && !aof.bg_sync_inflight && !aof.bg_compact_inflight && now_ms >= aof.last_sync_ms + SYNC_INTERVAL_MS {
+    if aof.sync is .EverySec && aof.dirty && !aof.bg_sync_inflight && (aof.aof_write_err || now_ms >= aof.last_sync_ms + SYNC_INTERVAL_MS) {
         let job = BgJob.Sync { path: aof.path.clone(), seq: aof.write_seq }
         match std.sync.Sink.try_send(bg.tx, move job) {
             .Ok(()) => {
@@ -317,7 +868,7 @@ fn async_aof_opt_stop(move bg: Option<AsyncAof>, mut aof: Aof) needs { std.sys.F
 }
 
 fn async_aof_stop(move bg: AsyncAof, mut aof: Aof) needs { std.sys.Fs } {
-    let AsyncAof { tx, rx, worker } = move bg
+    let AsyncAof { tx, rx, worker, .. } = move bg
     let _ = std.sync.Sink.send(tx, .Stop)
     std.sync.Sink.release(move tx)
     std.sys.Thread.join(move worker)
@@ -339,6 +890,7 @@ fn async_aof_stop(move bg: AsyncAof, mut aof: Aof) needs { std.sys.Fs } {
     aof.rewriting = false
     aof.bg_sync_inflight = false
     aof.bg_compact_inflight = false
+    aof.compact_stream.active = false
     aof.async_mode = false
 }
 

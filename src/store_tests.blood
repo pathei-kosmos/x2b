@@ -1,0 +1,417 @@
+namespace x2b
+
+test "idle expiry reclaims adaptive batches without skipping moved entries" {
+    let store = Store {}
+    for i in 0..300 {
+        let key = std.bytes.Bytes.new()
+        key.push_u64(i)
+        set(mut store, key, "", 10, 0)
+    }
+    reclaim(mut store, 10)
+    assert store_len(store) == 44
+    reclaim(mut store, 10)
+    assert store_len(store) == 0
+}
+
+test "expiry revisits an old key while inserts outpace scanning" {
+    let store = Store {}
+    for batch in 0..7 {
+        for i in 0..100 {
+            let key: Vec<u8> = [batch.to_u8(), i.to_u8()]
+            set(mut store, key, "", if batch == 0 { 1 } else { NO_EXPIRY }, batch.to_i64())
+        }
+        reclaim(mut store, batch.to_i64())
+    }
+    assert store_len(store) == 600
+}
+
+test "deleting all keys shrinks peak capacity cleanly" {
+    let store = Store {}
+    for i in 0..5000 {
+        let key = std.bytes.Bytes.new()
+        key.push_u64(i)
+        set(mut store, key, "v", NO_EXPIRY, 0)
+    }
+    assert store_len(store) == 5000
+    assert store.peak_len == 5000
+    for i in 0..5000 {
+        let key = std.bytes.Bytes.new()
+        key.push_u64(i)
+        assert remove_key(mut store, key)
+    }
+    assert store_len(store) == 0
+    assert store.peak_len == 0
+    assert store.used_bytes == 0
+}
+
+test "BytePool reclaims empty chunks and compacts sparse chunks" {
+    let store = Store {}
+    let val: Vec<u8> = Vec.filled(4096, 'z')
+    for i in 0..200 {
+        let key = std.bytes.Bytes.new()
+        key.push_u64(i)
+        set(mut store, key, val, NO_EXPIRY, 0)
+    }
+    let initial_pool = store.pool.used_bytes
+    assert initial_pool > CHUNK_SIZE * 2
+    for i in 0..180 {
+        let key = std.bytes.Bytes.new()
+        key.push_u64(i)
+        assert remove_key(mut store, key)
+    }
+    for _ in 0..10 {
+        reclaim(mut store, 0)
+    }
+    assert store.pool.used_bytes < initial_pool
+    let sum: u64 = 0
+    for i in 0..store_len(store) {
+        sum += entry_bytes_in_store(store, i)
+        assert std.bytes.eq(entry_bytes_val(store, i), val)
+    }
+    assert store.used_bytes == sum
+}
+
+test "memory parsing accepts byte counts and binary suffixes" {
+    assert (parse_memory_bytes("0")?) == 0
+    assert (parse_memory_bytes("512")?) == 512
+    assert (parse_memory_bytes("4k")?) == 4096
+    assert (parse_memory_bytes("4KB")?) == 4096
+    assert (parse_memory_bytes("2m")?) == 2097152
+    assert (parse_memory_bytes("2MB")?) == 2097152
+    assert (parse_memory_bytes("1g")?) == 1073741824
+    let bad: Vec<str> = ["abc", "-1", "1x"]
+    for raw in bad {
+        let rejected = try {
+            let _ = parse_memory_bytes(raw)?
+            false
+        } catch {
+            std.Malformed { .. } => true,
+            std.Overflow {} => true,
+        }
+        assert rejected
+    }
+}
+
+test "Entry stays strictly 24 bytes" {
+    assert std.mem.size_of<Entry>() == 24
+}
+
+test "indexed expiry heap tracks insert, update, persist, remove, swap-remove, next_expiry_ms, and purge_expired" {
+    let store = Store {}
+    assert next_expiry_ms(store) is .None
+    assert store.exp_heap.is_empty() && store.exp_pos.is_empty()
+
+    set(mut store, "a", "1", 500, 0)
+    set(mut store, "b", "2", 200, 0)
+    set(mut store, "c", "3", 800, 0)
+    set(mut store, "plain", "0", NO_EXPIRY, 0)
+    assert store.expiring_count == 3
+    assert store.exp_heap.len() == 3 && store.exp_pos.len() == 3
+    assert (next_expiry_ms(store) ?? -1) == 200
+
+    // Updating deadline earlier and later maintains heap order.
+    set(mut store, "c", "33", 100, 1)
+    assert (next_expiry_ms(store) ?? -1) == 100
+    set_expiry_at(mut store, "c", 900)
+    assert (next_expiry_ms(store) ?? -1) == 200
+
+    // Swap-remove of a non-expiring key while the last entry has expiry updates exp_pos.
+    assert remove_key(mut store, "plain")
+    assert store.expiring_count == 3
+    assert store.exp_heap.len() == 3 && store.exp_pos.len() == 3
+    assert pttl(mut store, "c", 1) == 899
+
+    // Remove the entry at index 0 while the last entry in entries also expires.
+    set(mut store, "d", "4", 50, 1)
+    assert (next_expiry_ms(store) ?? -1) == 50
+    assert remove_key(mut store, "a")
+    assert store.expiring_count == 3
+    assert store.exp_heap.len() == 3 && store.exp_pos.len() == 3
+    assert pttl(mut store, "d", 1) == 49
+
+    // Preserving TTL across setrange/append/incr/hash promotion keeps META_EXP_BIT intact.
+    set_int(mut store, "cnt", 10, 400, 1)
+    let cr = add(mut store, "cnt", 5, false, 2)?
+    assert cr.value == 15 && cr.expires_at_ms == 400
+    assert pttl(mut store, "cnt", 2) == 398
+    set(mut store, "sr", "hello", 450, 2)
+    let .Some(sr_idx) = lookup(mut store, "sr", 2) else { assert false }
+    let _ = setrange_value(mut store, sr_idx, 1, "a", 3)
+    assert pttl(mut store, "sr", 3) == 447
+    let .Some(ap_idx) = lookup(mut store, "sr", 3) else { assert false }
+    let _ = append_value(mut store, ap_idx, "!", 4)
+    assert pttl(mut store, "sr", 4) == 446
+
+    // Persist removes from heap and purge_expired drains all due entries.
+    assert persist(mut store, "d", 5)
+    assert store.expiring_count == 4
+    assert (next_expiry_ms(store) ?? -1) == 200
+    purge_expired(mut store, 450)
+    assert store.expiring_count == 1
+    assert (next_expiry_ms(store) ?? -1) == 900
+    assert remove_key(mut store, "c")
+    assert store.expiring_count == 0
+    assert store.exp_heap.is_empty() && store.exp_pos.is_empty()
+    assert next_expiry_ms(store) is .None
+}
+
+test "LFU counter, volatile heap eviction amid non-expiring keys, random eviction, and store_allocated_bytes" {
+    provide { std.sys.MemFs() } {
+        let aof = aof_disabled()
+        defer aof_close(move aof)
+
+        // LFU tracks Morris counter in EntryMeta and decays across minutes.
+        let s_lfu = Store { eviction: .AllKeysLfu }
+        set(mut s_lfu, "hot", "v", NO_EXPIRY, 0)
+        set(mut s_lfu, "cold", "v", NO_EXPIRY, 0)
+        for t in 1..200 {
+            let _ = lookup(mut s_lfu, "hot", t.to_i64())
+        }
+        let .Some(hi) = lookup(mut s_lfu, "hot", 200) else { assert false }
+        let .Some(ci) = lookup(mut s_lfu, "cold", 200) else { assert false }
+        let hot_c = lfu_decayed_counter(s_lfu.entries[hi].meta.access(), 200)
+        let cold_c = lfu_decayed_counter(s_lfu.entries[ci].meta.access(), 200)
+        assert hot_c > cold_c
+        assert lfu_decayed_counter(s_lfu.entries[hi].meta.access(), 200 + 60000 * 1000) == 0
+
+        // VolatileTtl samples directly from exp_heap even amid many non-expiring keys.
+        let s_vttl = Store { eviction: .VolatileTtl, max_memory: 100000 }
+        for i in 0..200 {
+            let k = std.bytes.Bytes.new()
+            k.push_str("p:")
+            k.push_u64(i)
+            set(mut s_vttl, k, "v", NO_EXPIRY, 0)
+        }
+        set(mut s_vttl, "soon", "v", 100, 0)
+        set(mut s_vttl, "later", "v", 9000, 0)
+        s_vttl.max_memory = s_vttl.used_bytes + 1
+        ensure_memory(mut s_vttl, mut aof, 48, 10, false, "")?
+        assert lookup(mut s_vttl, "soon", 10) is .None
+        assert lookup(mut s_vttl, "later", 10) is .Some(_)
+        assert s_vttl.evicted_keys >= 1
+
+        // AllKeysRandom and VolatileRandom pick eligible victims cleanly.
+        let s_rnd = Store { eviction: .AllKeysRandom }
+        for i in 0..20 {
+            let k = std.bytes.Bytes.new()
+            k.push_str("r:")
+            k.push_u64(i)
+            set(mut s_rnd, k, "v", NO_EXPIRY, 0)
+        }
+        s_rnd.max_memory = s_rnd.used_bytes
+        ensure_memory(mut s_rnd, mut aof, 64, 1, false, "")?
+        assert s_rnd.evicted_keys >= 1
+
+        let s_vrnd = Store { eviction: .VolatileRandom }
+        for i in 0..100 {
+            let k = std.bytes.Bytes.new()
+            k.push_str("np:")
+            k.push_u64(i)
+            set(mut s_vrnd, k, "v", NO_EXPIRY, 0)
+        }
+        set(mut s_vrnd, "vk", "v", 5000, 0)
+        s_vrnd.max_memory = s_vrnd.used_bytes
+        ensure_memory(mut s_vrnd, mut aof, 48, 1, false, "")?
+        assert lookup(mut s_vrnd, "vk", 1) is .None
+        assert s_vrnd.evicted_keys == 1
+
+        // store_allocated_bytes reflects real Vec.cap allocations and drops to 0 on clear.
+        assert store_allocated_bytes(s_lfu) > 0
+        clear(mut s_lfu)
+        assert store_allocated_bytes(s_lfu) == 0
+    }
+}
+
+test "expiring_count tracks inserts, overwrites, persist, expire, delete, and clear" {
+    let store = Store {}
+    assert store.expiring_count == 0
+    set(mut store, "a", "1", NO_EXPIRY, 0)
+    set(mut store, "b", "2", 1000, 0)
+    assert store.expiring_count == 1
+    set(mut store, "a", "11", 2000, 1)
+    assert store.expiring_count == 2
+    assert persist(mut store, "b", 1)
+    assert store.expiring_count == 1
+    set_int(mut store, "c", 5, 3000, 2)
+    assert store.expiring_count == 2
+    set_int(mut store, "c", 6, NO_EXPIRY, 3)
+    assert store.expiring_count == 1
+    set_expiry_at(mut store, "b", 4000)
+    assert store.expiring_count == 2
+    assert remove_key(mut store, "b")
+    assert store.expiring_count == 1
+    assert remove_key(mut store, "a")
+    assert store.expiring_count == 0
+    set(mut store, "x", "1", 5000, 5)
+    assert store.expiring_count == 1
+    clear(mut store)
+    assert store.expiring_count == 0
+}
+
+test "hash_key fast path agrees with SipKey.hash13 for short keys" {
+    let key = std.crypto.SipKey.from_bytes([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8])
+    let buf: Vec<u8> = []
+    for len in 0..9 {
+        let h_fast = hash_key(key, buf)
+        let h_full = (key.hash13(buf) ^ (key.hash13(buf) >> 32)) & META_HASH_MASK
+        assert h_fast == h_full
+        buf.push((len + 65).to_u8())
+    }
+}
+
+test "SwissTable SIMD probing preserves mirror, wrap-around, and backward-shift delete invariants" {
+    let store = Store {}
+    // Insert, update, delete, and re-insert across multiple table doublings.
+    for i in 0..256 {
+        let k = std.bytes.Bytes.new()
+        k.push_str("sw:")
+        k.push_u64(i)
+        let v = std.bytes.Bytes.new()
+        v.push_u64(i * 7)
+        set(mut store, k, v, NO_EXPIRY, i.to_i64())
+    }
+    let cap = table_cap(store)
+    assert cap >= 32
+    assert store.ctrl.len() == cap + 32
+    for j in 0..32 {
+        assert store.ctrl[j] == store.ctrl[cap + j]
+    }
+    // Delete even keys and confirm odd keys remain discoverable + mirror stays valid.
+    for i in 0..256 {
+        if i % 2 == 0 {
+            let k = std.bytes.Bytes.new()
+            k.push_str("sw:")
+            k.push_u64(i)
+            assert remove_key(mut store, k)
+        }
+    }
+    for j in 0..32 {
+        assert store.ctrl[j] == store.ctrl[cap + j]
+    }
+    for i in 0..256 {
+        let k = std.bytes.Bytes.new()
+        k.push_str("sw:")
+        k.push_u64(i)
+        if i % 2 == 0 {
+            assert lookup(mut store, k, 300) is .None
+        } else {
+            let .Some(idx) = lookup(mut store, k, 300) else {
+                assert false
+                continue
+            }
+            let expected = std.bytes.Bytes.new()
+            expected.push_u64(i * 7)
+            assert std.bytes.eq(entry_bytes_val(store, idx), expected)
+        }
+    }
+    // Force heavy wrap-around in a minimal 32-slot table (24 keys, 75% load).
+    let tiny = Store {}
+    for i in 0..24 {
+        let k = std.bytes.Bytes.new()
+        k.push_u64(i)
+        set(mut tiny, k, "ok", NO_EXPIRY, 0)
+    }
+    assert table_cap(tiny) == 32
+    for i in 0..12 {
+        let k = std.bytes.Bytes.new()
+        k.push_u64(i)
+        assert remove_key(mut tiny, k)
+    }
+    for i in 24..36 {
+        let k = std.bytes.Bytes.new()
+        k.push_u64(i)
+        set(mut tiny, k, "ok2", NO_EXPIRY, 1)
+    }
+    let tcap = table_cap(tiny)
+    for j in 0..32 {
+        assert tiny.ctrl[j] == tiny.ctrl[tcap + j]
+    }
+    for i in 12..36 {
+        let k = std.bytes.Bytes.new()
+        k.push_u64(i)
+        assert lookup(mut tiny, k, 2) is .Some(_)
+    }
+}
+
+test "incremental SwissTable resize handles updates, deletes, and swap-removes mid-rehash" {
+    let store = Store {}
+    // Fill to the 75 percent threshold of a 4096-slot table to trigger incremental resize.
+    for i in 0..3073 {
+        let k = std.bytes.Bytes.new()
+        k.push_str("ir:")
+        k.push_u64(i)
+        let v = std.bytes.Bytes.new()
+        v.push_u64(i)
+        set(mut store, k, v, NO_EXPIRY, i.to_i64())
+    }
+    assert store.old_cap == 4096
+    assert table_cap(store) == 8192
+    // Update, delete, and insert more keys while both tables are active.
+    for i in 0..3073 {
+        let k = std.bytes.Bytes.new()
+        k.push_str("ir:")
+        k.push_u64(i)
+        if i % 3 == 0 {
+            assert remove_key(mut store, k)
+        } else if i % 5 == 0 {
+            let v = std.bytes.Bytes.new()
+            v.push_u64(i + 100000)
+            set(mut store, k, v, NO_EXPIRY, 5000)
+        }
+    }
+    for i in 3073..5200 {
+        let k = std.bytes.Bytes.new()
+        k.push_str("ir:")
+        k.push_u64(i)
+        let v = std.bytes.Bytes.new()
+        v.push_u64(i)
+        set(mut store, k, v, NO_EXPIRY, i.to_i64())
+    }
+    table_rehash_finish(mut store)
+    assert store.old_cap == 0
+    assert store.old_count == 0
+    assert store.old_ctrl.is_empty()
+    assert store.old_slots.is_empty()
+    let expected_live: u64 = 0
+    for i in 0..5200 {
+        let k = std.bytes.Bytes.new()
+        k.push_str("ir:")
+        k.push_u64(i)
+        if i < 3073 && i % 3 == 0 {
+            assert lookup(mut store, k, 9999) is .None
+        } else {
+            expected_live += 1
+            let .Some(idx) = lookup(mut store, k, 9999) else {
+                assert false
+                continue
+            }
+            let want = if i < 3073 && i % 5 == 0 { i + 100000 } else { i }
+            let wb = std.bytes.Bytes.new()
+            wb.push_u64(want)
+            assert std.bytes.eq(entry_bytes_val(store, idx), wb)
+        }
+    }
+    assert store_len(store) == expected_live
+}
+
+test "PoolRef stores and reclaims values at 2 MiB boundary and above" {
+    let store = Store {}
+    let sizes: [u64; 4] = [2097151, 2097152, 2097153, 4194304]
+    for i in 0..sizes.len() {
+        let n = sizes[i]
+        let val: Vec<u8> = Vec.filled(n, (65 + i).to_u8())
+        val[n - 1] = 90u8
+        let k = "big:$i"
+        set(mut store, k, val, NO_EXPIRY, i.to_i64())
+        let .Some(idx) = lookup(mut store, k, 10) else { assert false; continue }
+        let got = entry_bytes_val(store, idx)
+        assert got.len() == n
+        assert got[0] == (65 + i).to_u8()
+        assert got[n - 1] == 90u8
+        assert remove_key(mut store, k)
+    }
+    assert store_len(store) == 0
+    assert store.pool.live_bytes == 0
+    assert store.pool.used_bytes == 0
+    assert store.used_bytes == 0
+}

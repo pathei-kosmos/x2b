@@ -1,14 +1,13 @@
 namespace x2b
 
+// Entry is strictly 24 bytes: 8-byte EntryMeta, 8-byte key PoolRef, and 8-byte value/slot word.
+// SwissTable control arrays append a 32-byte mirror of slots 0..31 so u8x32 probing
+// can wrap around the table end without a branch or mask.
+
 const NO_EXPIRY: i64 = std.i64.MIN
 const ENTRY_OVERHEAD: u64 = 48
 
 // 256 KiB exceeds glibc's default mmap threshold so freed chunks unmap immediately.
-priv const CHUNK_SIZE: u64 = 262144
-priv const REF_LEN_MASK: u64 = 0x1fffffu64
-priv const REF_OFF_SHIFT: u64 = 21
-priv const REF_OFF_MASK: u64 = 0x3ffffu64
-priv const REF_CHUNK_SHIFT: u64 = 39
 
 priv const META_HASH_MASK: u64 = 0xffffffffu64
 priv const META_KIND_SHIFT: u64 = 32
@@ -18,11 +17,6 @@ priv const META_EXP_BIT: u64 = 1u64 << META_EXP_SHIFT
 priv const META_ACCESS_SHIFT: u64 = 37
 priv const META_ACCESS_MASK: u64 = 0x07ffffffu64
 priv const META_KEEP_LOW: u64 = 0x1fffffffffu64
-priv const LFU_INIT: u64 = 5
-priv const LFU_LOG_FACTOR: u64 = 10
-priv const LFU_DECAY_TIME_MIN: u64 = 1
-priv const RECLAIM_BATCH: u64 = 256
-priv const EVICT_POOL_SIZE: u64 = 16
 
 @derive(Copy)
 enum ValueKind {
@@ -37,6 +31,7 @@ enum ValueKind {
     Hll,
     Stream,
     VectorSet,
+    Array,
 }
 
 @derive(Copy)
@@ -56,6 +51,7 @@ priv fn value_kind_code(k: ValueKind) -> u64 {
         .Hll => 8u64,
         .Stream => 9u64,
         .VectorSet => 10u64,
+        .Array => 11u64,
     }
 }
 
@@ -71,6 +67,7 @@ priv fn value_kind_from_code(c: u64) -> ValueKind {
     else if c == 8u64 { .Hll }
     else if c == 9u64 { .Stream }
     else if c == 10u64 { .VectorSet }
+    else if c == 11u64 { .Array }
     else { .StrBytes }
 }
 
@@ -83,103 +80,15 @@ fn value_kind_name(k: ValueKind) -> str {
         .ZSet => "zset",
         .Stream => "stream",
         .VectorSet => "vectorset",
+        .Array => "array",
     }
 }
 
 priv const CTRL_EMPTY: u8 = 0u8
-priv const EVICT_SAMPLES: u64 = 5
-priv const EVICT_MAX_STEPS: u64 = 64
-
-@derive(Copy)
-enum EvictionPolicy {
-    NoEviction,
-    AllKeysLru,
-    VolatileLru,
-    AllKeysLfu,
-    VolatileLfu,
-    AllKeysRandom,
-    VolatileRandom,
-    VolatileTtl,
-}
-
-fn parse_eviction_policy(value: str) -> Option<EvictionPolicy> {
-    if value == "noeviction" {
-        .Some(.NoEviction)
-    } else if value == "allkeys-lru" {
-        .Some(.AllKeysLru)
-    } else if value == "volatile-lru" {
-        .Some(.VolatileLru)
-    } else if value == "allkeys-lfu" {
-        .Some(.AllKeysLfu)
-    } else if value == "volatile-lfu" {
-        .Some(.VolatileLfu)
-    } else if value == "allkeys-random" {
-        .Some(.AllKeysRandom)
-    } else if value == "volatile-random" {
-        .Some(.VolatileRandom)
-    } else if value == "volatile-ttl" {
-        .Some(.VolatileTtl)
-    } else {
-        .None
-    }
-}
-
-fn eviction_policy_name(policy: EvictionPolicy) -> str {
-    match policy {
-        .NoEviction => "noeviction",
-        .AllKeysLru => "allkeys-lru",
-        .VolatileLru => "volatile-lru",
-        .AllKeysLfu => "allkeys-lfu",
-        .VolatileLfu => "volatile-lfu",
-        .AllKeysRandom => "allkeys-random",
-        .VolatileRandom => "volatile-random",
-        .VolatileTtl => "volatile-ttl",
-    }
-}
-
-@inline
-priv fn is_lfu_policy(p: EvictionPolicy) -> bool {
-    p is .AllKeysLfu || p is .VolatileLfu
-}
 
 @derive(Copy)
 struct OutOfMemory {}
 
-@derive(Copy)
-@repr(transparent)
-struct PoolRef {
-    raw: u64,
-}
-
-@inline
-fn PoolRef.empty() -> PoolRef {
-    PoolRef { raw: 0u64 }
-}
-
-@inline
-fn PoolRef.pack(chunk: u64, off: u64, len: u64) -> PoolRef {
-    PoolRef { raw: (chunk << REF_CHUNK_SHIFT) | ((off & REF_OFF_MASK) << REF_OFF_SHIFT) | (len & REF_LEN_MASK) }
-}
-
-@inline
-fn PoolRef.len(r: PoolRef) -> u64 {
-    r.raw & REF_LEN_MASK
-}
-
-@inline
-fn PoolRef.off(r: PoolRef) -> u64 {
-    (r.raw >> REF_OFF_SHIFT) & REF_OFF_MASK
-}
-
-@inline
-fn PoolRef.chunk(r: PoolRef) -> u64 {
-    r.raw >> REF_CHUNK_SHIFT
-}
-
-@inline
-fn PoolRef.is_empty(r: PoolRef) -> bool {
-    (r.raw & REF_LEN_MASK) == 0u64
-}
 
 @derive(Copy)
 @repr(transparent)
@@ -247,11 +156,6 @@ fn EntryMeta.with_kind(m: EntryMeta, kind: ValueKind, acc: u64) -> EntryMeta {
     EntryMeta { raw: ((acc & META_ACCESS_MASK) << META_ACCESS_SHIFT) | exp_bit | (value_kind_code(kind) << META_KIND_SHIFT) | (m.raw & META_HASH_MASK) }
 }
 
-@derive(Copy)
-struct WatchEntry {
-    version: u64,
-    refs: u32,
-}
 
 @derive(Copy)
 struct FoundSlot {
@@ -259,17 +163,6 @@ struct FoundSlot {
     slot: u64,
 }
 
-@derive(Copy)
-priv struct ExpNode {
-    deadline_ms: i64,
-    entry_idx: u64,
-}
-
-@derive(Copy)
-priv struct EvictCand {
-    idx: u64,
-    score: u64,
-}
 
 @derive(Copy)
 struct Entry {
@@ -278,24 +171,15 @@ struct Entry {
     meta: EntryMeta,
 }
 
-priv struct Chunk {
-    data: Vec<u8> = [],
-    live_bytes: u32 = 0u32,
-}
-
-priv struct BytePool {
-    chunks: Vec<Chunk> = [],
-    free_chunks: Vec<u32> = [],
-    active: u64 = 0,
-    has_active: bool = false,
-    live_bytes: u64 = 0,
-    used_bytes: u64 = 0,
-}
-
 struct Store {
     entries: Vec<Entry> = [],
     slots: Vec<u32> = [],
     ctrl: Vec<u8> = [],
+    old_ctrl: Vec<u8> = [],
+    old_slots: Vec<u32> = [],
+    old_cap: u64 = 0,
+    old_count: u64 = 0,
+    rehash_idx: u64 = 0,
     exp_heap: Vec<ExpNode> = [],
     exp_pos: Map<u64, u64> = Map.new(),
     pool: BytePool = BytePool {},
@@ -313,6 +197,8 @@ struct Store {
     free_streams: Vec<u32> = [],
     vsets: Vec<VSetVal> = [],
     free_vsets: Vec<u32> = [],
+    arrays: Vec<ArrayVal> = [],
+    free_arrays: Vec<u32> = [],
     scratch: Vec<u8> = [],
     sip_key: std.crypto.SipKey = std.crypto.SipKey.from_bytes([0u8; 16]),
     compact_cursor: u64 = 0,
@@ -321,7 +207,12 @@ struct Store {
     used_bytes: u64 = 0,
     expiring_count: u64 = 0,
     expiring_hashes: u64 = 0,
+    expiring_sets: u64 = 0,
     hash_exp_cursor: u64 = 0,
+    expired_subkeys: u64 = 0,
+    expired_keys_active: u64 = 0,
+    keyspace_hits: u64 = 0,
+    keyspace_misses: u64 = 0,
     watch_epoch: u64 = 0,
     flush_epoch: u64 = 0,
     watched_keys: Map<u64, WatchEntry> = Map.new(),
@@ -329,6 +220,76 @@ struct Store {
     max_memory: u64 = 0,
     eviction: EvictionPolicy = .NoEviction,
     evicted_keys: u64 = 0,
+    write_seq: u64 = 0,
+    other_dbs_used: u64 = 0,
+    no_touch: bool = false,
+    track_events: bool = false,
+    evicted_or_expired_keys: Vec<Vec<u8>> = [],
+    scan_cursor: u64 = 0,
+    scan_active: bool = false,
+    scan_rdb: bool = false,
+    scan_revisit: Vec<u64> = [],
+    scan_emitted: Vec<u64> = [],
+    scan_cow_buf: std.bytes.Bytes = std.bytes.Bytes.new(),
+    scan_mono_now_ms: i64 = 0,
+    scan_wall_now_ms: i64 = 0,
+    is_replica: bool = false,
+    cluster_enabled: bool = false,
+    cluster_slot_counts: Vec<u32> = [],
+}
+
+priv fn scan_bit_get(store: Store, idx: u64) -> bool {
+    let w = idx >> 6
+    if w >= store.scan_emitted.len() { return false }
+    (store.scan_emitted[w] & (1u64 << (idx & 63u64))) != 0u64
+}
+
+priv fn scan_bit_set(mut store: Store, idx: u64) {
+    let w = idx >> 6
+    let need = w + 1
+    if store.scan_emitted.len() < need {
+        store.scan_emitted.reserve(need - store.scan_emitted.len())
+        while store.scan_emitted.len() < need {
+            store.scan_emitted.push(0u64)
+        }
+    }
+    store.scan_emitted[w] = store.scan_emitted[w] | (1u64 << (idx & 63u64))
+}
+
+priv fn scan_bit_clear(mut store: Store, idx: u64) {
+    let w = idx >> 6
+    if w >= store.scan_emitted.len() { return }
+    store.scan_emitted[w] = store.scan_emitted[w] & (0xffffffffffffffffu64 ^ (1u64 << (idx & 63u64)))
+}
+
+// CoW snapshot of an unvisited entry before its first mutation or deletion during BGREWRITEAOF.
+@cold
+priv fn scan_cow_entry(mut store: Store, idx: u64) {
+    if !store.scan_active || idx >= store.entries.len() { return }
+    if scan_bit_get(store, idx) { return }
+    scan_bit_set(mut store, idx)
+    if entry_is_expired(store, idx, store.scan_mono_now_ms) { return }
+    if hash_all_fields_expired(store, idx, store.scan_mono_now_ms) { return }
+    if set_all_members_expired(store, idx, store.scan_mono_now_ms) { return }
+    let cow = std.mem.replace(mut store.scan_cow_buf, std.bytes.Bytes.new())
+    if store.scan_rdb {
+        let item = std.bytes.Bytes.new()
+        if rdb_write_value(mut item, store, idx, store.scan_mono_now_ms, store.scan_wall_now_ms) {
+            rdb_append_item(mut cow, store, idx, item, store.scan_mono_now_ms, store.scan_wall_now_ms)
+        }
+    } else {
+        encode_compacted_entry(mut cow, store, idx, store.scan_mono_now_ms, store.scan_wall_now_ms)
+    }
+    store.scan_cow_buf = move cow
+}
+
+@cold
+priv fn scan_cow_key(mut store: Store, key: [u8]) {
+    if !store.scan_active { return }
+    let h32 = hash_key(store.sip_key, key)
+    if table_find_entry(store, key, h32) is .Some(found) {
+        scan_cow_entry(mut store, found.entry)
+    }
 }
 
 fn store_new(max_memory: u64, eviction: EvictionPolicy) -> Store needs { std.sys.Random } fails { std.os.Errno } {
@@ -337,71 +298,6 @@ fn store_new(max_memory: u64, eviction: EvictionPolicy) -> Store needs { std.sys
     Store { sip_key, evict_rng, max_memory, eviction }
 }
 
-@inline
-priv fn ref_from_word(raw: u64) -> PoolRef {
-    PoolRef { raw }
-}
-
-@inline
-@overflow(wrap)
-priv fn lru_clock(now_ms: i64) -> u64 {
-    if now_ms == NO_EXPIRY { 0u64 } else { (now_ms.to_u64() >> 3) & META_ACCESS_MASK }
-}
-
-@inline
-@overflow(wrap)
-priv fn lru_age(now_ms: i64, lru: u64) -> u64 {
-    if now_ms == NO_EXPIRY { 0u64 } else { (lru_clock(now_ms) - lru) & META_ACCESS_MASK }
-}
-
-@inline
-priv fn lfu_now_min(now_ms: i64) -> u64 {
-    if now_ms <= 0 { 0u64 } else { ((now_ms / 60000).to_u64()) & 0xffffu64 }
-}
-
-@inline
-@overflow(wrap)
-priv fn lfu_idle_mins(access: u64, now_ms: i64) -> u64 {
-    if now_ms == NO_EXPIRY { return 0u64 }
-    let ldt = (access >> 8) & 0xffffu64
-    (lfu_now_min(now_ms) - ldt) & 0xffffu64
-}
-
-@inline
-priv fn lfu_decayed_counter(access: u64, now_ms: i64) -> u64 {
-    let c = access & 0xffu64
-    let elapsed = lfu_idle_mins(access, now_ms) / LFU_DECAY_TIME_MIN
-    if elapsed >= c { 0u64 } else { c - elapsed }
-}
-
-@inline
-priv fn init_access(eviction: EvictionPolicy, now_ms: i64) -> u64 {
-    if is_lfu_policy(eviction) {
-        (lfu_now_min(now_ms) << 8) | LFU_INIT
-    } else {
-        lru_clock(now_ms)
-    }
-}
-
-@inline
-priv fn touch_entry(mut store: Store, idx: u64, now_ms: i64) {
-    if !is_lfu_policy(store.eviction) {
-        store.entries[idx].meta = store.entries[idx].meta.with_access(lru_clock(now_ms))
-        return
-    }
-    if now_ms == NO_EXPIRY { return }
-    let acc = store.entries[idx].meta.access()
-    let c = lfu_decayed_counter(acc, now_ms)
-    if c < 255u64 {
-        let base = if c > LFU_INIT { c - LFU_INIT } else { 0u64 }
-        store.evict_rng = xorshift64(store.evict_rng)
-        let r = store.evict_rng & 0xffffu64
-        if r * (base * LFU_LOG_FACTOR + 1u64) < 65536u64 {
-            c += 1u64
-        }
-    }
-    store.entries[idx].meta = store.entries[idx].meta.with_access((lfu_now_min(now_ms) << 8) | c)
-}
 
 @inline(always)
 @overflow(wrap)
@@ -419,12 +315,9 @@ priv fn hash_key(sip_key: std.crypto.SipKey, key: [u8]) -> u64 {
     (h ^ (h >> 32)) & META_HASH_MASK
 }
 
-@inline
-fn watch_key_hash(store: Store, key: [u8]) -> u64 {
-    store.sip_key.hash13(key)
-}
 
-@inline
+@inline(always)
+@overflow(wrap)
 fn abs_i64_to_u64(v: i64) -> u64 {
     if v == std.i64.MIN {
         0x8000000000000000u64
@@ -435,175 +328,6 @@ fn abs_i64_to_u64(v: i64) -> u64 {
     }
 }
 
-@inline
-priv fn watch_bump_hash(mut store: Store, kh: u64) {
-    let cur_opt: Option<WatchEntry> = try { .Some(store.watched_keys.get(kh)?) } catch { std.NotFound {} => .None }
-    if cur_opt is .Some(we) {
-        store.watch_epoch += 1
-        store.watched_keys.insert(kh, WatchEntry { version: store.watch_epoch, refs: we.refs })
-    }
-}
-
-@inline
-fn note_key_mutated(mut store: Store, key: [u8]) {
-    if store.watch_clients == 0 { return }
-    let kh = store.sip_key.hash13(key)
-    watch_bump_hash(mut store, kh)
-}
-
-fn watch_register(mut store: Store, key: [u8]) -> u64 {
-    let kh = store.sip_key.hash13(key)
-    let cur_opt: Option<WatchEntry> = try { .Some(store.watched_keys.get(kh)?) } catch { std.NotFound {} => .None }
-    match cur_opt {
-        .Some(we) => {
-            store.watched_keys.insert(kh, WatchEntry { version: we.version, refs: we.refs + 1u32 })
-            we.version
-        },
-        .None => {
-            store.watched_keys.insert(kh, WatchEntry { version: 0u64, refs: 1u32 })
-            0u64
-        },
-    }
-}
-
-fn watch_unregister_hash(mut store: Store, kh: u64) {
-    let cur_opt: Option<WatchEntry> = try { .Some(store.watched_keys.get(kh)?) } catch { std.NotFound {} => .None }
-    if cur_opt is .Some(we) {
-        if we.refs <= 1u32 {
-            let _ = store.watched_keys.remove(kh)
-        } else {
-            store.watched_keys.insert(kh, WatchEntry { version: we.version, refs: we.refs - 1u32 })
-        }
-    }
-}
-
-fn watch_is_dirty(store: Store, key_hash: u64, version: u64, flush_epoch: u64) -> bool {
-    if store.flush_epoch != flush_epoch { return true }
-    let cur_opt: Option<WatchEntry> = try { .Some(store.watched_keys.get(key_hash)?) } catch { std.NotFound {} => .None }
-    match cur_opt {
-        .Some(we) => we.version != version,
-        .None => false,
-    }
-}
-
-fn watch_release_client(mut store: Store) {
-    if store.watch_clients > 0 {
-        store.watch_clients -= 1
-        if store.watch_clients == 0 {
-            store.watched_keys.clear()
-        }
-    }
-}
-
-@inline
-priv fn exp_pos_get(store: Store, entry_idx: u64) -> Option<u64> {
-    try { .Some(store.exp_pos.get(entry_idx)?) } catch { std.NotFound {} => .None }
-}
-
-@inline
-priv fn exp_swap(mut store: Store, a: u64, b: u64) requires a < store.exp_heap.len() && b < store.exp_heap.len() {
-    if a == b { return }
-    let na = store.exp_heap[a]
-    let nb = store.exp_heap[b]
-    store.exp_heap[a] = nb
-    store.exp_heap[b] = na
-    store.exp_pos.insert(nb.entry_idx, a)
-    store.exp_pos.insert(na.entry_idx, b)
-}
-
-priv fn exp_sift_up(mut store: Store, start: u64) {
-    let i = start
-    while i > 0 {
-        let p = (i - 1) / 2
-        if store.exp_heap[i].deadline_ms >= store.exp_heap[p].deadline_ms { break }
-        exp_swap(mut store, i, p)
-        i = p
-    }
-}
-
-priv fn exp_sift_down(mut store: Store, start: u64) {
-    let n = store.exp_heap.len()
-    let i = start
-    while true {
-        let l = i * 2 + 1
-        if l >= n { break }
-        let r = l + 1
-        let smallest = if r < n && store.exp_heap[r].deadline_ms < store.exp_heap[l].deadline_ms { r } else { l }
-        if store.exp_heap[i].deadline_ms <= store.exp_heap[smallest].deadline_ms { break }
-        exp_swap(mut store, i, smallest)
-        i = smallest
-    }
-}
-
-priv fn exp_set_raw(mut store: Store, idx: u64, deadline_ms: i64) {
-    let had = store.entries[idx].meta.has_expiry()
-    if deadline_ms == NO_EXPIRY {
-        if !had { return }
-        store.entries[idx].meta = store.entries[idx].meta.with_expiry(false)
-        store.expiring_count -= 1
-        let pos_opt: Option<u64> = store.exp_pos.remove(idx)
-        let .Some(pos) = pos_opt else { return }
-        let last = store.exp_heap.len() - 1
-        if pos != last {
-            let moved = store.exp_heap[last]
-            store.exp_heap[pos] = moved
-            store.exp_pos.insert(moved.entry_idx, pos)
-            store.exp_heap.truncate(last)
-            exp_sift_up(mut store, pos)
-            exp_sift_down(mut store, pos)
-        } else {
-            store.exp_heap.truncate(last)
-        }
-        return
-    }
-    if had {
-        if exp_pos_get(store, idx) is .Some(pos) {
-            let old = store.exp_heap[pos].deadline_ms
-            store.exp_heap[pos].deadline_ms = deadline_ms
-            if deadline_ms < old {
-                exp_sift_up(mut store, pos)
-            } else if deadline_ms > old {
-                exp_sift_down(mut store, pos)
-            }
-            return
-        }
-    }
-    let pos = store.exp_heap.len()
-    store.exp_heap.push(ExpNode { deadline_ms, entry_idx: idx })
-    store.exp_pos.insert(idx, pos)
-    store.entries[idx].meta = store.entries[idx].meta.with_expiry(true)
-    store.expiring_count += 1
-    exp_sift_up(mut store, pos)
-}
-
-@inline
-priv fn exp_on_swap_remove(mut store: Store, moved_from: u64, moved_to: u64) {
-    if !store.entries[moved_to].meta.has_expiry() { return }
-    let pos_opt: Option<u64> = store.exp_pos.remove(moved_from)
-    if pos_opt is .Some(pos) {
-        store.exp_heap[pos].entry_idx = moved_to
-        store.exp_pos.insert(moved_to, pos)
-    }
-}
-
-@inline
-fn next_expiry_ms(store: Store) -> Option<i64> {
-    if store.exp_heap.is_empty() { .None } else { .Some(store.exp_heap[0].deadline_ms) }
-}
-
-@inline
-priv fn set_entry_expiry_raw(mut store: Store, idx: u64, expires_at_ms: i64) {
-    exp_set_raw(mut store, idx, expires_at_ms)
-}
-
-@inline
-fn set_entry_expiry(mut store: Store, idx: u64, expires_at_ms: i64) {
-    set_entry_expiry_raw(mut store, idx, expires_at_ms)
-    if store.watch_clients > 0 {
-        let kh = store.sip_key.hash13(pool_slice(store.pool, store.entries[idx].key_ref))
-        watch_bump_hash(mut store, kh)
-    }
-}
 
 @inline
 fn table_cap(store: Store) -> u64 {
@@ -652,6 +376,7 @@ fn entry_bytes_in_store(store: Store, idx: u64) -> u64 {
         .Hll => ENTRY_OVERHEAD + e.key_ref.len() + store.hlls[e.val_word].byte_cost,
         .Stream => ENTRY_OVERHEAD + e.key_ref.len() + store.streams[e.val_word].byte_cost,
         .VectorSet => ENTRY_OVERHEAD + e.key_ref.len() + store.vsets[e.val_word].byte_cost,
+        .Array => ENTRY_OVERHEAD + e.key_ref.len() + store.arrays[e.val_word].byte_cost,
     }
 }
 
@@ -753,6 +478,28 @@ priv fn alloc_vset_slot(mut store: Store, move vs: VSetVal) -> u32 {
     }
 }
 
+priv fn alloc_array_slot(mut store: Store, move a: ArrayVal) -> u32 {
+    if !store.free_arrays.is_empty() {
+        let last = store.free_arrays.len() - 1
+        let id = store.free_arrays[last]
+        store.free_arrays.truncate(last)
+        store.arrays[id.to_u64()] = move a
+        id
+    } else {
+        let id = store.arrays.len().to_u32()
+        store.arrays.push(move a)
+        id
+    }
+}
+
+priv fn note_set_exp_transition(mut store: Store, old_cnt: u64, new_cnt: u64) {
+    if old_cnt == 0 && new_cnt > 0 {
+        store.expiring_sets += 1
+    } else if old_cnt > 0 && new_cnt == 0 && store.expiring_sets > 0 {
+        store.expiring_sets -= 1
+    }
+}
+
 priv fn release_payload_only(mut store: Store, kind: ValueKind, val_word: u64) -> u64 {
     match kind {
         .StrBytes | .HashPacked | .ListPacked => {
@@ -782,6 +529,9 @@ priv fn release_payload_only(mut store: Store, kind: ValueKind, val_word: u64) -
         .Set => {
             let id = val_word
             let cost = store.sets[id].byte_cost
+            if store.sets[id].member_exp_count > 0 && store.expiring_sets > 0 {
+                store.expiring_sets -= 1
+            }
             set_val_reset(mut store.sets[id])
             store.free_sets.push(id.to_u32())
             cost
@@ -814,11 +564,25 @@ priv fn release_payload_only(mut store: Store, kind: ValueKind, val_word: u64) -
             store.free_vsets.push(id.to_u32())
             cost
         },
+        .Array => {
+            let id = val_word
+            let cost = store.arrays[id].byte_cost
+            array_reset(mut store.arrays[id])
+            store.free_arrays.push(id.to_u32())
+            cost
+        },
     }
 }
 
-priv fn insert_raw_entry(mut store: Store, key: [u8], kind: ValueKind, val_word: u64, payload_bytes: u64, expires_at_ms: i64, now_ms: i64) -> u64 {
-    let h32 = hash_key(store.sip_key, key)
+@inline
+priv fn cluster_slot_inc(mut store: Store, key: [u8]) {
+    if store.cluster_enabled && !store.cluster_slot_counts.is_empty() {
+        let sl = cluster_key_slot(key).to_u64()
+        store.cluster_slot_counts[sl] += 1u32
+    }
+}
+
+priv fn insert_raw_entry_with_hash(mut store: Store, key: [u8], h32: u64, kind: ValueKind, val_word: u64, payload_bytes: u64, expires_at_ms: i64, now_ms: i64) -> u64 {
     table_ensure_cap(mut store)
     let kref = pool_alloc(mut store.pool, key)
     let idx = store.entries.len()
@@ -832,10 +596,20 @@ priv fn insert_raw_entry(mut store: Store, key: [u8], kind: ValueKind, val_word:
     }
     table_insert_slot(mut store, idx, h32)
     store.used_bytes += ENTRY_OVERHEAD + key.len() + payload_bytes
+    store.write_seq += 1
+    if store.scan_active {
+        scan_bit_set(mut store, idx)
+    }
     if store.entries.len() > store.peak_len {
         store.peak_len = store.entries.len()
     }
+    cluster_slot_inc(mut store, key)
     idx
+}
+
+priv fn insert_raw_entry(mut store: Store, key: [u8], kind: ValueKind, val_word: u64, payload_bytes: u64, expires_at_ms: i64, now_ms: i64) -> u64 {
+    let h32 = hash_key(store.sip_key, key)
+    insert_raw_entry_with_hash(mut store, key, h32, kind, val_word, payload_bytes, expires_at_ms, now_ms)
 }
 
 @inline
@@ -869,7 +643,7 @@ fn entry_is_expired(store: Store, idx: u64, now_ms: i64) -> bool {
 }
 
 fn store_allocated_bytes(store: Store) -> u64 {
-    let total = store.entries.cap() * 24 + store.slots.cap() * 4 + store.ctrl.cap() + store.exp_heap.cap() * 16
+    let total = store.entries.cap() * 24 + store.slots.cap() * 4 + store.ctrl.cap() + store.old_slots.cap() * 4 + store.old_ctrl.cap() + store.exp_heap.cap() * 16
     for chunk in store.pool.chunks {
         total += chunk.data.cap()
     }
@@ -893,6 +667,9 @@ fn store_allocated_bytes(store: Store) -> u64 {
     }
     for vs in store.vsets {
         total += vset_allocated_bytes(vs)
+    }
+    for a in store.arrays {
+        total += array_allocated_bytes(a)
     }
     total
 }
@@ -976,173 +753,29 @@ fn write_bulk_value(store: Store, idx: u64, mut out: std.bytes.Bytes) {
     }
 }
 
-priv fn pool_ensure_room(mut pool: BytePool, len: u64) -> u64 {
-    if pool.has_active && pool.chunks[pool.active].data.len() + len <= CHUNK_SIZE {
-        pool.active
-    } else if !pool.free_chunks.is_empty() {
-        let last = pool.free_chunks.len() - 1
-        let reused = pool.free_chunks[last].to_u64()
-        pool.free_chunks.truncate(last)
-        let data: Vec<u8> = Vec.with_capacity_u8(CHUNK_SIZE)
-        pool.chunks[reused].data = move data
-        pool.chunks[reused].live_bytes = 0u32
-        pool.active = reused
-        pool.has_active = true
-        reused
-    } else {
-        let next = pool.chunks.len()
-        let data: Vec<u8> = Vec.with_capacity_u8(CHUNK_SIZE)
-        pool.chunks.push(Chunk { data: move data, live_bytes: 0u32 })
-        pool.active = next
-        pool.has_active = true
-        next
-    }
-}
-
-priv fn pool_alloc_dedicated(mut pool: BytePool, bytes: [u8]) -> PoolRef {
-    let len = bytes.len()
-    let data: Vec<u8> = Vec.with_capacity_u8(len)
-    data.push_bytes(bytes)
-    let cid = if !pool.free_chunks.is_empty() {
-        let last = pool.free_chunks.len() - 1
-        let reused = pool.free_chunks[last].to_u64()
-        pool.free_chunks.truncate(last)
-        pool.chunks[reused].data = move data
-        pool.chunks[reused].live_bytes = len.to_u32()
-        reused
-    } else {
-        let next = pool.chunks.len()
-        pool.chunks.push(Chunk { data: move data, live_bytes: len.to_u32() })
-        next
-    }
-    pool.live_bytes += len
-    pool.used_bytes += len
-    PoolRef.pack(cid, 0, len)
-}
-
-priv fn pool_alloc(mut pool: BytePool, bytes: [u8]) -> PoolRef {
-    let len = bytes.len()
-    if len == 0 { return PoolRef.empty() }
-    if len > CHUNK_SIZE {
-        return pool_alloc_dedicated(mut pool, bytes)
-    }
-    let cid = pool_ensure_room(mut pool, len)
-    let off = pool.chunks[cid].data.len()
-    pool.chunks[cid].data.push_bytes(bytes)
-    pool.chunks[cid].live_bytes = (pool.chunks[cid].live_bytes.to_u64() + len).to_u32()
-    pool.live_bytes += len
-    pool.used_bytes += len
-    PoolRef.pack(cid, off, len)
-}
-
-priv fn pool_alloc_pair(mut pool: BytePool, key: [u8], value: [u8]) -> (PoolRef, PoolRef) {
-    let klen = key.len()
-    let vlen = value.len()
-    let total = klen + vlen
-    if total == 0 { return (PoolRef.empty(), PoolRef.empty()) }
-    if klen == 0 { return (PoolRef.empty(), pool_alloc(mut pool, value)) }
-    if vlen == 0 { return (pool_alloc(mut pool, key), PoolRef.empty()) }
-    if total > CHUNK_SIZE {
-        return (pool_alloc(mut pool, key), pool_alloc(mut pool, value))
-    }
-    let cid = pool_ensure_room(mut pool, total)
-    let koff = pool.chunks[cid].data.len()
-    pool.chunks[cid].data.push_bytes(key)
-    let voff = pool.chunks[cid].data.len()
-    pool.chunks[cid].data.push_bytes(value)
-    pool.chunks[cid].live_bytes = (pool.chunks[cid].live_bytes.to_u64() + total).to_u32()
-    pool.live_bytes += total
-    pool.used_bytes += total
-    (PoolRef.pack(cid, koff, klen), PoolRef.pack(cid, voff, vlen))
-}
-
-priv fn pool_free(mut pool: BytePool, r: PoolRef) {
-    let len = r.len()
-    if len == 0 { return }
-    let cid = r.chunk()
-    pool.chunks[cid].live_bytes = (pool.chunks[cid].live_bytes.to_u64() - len).to_u32()
-    pool.live_bytes -= len
-    if pool.chunks[cid].live_bytes == 0u32 {
-        pool.used_bytes -= pool.chunks[cid].data.len()
-        if pool.has_active && pool.active == cid {
-            pool.chunks[cid].data.clear()
-        } else {
-            pool.chunks[cid].data = []
-            pool.free_chunks.push(cid.to_u32())
+priv fn store_compact_memory(mut store: Store) -> u64 {
+    let before = store_allocated_bytes(store)
+    for i in 0..store.entries.len() {
+        let kref = store.entries[i].key_ref
+        if is_sparse_chunk(store.pool, kref) {
+            store.entries[i].key_ref = pool_relocate(mut store.pool, mut store.scratch, kref)
+        }
+        let k = store.entries[i].meta.kind()
+        if k is .StrBytes || k is .HashPacked || k is .ListPacked {
+            let vref = ref_from_word(store.entries[i].val_word)
+            if is_sparse_chunk(store.pool, vref) {
+                store.entries[i].val_word = pool_relocate(mut store.pool, mut store.scratch, vref).raw
+            }
         }
     }
+    store.compact_cursor = 0
+    store.scratch = []
+    store.scan_cow_buf = std.bytes.Bytes.new()
+    store.evicted_or_expired_keys = []
+    let after = store_allocated_bytes(store)
+    if before > after { before - after } else { 0 }
 }
 
-@inline
-priv fn pool_set_byte(mut pool: BytePool, r: PoolRef, byte_idx: u64, val: u8) {
-    pool.chunks[r.chunk()].data[r.off() + byte_idx] = val
-}
-
-@inline
-priv fn pool_copy_into(mut pool: BytePool, r: PoolRef, offset: u64, src: [u8]) {
-    if src.len() > 0 {
-        std.Vec.copy_from_slice(mut pool.chunks[r.chunk()].data, r.off() + offset, src, 0, src.len())
-    }
-}
-
-priv fn pool_overwrite(mut pool: BytePool, old_ref: PoolRef, new_bytes: [u8]) -> PoolRef {
-    let nlen = new_bytes.len()
-    if nlen == 0 {
-        pool_free(mut pool, old_ref)
-        return PoolRef.empty()
-    }
-    let olen = old_ref.len()
-    if olen > CHUNK_SIZE && nlen <= CHUNK_SIZE {
-        let fresh = pool_alloc(mut pool, new_bytes)
-        pool_free(mut pool, old_ref)
-        return fresh
-    }
-    if olen > CHUNK_SIZE && nlen > CHUNK_SIZE && nlen * 2 < olen {
-        let fresh = pool_alloc_dedicated(mut pool, new_bytes)
-        pool_free(mut pool, old_ref)
-        return fresh
-    }
-    if olen >= nlen {
-        let cid = old_ref.chunk()
-        let off = old_ref.off()
-        std.Vec.copy_from_slice(mut pool.chunks[cid].data, off, new_bytes, 0, nlen)
-        let saved = olen - nlen
-        pool.chunks[cid].live_bytes = (pool.chunks[cid].live_bytes.to_u64() - saved).to_u32()
-        pool.live_bytes -= saved
-        PoolRef.pack(cid, off, nlen)
-    } else {
-        let fresh = pool_alloc(mut pool, new_bytes)
-        pool_free(mut pool, old_ref)
-        fresh
-    }
-}
-
-@inline
-priv fn pool_slice(pool: BytePool, r: PoolRef) -> [u8] from { pool } {
-    let len = r.len()
-    if len == 0 { return [] }
-    let cid = r.chunk()
-    let off = r.off()
-    pool.chunks[cid].data[off..off + len]
-}
-
-priv fn is_sparse_chunk(pool: BytePool, r: PoolRef) -> bool {
-    if r.is_empty() { return false }
-    let cid = r.chunk()
-    if pool.has_active && cid == pool.active { return false }
-    if pool.chunks[cid].data.len() > CHUNK_SIZE { return false }
-    pool.chunks[cid].live_bytes.to_u64() * 4 < pool.chunks[cid].data.len()
-}
-
-priv fn pool_relocate(mut pool: BytePool, mut scratch: Vec<u8>, old_ref: PoolRef) -> PoolRef {
-    scratch.clear()
-    scratch.push_bytes(pool_slice(pool, old_ref))
-    let fresh = pool_alloc(mut pool, scratch)
-    pool_free(mut pool, old_ref)
-    fresh
-}
-
-@cold
 priv fn compact_step(mut store: Store) {
     if store.pool.used_bytes <= store.pool.live_bytes * 2 + CHUNK_SIZE * 4 || store.entries.is_empty() {
         return
@@ -1168,8 +801,101 @@ priv fn compact_step(mut store: Store) {
     }
 }
 
+// Dual-table invariant during incremental rehash: each live entry index lives in either
+// ctrl/slots or old_ctrl/old_slots, never both. All slots in 0..rehash_idx are CTRL_EMPTY
+// so backward-shift deletion in old_ctrl never moves an entry behind rehash_idx.
+@overflow(wrap)
+priv fn table_delete_slot_in(mut ctrl: Vec<u8>, mut slots: Vec<u32>, cap: u64, entries: [Entry], slot: u64) {
+    let mask = cap - 1
+    let hole = slot
+    let scan = (hole + 1) & mask
+    while ctrl[scan] != CTRL_EMPTY {
+        let eidx = slots[scan].to_u64()
+        let home = entries[eidx].meta.h32() & mask
+        let dist_scan = (scan - home) & mask
+        let dist_hole = (scan - hole) & mask
+        if dist_scan >= dist_hole {
+            set_ctrl(mut ctrl, cap, hole, ctrl[scan])
+            slots[hole] = slots[scan]
+            hole = scan
+        }
+        scan = (scan + 1) & mask
+    }
+    set_ctrl(mut ctrl, cap, hole, CTRL_EMPTY)
+}
+
+priv fn table_clear_old(mut store: Store) {
+    store.old_ctrl = []
+    store.old_slots = []
+    store.old_cap = 0
+    store.old_count = 0
+    store.rehash_idx = 0
+}
+
+@overflow(wrap)
+priv fn table_insert_new(mut store: Store, entry_idx: u64, h32: u64) {
+    let cap = table_cap(store)
+    let mask = cap - 1
+    let tag = ctrl_tag(h32)
+    let empty_vec = std.simd.u8x32.splat(CTRL_EMPTY)
+    let pos = h32 & mask
+    let slot = pos
+    while true {
+        let group = std.simd.u8x32.load_slice(store.ctrl, pos)
+        let empties = std.simd.boolx32.bitmask(group == empty_vec)
+        if empties != 0u32 {
+            let bit = std.u32.trailing_zeros(empties).to_u64()
+            slot = (pos + bit) & mask
+            break
+        }
+        pos = (pos + 32) & mask
+    }
+    set_ctrl(mut store.ctrl, cap, slot, tag)
+    store.slots[slot] = entry_idx.to_u32()
+}
+
+priv fn table_rehash_step(mut store: Store, budget: u64) {
+    if store.old_cap == 0 { return }
+    let old_cap = store.old_cap
+    let steps: u64 = 0
+    while steps < budget && store.old_count > 0 && store.rehash_idx < old_cap {
+        let b = store.rehash_idx
+        while store.old_ctrl[b] != CTRL_EMPTY {
+            let eidx = store.old_slots[b].to_u64()
+            let h32 = store.entries[eidx].meta.h32()
+            table_delete_slot_in(mut store.old_ctrl, mut store.old_slots, old_cap, store.entries, b)
+            store.old_count -= 1
+            table_insert_new(mut store, eidx, h32)
+        }
+        store.rehash_idx += 1
+        steps += 1
+    }
+    if store.old_count == 0 || store.rehash_idx >= old_cap {
+        table_clear_old(mut store)
+    }
+}
+
+priv fn table_rehash_finish(mut store: Store) {
+    if store.old_cap == 0 { return }
+    table_rehash_step(mut store, store.old_cap + 1)
+}
+
+@overflow(wrap)
+priv fn table_start_incremental_rehash(mut store: Store, new_cap: u64) {
+    let prev_cap = table_cap(store)
+    let new_ctrl: Vec<u8> = Vec.filled(new_cap + 32, CTRL_EMPTY)
+    let new_slots: Vec<u32> = Vec.filled(new_cap, 0u32)
+    store.old_ctrl = std.mem.replace(mut store.ctrl, move new_ctrl)
+    store.old_slots = std.mem.replace(mut store.slots, move new_slots)
+    store.old_cap = prev_cap
+    store.old_count = store.entries.len()
+    store.rehash_idx = 0
+    table_rehash_step(mut store, 64)
+}
+
 @overflow(wrap)
 priv fn table_rehash(mut store: Store, new_cap: u64) {
+    table_clear_old(mut store)
     let cap: u64 = if new_cap < 32 { 32 } else { new_cap }
     let ctrl: Vec<u8> = Vec.filled(cap + 32, CTRL_EMPTY)
     let slots: Vec<u32> = Vec.filled(cap, 0u32)
@@ -1198,12 +924,54 @@ priv fn table_rehash(mut store: Store, new_cap: u64) {
 }
 
 priv fn table_ensure_cap(mut store: Store) {
+    if store.old_cap > 0 {
+        table_rehash_step(mut store, 64)
+    }
     let cap = table_cap(store)
     if cap == 0 {
         table_rehash(mut store, 32)
     } else if (store.entries.len() + 1) * 4 > cap * 3 {
-        table_rehash(mut store, cap * 2)
+        if store.old_cap > 0 {
+            table_rehash_finish(mut store)
+        }
+        if cap >= 4096 {
+            table_start_incremental_rehash(mut store, cap * 2)
+        } else {
+            table_rehash(mut store, cap * 2)
+        }
     }
+}
+
+@cold
+@overflow(wrap)
+priv fn table_find_entry_old(store: Store, key: [u8], h32: u64) -> Option<FoundSlot> {
+    let cap = store.old_cap
+    let mask = cap - 1
+    let tag = ctrl_tag(h32)
+    let tag_vec = std.simd.u8x32.splat(tag)
+    let empty_vec = std.simd.u8x32.splat(CTRL_EMPTY)
+    let pos = h32 & mask
+    let scanned: u64 = 0
+    while scanned < cap {
+        let group = std.simd.u8x32.load_slice(store.old_ctrl, pos)
+        let matches = std.simd.boolx32.bitmask(group == tag_vec)
+        while matches != 0u32 {
+            let bit = std.u32.trailing_zeros(matches).to_u64()
+            let s = (pos + bit) & mask
+            let idx = store.old_slots[s].to_u64()
+            let e = store.entries[idx]
+            if e.meta.h32() == h32 && std.bytes.eq(pool_slice(store.pool, e.key_ref), key) {
+                return .Some(FoundSlot { entry: idx, slot: s })
+            }
+            matches = matches & (matches - 1u32)
+        }
+        if std.simd.boolx32.bitmask(group == empty_vec) != 0u32 {
+            return .None
+        }
+        pos = (pos + 32) & mask
+        scanned += 32
+    }
+    .None
 }
 
 @inline(always)
@@ -1231,21 +999,28 @@ priv fn table_find_entry(store: Store, key: [u8], h32: u64) -> Option<FoundSlot>
             matches = matches & (matches - 1u32)
         }
         if std.simd.boolx32.bitmask(group == empty_vec) != 0u32 {
+            if store.old_cap > 0 {
+                return table_find_entry_old(store, key, h32)
+            }
             return .None
         }
         pos = (pos + 32) & mask
         scanned += 32
     }
+    if store.old_cap > 0 {
+        return table_find_entry_old(store, key, h32)
+    }
     .None
 }
 
 @overflow(wrap)
-priv fn table_find_slot_by_idx(store: Store, entry_idx: u64, h32: u64) -> u64 {
+priv fn table_find_slot_by_idx(store: Store, entry_idx: u64, h32: u64) -> (u64, bool) {
     let cap = table_cap(store)
     let mask = cap - 1
     let tag = ctrl_tag(h32)
     let target = entry_idx.to_u32()
     let tag_vec = std.simd.u8x32.splat(tag)
+    let empty_vec = std.simd.u8x32.splat(CTRL_EMPTY)
     let pos = h32 & mask
     let scanned: u64 = 0
     while scanned < cap {
@@ -1255,86 +1030,116 @@ priv fn table_find_slot_by_idx(store: Store, entry_idx: u64, h32: u64) -> u64 {
             let bit = std.u32.trailing_zeros(matches).to_u64()
             let s = (pos + bit) & mask
             if store.slots[s] == target {
-                return s
+                return (s, false)
             }
             matches = matches & (matches - 1u32)
+        }
+        if std.simd.boolx32.bitmask(group == empty_vec) != 0u32 {
+            break
         }
         pos = (pos + 32) & mask
         scanned += 32
     }
-    pos
+    if store.old_cap > 0 {
+        let ocap = store.old_cap
+        let omask = ocap - 1
+        let opos = h32 & omask
+        let oscanned: u64 = 0
+        while oscanned < ocap {
+            let group = std.simd.u8x32.load_slice(store.old_ctrl, opos)
+            let matches = std.simd.boolx32.bitmask(group == tag_vec)
+            while matches != 0u32 {
+                let bit = std.u32.trailing_zeros(matches).to_u64()
+                let s = (opos + bit) & omask
+                if store.old_slots[s] == target {
+                    return (s, true)
+                }
+                matches = matches & (matches - 1u32)
+            }
+            if std.simd.boolx32.bitmask(group == empty_vec) != 0u32 {
+                break
+            }
+            opos = (opos + 32) & omask
+            oscanned += 32
+        }
+    }
+    (pos, false)
 }
 
-@overflow(wrap)
 priv fn table_insert_slot(mut store: Store, entry_idx: u64, h32: u64) {
-    let cap = table_cap(store)
-    let mask = cap - 1
-    let tag = ctrl_tag(h32)
-    let empty_vec = std.simd.u8x32.splat(CTRL_EMPTY)
-    let pos = h32 & mask
-    let slot = pos
-    while true {
-        let group = std.simd.u8x32.load_slice(store.ctrl, pos)
-        let empties = std.simd.boolx32.bitmask(group == empty_vec)
-        if empties != 0u32 {
-            let bit = std.u32.trailing_zeros(empties).to_u64()
-            slot = (pos + bit) & mask
-            break
-        }
-        pos = (pos + 32) & mask
-    }
-    set_ctrl(mut store.ctrl, cap, slot, tag)
-    store.slots[slot] = entry_idx.to_u32()
+    table_insert_new(mut store, entry_idx, h32)
 }
 
 @overflow(wrap)
 priv fn table_delete_slot(mut store: Store, slot: u64) {
-    let cap = table_cap(store)
-    let mask = cap - 1
-    let hole = slot
-    let scan = (hole + 1) & mask
-    while store.ctrl[scan] != CTRL_EMPTY {
-        let eidx = store.slots[scan].to_u64()
-        let home = store.entries[eidx].meta.h32() & mask
-        let dist_scan = (scan - home) & mask
-        let dist_hole = (scan - hole) & mask
-        if dist_scan >= dist_hole {
-            set_ctrl(mut store.ctrl, cap, hole, store.ctrl[scan])
-            store.slots[hole] = store.slots[scan]
-            hole = scan
-        }
-        scan = (scan + 1) & mask
-    }
-    set_ctrl(mut store.ctrl, cap, hole, CTRL_EMPTY)
+    table_delete_slot_in(mut store.ctrl, mut store.slots, table_cap(store), store.entries, slot)
 }
 
 priv fn remove_slot(mut store: Store, idx: u64, slot: u64) {
     let entry = store.entries[idx]
+    if store.scan_active {
+        scan_cow_entry(mut store, idx)
+    }
+    if store.track_events {
+        store.evicted_or_expired_keys.push(pool_slice(store.pool, entry.key_ref).to_vec())
+    }
     if store.watch_clients > 0 {
         let kh = store.sip_key.hash13(pool_slice(store.pool, entry.key_ref))
         watch_bump_hash(mut store, kh)
     }
-    table_delete_slot(mut store, slot)
+    if store.cluster_enabled && !store.cluster_slot_counts.is_empty() {
+        let sl = cluster_key_slot(pool_slice(store.pool, entry.key_ref)).to_u64()
+        if store.cluster_slot_counts[sl] > 0u32 {
+            store.cluster_slot_counts[sl] -= 1u32
+        }
+    }
+    // Check ownership of slot against the new table before touching old_ctrl/old_slots.
+    let in_old = store.old_cap > 0 && !(slot < table_cap(store) && store.ctrl[slot] != CTRL_EMPTY && store.slots[slot].to_u64() == idx)
+    if in_old {
+        table_delete_slot_in(mut store.old_ctrl, mut store.old_slots, store.old_cap, store.entries, slot)
+        store.old_count -= 1
+        if store.old_count == 0 {
+            table_clear_old(mut store)
+        }
+    } else {
+        table_delete_slot(mut store, slot)
+    }
     if entry.meta.has_expiry() {
         exp_set_raw(mut store, idx, NO_EXPIRY)
     }
     let payload_cost = release_payload_only(mut store, entry.meta.kind(), entry.val_word)
     store.used_bytes -= ENTRY_OVERHEAD + entry.key_ref.len() + payload_cost
+    store.write_seq += 1
     pool_free(mut store.pool, entry.key_ref)
     let last = store.entries.len() - 1
     if idx != last {
         let moved = store.entries[last]
         store.entries[idx] = moved
         exp_on_swap_remove(mut store, last, idx)
-        let moved_slot = table_find_slot_by_idx(store, last, moved.meta.h32())
-        store.slots[moved_slot] = idx.to_u32()
+        let (moved_slot, moved_in_old) = table_find_slot_by_idx(store, last, moved.meta.h32())
+        if moved_in_old {
+            store.old_slots[moved_slot] = idx.to_u32()
+        } else {
+            store.slots[moved_slot] = idx.to_u32()
+        }
+        if store.scan_active {
+            let last_emitted = scan_bit_get(store, last)
+            if last_emitted { scan_bit_set(mut store, idx) } else { scan_bit_clear(mut store, idx) }
+            scan_bit_clear(mut store, last)
+            // If incremental compaction already walked past idx, revisit the swap-moved tail entry.
+            if idx < store.scan_cursor && last >= store.scan_cursor {
+                store.scan_revisit.push(idx)
+            }
+        }
+    } else if store.scan_active {
+        scan_bit_clear(mut store, last)
     }
     store.entries.truncate(last)
 }
 
 priv fn remove_at(mut store: Store, idx: u64) {
     let h32 = store.entries[idx].meta.h32()
-    let slot = table_find_slot_by_idx(store, idx, h32)
+    let (slot, _) = table_find_slot_by_idx(store, idx, h32)
     remove_slot(mut store, idx, slot)
 }
 
@@ -1345,6 +1150,7 @@ priv fn maybe_shrink(mut store: Store) {
         store.entries = []
         store.slots = []
         store.ctrl = []
+        table_clear_old(mut store)
         store.exp_heap = []
         store.exp_pos = Map.new()
         store.pool = BytePool {}
@@ -1353,6 +1159,11 @@ priv fn maybe_shrink(mut store: Store) {
         store.lists = []
         store.free_lists = []
         store.sets = []
+    if store.cluster_enabled && !store.cluster_slot_counts.is_empty() {
+        for i in 0..store.cluster_slot_counts.len() {
+            store.cluster_slot_counts[i] = 0u32
+        }
+    }
         store.free_sets = []
         store.zsets = []
         store.free_zsets = []
@@ -1362,14 +1173,22 @@ priv fn maybe_shrink(mut store: Store) {
         store.free_streams = []
         store.vsets = []
         store.free_vsets = []
+        store.arrays = []
+        store.free_arrays = []
         store.scratch = []
         store.peak_len = 0
         store.compact_cursor = 0
         store.used_bytes = 0
         store.expiring_count = 0
         store.expiring_hashes = 0
+        store.expiring_sets = 0
         store.hash_exp_cursor = 0
-    } else if store.peak_len >= 4096 && count * 4 < store.peak_len {
+        store.scan_cursor = 0
+        store.scan_active = false
+        store.scan_revisit = []
+        store.scan_emitted = []
+        store.scan_cow_buf.clear()
+    } else if !store.scan_active && store.peak_len >= 4096 && count * 4 < store.peak_len {
         let fresh: Vec<Entry> = Vec.with_capacity(count * 2)
         for e in store.entries {
             fresh.push(e)
@@ -1407,6 +1226,7 @@ fn clear(mut store: Store) {
     store.entries = []
     store.slots = []
     store.ctrl = []
+    table_clear_old(mut store)
     store.exp_heap = []
     store.exp_pos = Map.new()
     store.pool = BytePool {}
@@ -1415,6 +1235,11 @@ fn clear(mut store: Store) {
     store.lists = []
     store.free_lists = []
     store.sets = []
+    if store.cluster_enabled && !store.cluster_slot_counts.is_empty() {
+        for i in 0..store.cluster_slot_counts.len() {
+            store.cluster_slot_counts[i] = 0u32
+        }
+    }
     store.free_sets = []
     store.zsets = []
     store.free_zsets = []
@@ -1424,13 +1249,22 @@ fn clear(mut store: Store) {
     store.free_streams = []
     store.vsets = []
     store.free_vsets = []
+    store.arrays = []
+    store.free_arrays = []
     store.scratch = []
     store.compact_cursor = 0
     store.peak_len = 0
     store.used_bytes = 0
     store.expiring_count = 0
     store.expiring_hashes = 0
+    store.expiring_sets = 0
     store.hash_exp_cursor = 0
+    store.scan_cursor = 0
+    store.scan_active = false
+    store.scan_revisit = []
+    store.scan_emitted = []
+    store.scan_cow_buf.clear()
+    store.write_seq += 1
     store.flush_epoch += 1
 }
 
@@ -1443,7 +1277,9 @@ priv fn hash_purge_slot_if_expired(mut store: Store, idx: u64, slot: u64, now_ms
     let hmin = store.hashes[hid].min_field_exp
     if hmin != NO_EXPIRY && now_ms < hmin { return false }
     let old_cost = store.hashes[hid].byte_cost
-    if !hash_val_purge_expired(mut store.hashes[hid], store.sip_key, now_ms) { return false }
+    let purged = hash_val_purge_expired(mut store.hashes[hid], store.sip_key, now_ms)
+    if purged == 0 { return false }
+    store.expired_subkeys += purged
     adjust_used_bytes(mut store, old_cost, store.hashes[hid].byte_cost)
     note_hash_exp_transition(mut store, prev_exp, store.hashes[hid].field_exp_count)
     if store.hashes[hid].fields.is_empty() {
@@ -1468,13 +1304,51 @@ priv fn hash_all_fields_expired(store: Store, idx: u64, now_ms: i64) -> bool {
     true
 }
 
+@cold
+priv fn set_purge_slot_if_expired(mut store: Store, idx: u64, slot: u64, now_ms: i64) -> bool {
+    if now_ms == NO_EXPIRY { return false }
+    let sid = store.entries[idx].val_word
+    let prev_exp = store.sets[sid].member_exp_count
+    if prev_exp == 0 { return false }
+    let smin = store.sets[sid].min_member_exp
+    if smin != NO_EXPIRY && now_ms < smin { return false }
+    let old_cost = store.sets[sid].byte_cost
+    let purged = set_val_purge_expired(mut store.sets[sid], now_ms)
+    if purged == 0 { return false }
+    store.expired_subkeys += purged
+    adjust_used_bytes(mut store, old_cost, store.sets[sid].byte_cost)
+    note_set_exp_transition(mut store, prev_exp, store.sets[sid].member_exp_count)
+    if set_val_len(store.sets[sid]) == 0 {
+        remove_slot_and_shrink(mut store, idx, slot)
+        return true
+    }
+    if store.watch_clients > 0 {
+        let kh = store.sip_key.hash13(pool_slice(store.pool, store.entries[idx].key_ref))
+        watch_bump_hash(mut store, kh)
+    }
+    false
+}
+
+priv fn set_all_members_expired(store: Store, idx: u64, now_ms: i64) -> bool {
+    if now_ms == NO_EXPIRY || !(entry_kind(store, idx) is .Set) { return false }
+    let s = store.sets[store.entries[idx].val_word]
+    if s.is_intset || s.member_exp_count == 0 || s.members.is_empty() || s.member_exp_count < s.members.len() { return false }
+    if s.min_member_exp != NO_EXPIRY && now_ms < s.min_member_exp { return false }
+    for mi in 0..s.members.len() {
+        if !set_val_member_is_expired(s, mi, now_ms) { return false }
+    }
+    true
+}
+
 fn live_key_count(store: Store, now_ms: i64) -> u64 {
     let total = store_len(store)
     if now_ms == NO_EXPIRY { return total }
     let expired: u64 = 0
     if store.expiring_count > 0 && !store.exp_heap.is_empty() && store.exp_heap[0].deadline_ms <= now_ms {
         for item in store.exp_heap {
-            if item.deadline_ms <= now_ms && !(store.expiring_hashes > 0 && hash_all_fields_expired(store, item.entry_idx, now_ms)) {
+            let sub_all = (store.expiring_hashes > 0 && hash_all_fields_expired(store, item.entry_idx, now_ms))
+                || (store.expiring_sets > 0 && set_all_members_expired(store, item.entry_idx, now_ms))
+            if item.deadline_ms <= now_ms && !sub_all {
                 expired += 1
             }
         }
@@ -1489,6 +1363,16 @@ fn live_key_count(store: Store, now_ms: i64) -> u64 {
             }
         }
     }
+    if store.expiring_sets > 0 {
+        for s in store.sets {
+            if !s.is_intset && s.members.len() > 0 && s.member_exp_count == s.members.len() && (s.min_member_exp == NO_EXPIRY || now_ms >= s.min_member_exp) {
+                let all_exp = for mi in 0..s.members.len() {
+                    if !set_val_member_is_expired(s, mi, now_ms) { break false }
+                } else { true }
+                if all_exp { expired += 1 }
+            }
+        }
+    }
     if total > expired { total - expired } else { 0 }
 }
 
@@ -1496,13 +1380,21 @@ fn live_key_count(store: Store, now_ms: i64) -> u64 {
 fn lookup_slot_with_hash(mut store: Store, key: [u8], now_ms: i64, h32: u64) -> Option<FoundSlot> {
     let .Some(found) = table_find_entry(store, key, h32) else { return .None }
     if entry_is_expired(store, found.entry, now_ms) {
-        remove_slot(mut store, found.entry, found.slot)
-        maybe_shrink(mut store)
+        if !store.is_replica {
+            remove_slot(mut store, found.entry, found.slot)
+            maybe_shrink(mut store)
+        }
         return .None
     }
-    if store.expiring_hashes > 0 && entry_kind(store, found.entry) is .Hash {
-        if hash_purge_slot_if_expired(mut store, found.entry, found.slot, now_ms) {
-            return .None
+    if !store.is_replica {
+        if store.expiring_hashes > 0 && entry_kind(store, found.entry) is .Hash {
+            if hash_purge_slot_if_expired(mut store, found.entry, found.slot, now_ms) {
+                return .None
+            }
+        } else if store.expiring_sets > 0 && entry_kind(store, found.entry) is .Set {
+            if set_purge_slot_if_expired(mut store, found.entry, found.slot, now_ms) {
+                return .None
+            }
         }
     }
     touch_entry(mut store, found.entry, now_ms)
@@ -1518,13 +1410,21 @@ fn lookup_no_touch(mut store: Store, key: [u8], now_ms: i64) -> Option<u64> {
     let h32 = hash_key(store.sip_key, key)
     let .Some(found) = table_find_entry(store, key, h32) else { return .None }
     if entry_is_expired(store, found.entry, now_ms) {
-        remove_slot(mut store, found.entry, found.slot)
-        maybe_shrink(mut store)
+        if !store.is_replica {
+            remove_slot(mut store, found.entry, found.slot)
+            maybe_shrink(mut store)
+        }
         return .None
     }
-    if store.expiring_hashes > 0 && entry_kind(store, found.entry) is .Hash {
-        if hash_purge_slot_if_expired(mut store, found.entry, found.slot, now_ms) {
-            return .None
+    if !store.is_replica {
+        if store.expiring_hashes > 0 && entry_kind(store, found.entry) is .Hash {
+            if hash_purge_slot_if_expired(mut store, found.entry, found.slot, now_ms) {
+                return .None
+            }
+        } else if store.expiring_sets > 0 && entry_kind(store, found.entry) is .Set {
+            if set_purge_slot_if_expired(mut store, found.entry, found.slot, now_ms) {
+                return .None
+            }
         }
     }
     .Some(found.entry)
@@ -1537,94 +1437,9 @@ fn lookup(mut store: Store, key: [u8], now_ms: i64) -> Option<u64> {
     }
 }
 
-@inline
-priv fn note_hash_exp_transition(mut store: Store, prev_count: u64, new_count: u64) {
-    if prev_count == 0 && new_count > 0 {
-        store.expiring_hashes += 1
-    } else if prev_count > 0 && new_count == 0 && store.expiring_hashes > 0 {
-        store.expiring_hashes -= 1
-    }
-}
 
-fn reclaim(mut store: Store, now_ms: i64) {
-    let removed = false
-    if store.expiring_count > 0 && now_ms != NO_EXPIRY {
-        for _ in 0..RECLAIM_BATCH {
-            if store.exp_heap.is_empty() || store.exp_heap[0].deadline_ms > now_ms { break }
-            let idx = store.exp_heap[0].entry_idx
-            remove_at(mut store, idx)
-            removed = true
-        }
-    }
-    if store.expiring_hashes > 0 && now_ms != NO_EXPIRY && !store.entries.is_empty() {
-        for _ in 0..16 {
-            let n = store.entries.len()
-            if n == 0 || store.expiring_hashes == 0 { break }
-            if store.hash_exp_cursor >= n { store.hash_exp_cursor = 0 }
-            let idx = store.hash_exp_cursor
-            let entry_removed = false
-            if entry_kind(store, idx) is .Hash {
-                let hid = store.entries[idx].val_word
-                let prev_exp = store.hashes[hid].field_exp_count
-                if prev_exp > 0 {
-                    let old_cost = store.hashes[hid].byte_cost
-                    if hash_val_purge_expired(mut store.hashes[hid], store.sip_key, now_ms) {
-                        adjust_used_bytes(mut store, old_cost, store.hashes[hid].byte_cost)
-                        let new_exp = store.hashes[hid].field_exp_count
-                        note_hash_exp_transition(mut store, prev_exp, new_exp)
-                        if store.hashes[hid].fields.is_empty() {
-                            remove_at(mut store, idx)
-                            removed = true
-                            entry_removed = true
-                        } else if store.watch_clients > 0 {
-                            let kh = store.sip_key.hash13(pool_slice(store.pool, store.entries[idx].key_ref))
-                            watch_bump_hash(mut store, kh)
-                        }
-                    }
-                }
-            }
-            if !entry_removed {
-                store.hash_exp_cursor = idx + 1
-            }
-        }
-    }
-    if removed { maybe_shrink(mut store) }
-    compact_step(mut store)
-}
-
-fn purge_expired(mut store: Store, now_ms: i64) {
-    if now_ms == NO_EXPIRY { return }
-    let removed = false
-    while !store.exp_heap.is_empty() && store.exp_heap[0].deadline_ms <= now_ms {
-        let idx = store.exp_heap[0].entry_idx
-        remove_at(mut store, idx)
-        removed = true
-    }
-    let i = store.entries.len()
-    while i > 0 {
-        i -= 1
-        if entry_kind(store, i) is .Hash {
-            let hid = store.entries[i].val_word
-            let prev_exp = store.hashes[hid].field_exp_count
-            if prev_exp > 0 {
-                let old_cost = store.hashes[hid].byte_cost
-                if hash_val_purge_expired(mut store.hashes[hid], store.sip_key, now_ms) {
-                    adjust_used_bytes(mut store, old_cost, store.hashes[hid].byte_cost)
-                    let new_exp = store.hashes[hid].field_exp_count
-                    note_hash_exp_transition(mut store, prev_exp, new_exp)
-                    if store.hashes[hid].fields.is_empty() {
-                        remove_at(mut store, i)
-                        removed = true
-                    }
-                }
-            }
-        }
-    }
-    if removed { maybe_shrink(mut store) }
-}
-
-@inline
 fn update_entry(mut store: Store, i: u64, value: [u8], expires_at_ms: i64, now_ms: i64) {
+    if store.scan_active { scan_cow_entry(mut store, i) }
     let e = store.entries[i]
     let k = e.meta.kind()
     let old_cost: u64 = 0
@@ -1636,6 +1451,7 @@ fn update_entry(mut store: Store, i: u64, value: [u8], expires_at_ms: i64, now_m
         pool_alloc(mut store.pool, value)
     }
     store.used_bytes = store.used_bytes - old_cost + value.len()
+    store.write_seq += 1
     store.entries[i].val_word = new_vref.raw
     set_entry_expiry_raw(mut store, i, expires_at_ms)
     store.entries[i].meta = store.entries[i].meta.with_kind(.StrBytes, init_access(store.eviction, now_ms))
@@ -1649,6 +1465,7 @@ fn set_int(mut store: Store, key: [u8], value: i64, expires_at_ms: i64, now_ms: 
     let h32 = hash_key(store.sip_key, key)
     if table_find_entry(store, key, h32) is .Some(found) {
         let i = found.entry
+        if store.scan_active { scan_cow_entry(mut store, i) }
         let e = store.entries[i]
         let old_cost = release_payload_only(mut store, e.meta.kind(), e.val_word)
         store.used_bytes -= old_cost
@@ -1673,9 +1490,11 @@ fn set_int(mut store: Store, key: [u8], value: i64, expires_at_ms: i64, now_ms: 
         }
         table_insert_slot(mut store, idx, h32)
         store.used_bytes += ENTRY_OVERHEAD + key.len()
+        if store.scan_active { scan_bit_set(mut store, idx) }
         if store.entries.len() > store.peak_len {
             store.peak_len = store.entries.len()
         }
+        cluster_slot_inc(mut store, key)
     }
     note_key_mutated(mut store, key)
 }
@@ -1702,8 +1521,8 @@ priv fn reverse_bits(n: u64) -> u64 {
     (x << 32) | (x >> 32)
 }
 
-@inline
 @overflow(wrap)
+@inline
 fn scan_advance(cursor: u64, mask: u64) -> u64 {
     let v = cursor | (0xffffffffffffffffu64 ^ mask)
     reverse_bits(reverse_bits(v) + 1u64)
@@ -1726,9 +1545,11 @@ fn set_with_hash(mut store: Store, key: [u8], value: [u8], expires_at_ms: i64, n
         }
         table_insert_slot(mut store, idx, h32)
         store.used_bytes += ENTRY_OVERHEAD + key.len() + value.len()
+        if store.scan_active { scan_bit_set(mut store, idx) }
         if store.entries.len() > store.peak_len {
             store.peak_len = store.entries.len()
         }
+        cluster_slot_inc(mut store, key)
         note_key_mutated(mut store, key)
     }
 }
@@ -1763,11 +1584,14 @@ fn add_with_hash(mut store: Store, key: [u8], delta: i64, subtract: bool, now_ms
             true
         } else if store.expiring_hashes > 0 && entry_kind(store, found.entry) is .Hash {
             hash_purge_slot_if_expired(mut store, found.entry, found.slot, now_ms)
+        } else if store.expiring_sets > 0 && entry_kind(store, found.entry) is .Set {
+            set_purge_slot_if_expired(mut store, found.entry, found.slot, now_ms)
         } else {
             false
         }
         if !gone {
             let i = found.entry
+            if store.scan_active { scan_cow_entry(mut store, i) }
             let e = store.entries[i]
             if !e.meta.is_string() { fail WrongType {} }
             let is_int = e.meta.is_int()
@@ -1802,9 +1626,11 @@ fn add_with_hash(mut store: Store, key: [u8], delta: i64, subtract: bool, now_ms
     })
     table_insert_slot(mut store, idx, h32)
     store.used_bytes += ENTRY_OVERHEAD + key.len()
+    if store.scan_active { scan_bit_set(mut store, idx) }
     if store.entries.len() > store.peak_len {
         store.peak_len = store.entries.len()
     }
+    cluster_slot_inc(mut store, key)
     note_key_mutated(mut store, key)
     CounterResult { value: next, expires_at_ms: NO_EXPIRY }
 }
@@ -1859,6 +1685,7 @@ fn persist(mut store: Store, key: [u8], now_ms: i64) -> bool {
 }
 
 fn append_value(mut store: Store, idx: u64, suffix: [u8], now_ms: i64) -> u64 {
+    if store.scan_active { scan_cow_entry(mut store, idx) }
     let e = store.entries[idx]
     let is_int = e.meta.is_int()
     let old_vlen: u64 = if is_int { 0 } else { ref_from_word(e.val_word).len() }
@@ -1906,6 +1733,10 @@ fn rename_key(mut store: Store, key: [u8], newkey: [u8], nx: bool, now_ms: i64) 
         if hash_purge_slot_if_expired(mut store, src_found.entry, src_found.slot, now_ms) {
             return .Missing
         }
+    } else if store.expiring_sets > 0 && entry_kind(store, src_found.entry) is .Set {
+        if set_purge_slot_if_expired(mut store, src_found.entry, src_found.slot, now_ms) {
+            return .Missing
+        }
     }
     if std.bytes.eq(key, newkey) {
         return .SameKey
@@ -1917,6 +1748,8 @@ fn rename_key(mut store: Store, key: [u8], newkey: [u8], nx: bool, now_ms: i64) 
                 remove_slot(mut store, df.entry, df.slot)
                 .None
             } else if store.expiring_hashes > 0 && entry_kind(store, df.entry) is .Hash && hash_purge_slot_if_expired(mut store, df.entry, df.slot, now_ms) {
+                .None
+            } else if store.expiring_sets > 0 && entry_kind(store, df.entry) is .Set && set_purge_slot_if_expired(mut store, df.entry, df.slot, now_ms) {
                 .None
             } else {
                 .Some(df)
@@ -1960,6 +1793,7 @@ fn rename_key(mut store: Store, key: [u8], newkey: [u8], nx: bool, now_ms: i64) 
 }
 
 fn setrange_value(mut store: Store, idx: u64, offset: u64, value: [u8], now_ms: i64) -> u64 {
+    if store.scan_active { scan_cow_entry(mut store, idx) }
     let e = store.entries[idx]
     let is_int = e.meta.is_int()
     let old_vlen: u64 = if is_int { 0 } else { ref_from_word(e.val_word).len() }
@@ -2029,623 +1863,4 @@ fn expiretime(mut store: Store, key: [u8], now_ms: i64, wall_offset_ms: i64) -> 
     if end == NO_EXPIRY { return -1 }
     let abs_ms = wall_expiry(end, wall_offset_ms)
     abs_ms / 1000 + (abs_ms % 1000 + 500) / 1000
-}
-
-fn parse_memory_bytes(raw: str) -> u64 fails { std.Malformed, std.Overflow } {
-    let b: [u8] = raw
-    if b.is_empty() { fail std.Malformed { at: 0 } }
-    let num_end = b.len()
-    while num_end > 0 {
-        let c = b[num_end - 1]
-        if c >= '0' && c <= '9' { break }
-        num_end -= 1
-    }
-    if num_end == 0 { fail std.Malformed { at: 0 } }
-    let base = std.num.parse_u64(raw[0..num_end])?
-    let suffix = b[num_end..b.len()]
-    let mult: u64 = if suffix.is_empty() {
-        1
-    } else if suffix.len() == 1 {
-        let c = suffix[0] | 32u8
-        if c == 'k' { 1024 }
-        else if c == 'm' { 1048576 }
-        else if c == 'g' { 1073741824 }
-        else { fail std.Malformed { at: num_end } }
-    } else if suffix.len() == 2 && (suffix[1] | 32u8) == 'b' {
-        let c = suffix[0] | 32u8
-        if c == 'k' { 1024 }
-        else if c == 'm' { 1048576 }
-        else if c == 'g' { 1073741824 }
-        else { fail std.Malformed { at: num_end } }
-    } else {
-        fail std.Malformed { at: num_end }
-    }
-    base.checked_mul(mult)?
-}
-
-priv fn fits_memory(store: Store, needed: u64) -> bool {
-    let target = try { store.used_bytes.checked_add(needed)? } catch {
-        std.Overflow {} => return false,
-    }
-    target <= store.max_memory
-}
-
-priv fn is_protected_key(
-    key: [u8],
-    has_protected: bool,
-    protected_key: [u8],
-    bytes: [u8],
-    protected_spans: [Span],
-) -> bool {
-    if has_protected && std.bytes.eq(key, protected_key) { return true }
-    let p: u64 = 1
-    while p < protected_spans.len() {
-        if std.bytes.eq(key, arg(bytes, protected_spans, p)) { return true }
-        p += 2
-    }
-    false
-}
-
-priv fn is_excluded(excluded: [u64], cand: u64) -> bool {
-    for item in excluded {
-        if item == cand { return true }
-    }
-    false
-}
-
-@inline
-priv fn evict_pool_insert(mut pool: [EvictCand; 16], mut pool_len: u64, cand: EvictCand) {
-    if pool_len < EVICT_POOL_SIZE {
-        let pos = pool_len
-        while pos > 0 && cand.score > pool[pos - 1].score {
-            pool[pos] = pool[pos - 1]
-            pos -= 1
-        }
-        pool[pos] = cand
-        pool_len += 1
-    } else if cand.score > pool[EVICT_POOL_SIZE - 1].score {
-        let pos = EVICT_POOL_SIZE - 1
-        while pos > 0 && cand.score > pool[pos - 1].score {
-            pool[pos] = pool[pos - 1]
-            pos -= 1
-        }
-        pool[pos] = cand
-    }
-}
-
-@inline
-priv fn evict_score(policy: EvictionPolicy, access: u64, now_ms: i64) -> u64 {
-    if is_lfu_policy(policy) {
-        let c = lfu_decayed_counter(access, now_ms)
-        let idle = lfu_idle_mins(access, now_ms)
-        ((255u64 - c) << 16) | idle
-    } else {
-        lru_age(now_ms, access)
-    }
-}
-
-priv fn pick_victim(
-    mut store: Store,
-    now_ms: i64,
-    has_protected: bool,
-    protected_key: [u8],
-    bytes: [u8],
-    protected_spans: [Span],
-    excluded: [u64],
-) -> Option<u64> {
-    let len = store.entries.len()
-    if len == 0 { return .None }
-    let policy = store.eviction
-    let volatile_only = policy is .VolatileLru || policy is .VolatileLfu || policy is .VolatileTtl || policy is .VolatileRandom
-    let is_random = policy is .AllKeysRandom || policy is .VolatileRandom
-    if volatile_only {
-        let hlen = store.exp_heap.len()
-        if hlen == 0 { return .None }
-        if policy is .VolatileTtl {
-            let best: Option<u64> = .None
-            let best_exp: i64 = std.i64.MAX
-            let limit: u64 = if hlen < EVICT_POOL_SIZE * 4 { hlen } else { EVICT_POOL_SIZE * 4 }
-            for i in 0..limit {
-                let node = store.exp_heap[i]
-                let cand = node.entry_idx
-                if is_excluded(excluded, cand) { continue }
-                if is_protected_key(entry_key(store, cand), has_protected, protected_key, bytes, protected_spans) { continue }
-                if now_ms != NO_EXPIRY && now_ms >= node.deadline_ms {
-                    return .Some(cand)
-                }
-                if best is .None || node.deadline_ms < best_exp {
-                    best = .Some(cand)
-                    best_exp = node.deadline_ms
-                }
-            }
-            if best is .Some(_) { return best }
-            for i in limit..hlen {
-                let cand = store.exp_heap[i].entry_idx
-                if is_excluded(excluded, cand) { continue }
-                if is_protected_key(entry_key(store, cand), has_protected, protected_key, bytes, protected_spans) { continue }
-                return .Some(cand)
-            }
-            return .None
-        }
-        let pool: [EvictCand; 16] = [EvictCand { idx: 0, score: 0 }; 16]
-        let pool_len: u64 = 0
-        for _ in 0..EVICT_SAMPLES * 2 {
-            store.evict_rng = xorshift64(store.evict_rng)
-            let node = store.exp_heap[store.evict_rng % hlen]
-            let cand = node.entry_idx
-            if is_excluded(excluded, cand) { continue }
-            if is_protected_key(entry_key(store, cand), has_protected, protected_key, bytes, protected_spans) { continue }
-            if now_ms != NO_EXPIRY && now_ms >= node.deadline_ms {
-                return .Some(cand)
-            }
-            if is_random { return .Some(cand) }
-            let sc = evict_score(policy, store.entries[cand].meta.access(), now_ms)
-            evict_pool_insert(mut pool, mut pool_len, EvictCand { idx: cand, score: sc })
-        }
-        if pool_len > 0 { return .Some(pool[0].idx) }
-        let start = store.evict_rng % hlen
-        for step in 0..hlen {
-            let node = store.exp_heap[(start + step) % hlen]
-            let cand = node.entry_idx
-            if is_excluded(excluded, cand) { continue }
-            if is_protected_key(entry_key(store, cand), has_protected, protected_key, bytes, protected_spans) { continue }
-            if now_ms != NO_EXPIRY && now_ms >= node.deadline_ms {
-                return .Some(cand)
-            }
-            if is_random { return .Some(cand) }
-            let sc = evict_score(policy, store.entries[cand].meta.access(), now_ms)
-            evict_pool_insert(mut pool, mut pool_len, EvictCand { idx: cand, score: sc })
-            if pool_len >= EVICT_SAMPLES { break }
-        }
-        return if pool_len > 0 { .Some(pool[0].idx) } else { .None }
-    }
-    let pool: [EvictCand; 16] = [EvictCand { idx: 0, score: 0 }; 16]
-    let pool_len: u64 = 0
-    for _ in 0..EVICT_SAMPLES {
-        store.evict_rng = xorshift64(store.evict_rng)
-        let cand = store.evict_rng % len
-        if is_excluded(excluded, cand) { continue }
-        if is_protected_key(entry_key(store, cand), has_protected, protected_key, bytes, protected_spans) { continue }
-        if entry_is_expired(store, cand, now_ms) {
-            return .Some(cand)
-        }
-        if is_random { return .Some(cand) }
-        let sc = evict_score(policy, store.entries[cand].meta.access(), now_ms)
-        evict_pool_insert(mut pool, mut pool_len, EvictCand { idx: cand, score: sc })
-    }
-    if pool_len > 0 { return .Some(pool[0].idx) }
-    if excluded.len() < len {
-        let start = store.evict_rng % len
-        let limit: u64 = if len < 64 { len } else { 64 }
-        for step in 0..limit {
-            let cand = (start + step) % len
-            if is_excluded(excluded, cand) { continue }
-            if is_protected_key(entry_key(store, cand), has_protected, protected_key, bytes, protected_spans) { continue }
-            if entry_is_expired(store, cand, now_ms) {
-                return .Some(cand)
-            }
-            if is_random { return .Some(cand) }
-            let sc = evict_score(policy, store.entries[cand].meta.access(), now_ms)
-            evict_pool_insert(mut pool, mut pool_len, EvictCand { idx: cand, score: sc })
-            if pool_len >= EVICT_SAMPLES { break }
-        }
-    }
-    if pool_len > 0 { .Some(pool[0].idx) } else { .None }
-}
-
-priv fn ensure_memory_inner(
-    mut store: Store,
-    mut aof: Aof,
-    needed: u64,
-    now_ms: i64,
-    has_protected: bool,
-    protected_key: [u8],
-    bytes: [u8],
-    protected_spans: [Span],
-) fails { OutOfMemory } {
-    if store.max_memory == 0 || needed == 0 || fits_memory(store, needed) {
-        return
-    }
-    if needed > store.max_memory {
-        fail OutOfMemory {}
-    }
-    reclaim(mut store, now_ms)
-    if fits_memory(store, needed) {
-        return
-    }
-    if store.eviction is .NoEviction {
-        fail OutOfMemory {}
-    }
-    // Plan victims before mutating the store or AOF so OOM leaves existing keys untouched.
-    let victims: Vec<u64> = []
-    let projected_used = store.used_bytes
-    for _ in 0..EVICT_MAX_STEPS {
-        if projected_used <= store.max_memory && store.max_memory - projected_used >= needed {
-            break
-        }
-        let .Some(victim) = pick_victim(mut store, now_ms, has_protected, protected_key, bytes, protected_spans, victims) else {
-            break
-        }
-        victims.push(victim)
-        projected_used -= entry_bytes_in_store(store, victim)
-    }
-    if projected_used > store.max_memory || store.max_memory - projected_used < needed {
-        fail OutOfMemory {}
-    }
-    // Sort descending so swap-remove never shifts a remaining victim index.
-    for i in 1..victims.len() {
-        let key = victims[i]
-        let j = i
-        while j > 0 && victims[j - 1] < key {
-            victims[j] = victims[j - 1]
-            j -= 1
-        }
-        victims[j] = key
-    }
-    for v in victims {
-        let was_expired = entry_is_expired(store, v, now_ms)
-        aof_del(mut aof, entry_key(store, v))
-        remove_at(mut store, v)
-        if !was_expired {
-            store.evicted_keys += 1
-        }
-    }
-    if !victims.is_empty() {
-        maybe_shrink(mut store)
-    }
-}
-
-fn ensure_memory(
-    mut store: Store,
-    mut aof: Aof,
-    needed: u64,
-    now_ms: i64,
-    has_protected: bool,
-    protected_key: [u8],
-) fails { OutOfMemory } {
-    ensure_memory_inner(mut store, mut aof, needed, now_ms, has_protected, protected_key, "", [])?
-}
-
-fn ensure_memory_except_spans(
-    mut store: Store,
-    mut aof: Aof,
-    needed: u64,
-    now_ms: i64,
-    bytes: [u8],
-    protected_spans: [Span],
-) fails { OutOfMemory } {
-    ensure_memory_inner(mut store, mut aof, needed, now_ms, false, "", bytes, protected_spans)?
-}
-
-test "idle expiry reclaims adaptive batches without skipping moved entries" {
-    let store = Store {}
-    for i in 0..300 {
-        let key = std.bytes.Bytes.new()
-        key.push_u64(i)
-        set(mut store, key, "", 10, 0)
-    }
-    reclaim(mut store, 10)
-    assert store_len(store) == 44
-    reclaim(mut store, 10)
-    assert store_len(store) == 0
-}
-
-test "expiry revisits an old key while inserts outpace scanning" {
-    let store = Store {}
-    for batch in 0..7 {
-        for i in 0..100 {
-            let key: Vec<u8> = [batch.to_u8(), i.to_u8()]
-            set(mut store, key, "", if batch == 0 { 1 } else { NO_EXPIRY }, batch.to_i64())
-        }
-        reclaim(mut store, batch.to_i64())
-    }
-    assert store_len(store) == 600
-}
-
-test "deleting all keys shrinks peak capacity cleanly" {
-    let store = Store {}
-    for i in 0..5000 {
-        let key = std.bytes.Bytes.new()
-        key.push_u64(i)
-        set(mut store, key, "v", NO_EXPIRY, 0)
-    }
-    assert store_len(store) == 5000
-    assert store.peak_len == 5000
-    for i in 0..5000 {
-        let key = std.bytes.Bytes.new()
-        key.push_u64(i)
-        assert remove_key(mut store, key)
-    }
-    assert store_len(store) == 0
-    assert store.peak_len == 0
-    assert store.used_bytes == 0
-}
-
-test "BytePool reclaims empty chunks and compacts sparse chunks" {
-    let store = Store {}
-    let val: Vec<u8> = Vec.filled(4096, 'z')
-    for i in 0..200 {
-        let key = std.bytes.Bytes.new()
-        key.push_u64(i)
-        set(mut store, key, val, NO_EXPIRY, 0)
-    }
-    let initial_pool = store.pool.used_bytes
-    assert initial_pool > CHUNK_SIZE * 2
-    for i in 0..180 {
-        let key = std.bytes.Bytes.new()
-        key.push_u64(i)
-        assert remove_key(mut store, key)
-    }
-    for _ in 0..10 {
-        reclaim(mut store, 0)
-    }
-    assert store.pool.used_bytes < initial_pool
-    let sum: u64 = 0
-    for i in 0..store_len(store) {
-        sum += entry_bytes_in_store(store, i)
-        assert std.bytes.eq(entry_bytes_val(store, i), val)
-    }
-    assert store.used_bytes == sum
-}
-
-test "memory parsing accepts byte counts and binary suffixes" {
-    assert (parse_memory_bytes("0")?) == 0
-    assert (parse_memory_bytes("512")?) == 512
-    assert (parse_memory_bytes("4k")?) == 4096
-    assert (parse_memory_bytes("4KB")?) == 4096
-    assert (parse_memory_bytes("2m")?) == 2097152
-    assert (parse_memory_bytes("2MB")?) == 2097152
-    assert (parse_memory_bytes("1g")?) == 1073741824
-    let bad: Vec<str> = ["abc", "-1", "1x"]
-    for raw in bad {
-        let rejected = try {
-            let _ = parse_memory_bytes(raw)?
-            false
-        } catch {
-            std.Malformed { .. } => true,
-            std.Overflow {} => true,
-        }
-        assert rejected
-    }
-}
-
-test "Entry stays strictly 24 bytes" {
-    assert std.mem.size_of<Entry>() == 24
-}
-
-test "indexed expiry heap tracks insert, update, persist, remove, swap-remove, next_expiry_ms, and purge_expired" {
-    let store = Store {}
-    assert next_expiry_ms(store) is .None
-    assert store.exp_heap.is_empty() && store.exp_pos.is_empty()
-
-    set(mut store, "a", "1", 500, 0)
-    set(mut store, "b", "2", 200, 0)
-    set(mut store, "c", "3", 800, 0)
-    set(mut store, "plain", "0", NO_EXPIRY, 0)
-    assert store.expiring_count == 3
-    assert store.exp_heap.len() == 3 && store.exp_pos.len() == 3
-    assert (next_expiry_ms(store) ?? -1) == 200
-
-    // Updating deadline earlier and later maintains heap order.
-    set(mut store, "c", "33", 100, 1)
-    assert (next_expiry_ms(store) ?? -1) == 100
-    set_expiry_at(mut store, "c", 900)
-    assert (next_expiry_ms(store) ?? -1) == 200
-
-    // Swap-remove of a non-expiring key while the last entry has expiry updates exp_pos.
-    assert remove_key(mut store, "plain")
-    assert store.expiring_count == 3
-    assert store.exp_heap.len() == 3 && store.exp_pos.len() == 3
-    assert pttl(mut store, "c", 1) == 899
-
-    // Remove the entry at index 0 while the last entry in entries also expires.
-    set(mut store, "d", "4", 50, 1)
-    assert (next_expiry_ms(store) ?? -1) == 50
-    assert remove_key(mut store, "a")
-    assert store.expiring_count == 3
-    assert store.exp_heap.len() == 3 && store.exp_pos.len() == 3
-    assert pttl(mut store, "d", 1) == 49
-
-    // Preserving TTL across setrange/append/incr/hash promotion keeps META_EXP_BIT intact.
-    set_int(mut store, "cnt", 10, 400, 1)
-    let cr = add(mut store, "cnt", 5, false, 2)?
-    assert cr.value == 15 && cr.expires_at_ms == 400
-    assert pttl(mut store, "cnt", 2) == 398
-    set(mut store, "sr", "hello", 450, 2)
-    let .Some(sr_idx) = lookup(mut store, "sr", 2) else { assert false }
-    let _ = setrange_value(mut store, sr_idx, 1, "a", 3)
-    assert pttl(mut store, "sr", 3) == 447
-    let .Some(ap_idx) = lookup(mut store, "sr", 3) else { assert false }
-    let _ = append_value(mut store, ap_idx, "!", 4)
-    assert pttl(mut store, "sr", 4) == 446
-
-    // Persist removes from heap and purge_expired drains all due entries.
-    assert persist(mut store, "d", 5)
-    assert store.expiring_count == 4
-    assert (next_expiry_ms(store) ?? -1) == 200
-    purge_expired(mut store, 450)
-    assert store.expiring_count == 1
-    assert (next_expiry_ms(store) ?? -1) == 900
-    assert remove_key(mut store, "c")
-    assert store.expiring_count == 0
-    assert store.exp_heap.is_empty() && store.exp_pos.is_empty()
-    assert next_expiry_ms(store) is .None
-}
-
-test "LFU counter, volatile heap eviction amid non-expiring keys, random eviction, and store_allocated_bytes" {
-    provide { std.sys.MemFs() } {
-        let aof = aof_disabled()
-        defer aof_close(move aof)
-
-        // LFU tracks Morris counter in EntryMeta and decays across minutes.
-        let s_lfu = Store { eviction: .AllKeysLfu }
-        set(mut s_lfu, "hot", "v", NO_EXPIRY, 0)
-        set(mut s_lfu, "cold", "v", NO_EXPIRY, 0)
-        for t in 1..200 {
-            let _ = lookup(mut s_lfu, "hot", t.to_i64())
-        }
-        let .Some(hi) = lookup(mut s_lfu, "hot", 200) else { assert false }
-        let .Some(ci) = lookup(mut s_lfu, "cold", 200) else { assert false }
-        let hot_c = lfu_decayed_counter(s_lfu.entries[hi].meta.access(), 200)
-        let cold_c = lfu_decayed_counter(s_lfu.entries[ci].meta.access(), 200)
-        assert hot_c > cold_c
-        assert lfu_decayed_counter(s_lfu.entries[hi].meta.access(), 200 + 60000 * 1000) == 0
-
-        // VolatileTtl samples directly from exp_heap even amid many non-expiring keys.
-        let s_vttl = Store { eviction: .VolatileTtl, max_memory: 100000 }
-        for i in 0..200 {
-            let k = std.bytes.Bytes.new()
-            k.push_str("p:")
-            k.push_u64(i)
-            set(mut s_vttl, k, "v", NO_EXPIRY, 0)
-        }
-        set(mut s_vttl, "soon", "v", 100, 0)
-        set(mut s_vttl, "later", "v", 9000, 0)
-        s_vttl.max_memory = s_vttl.used_bytes + 1
-        ensure_memory(mut s_vttl, mut aof, 48, 10, false, "")?
-        assert lookup(mut s_vttl, "soon", 10) is .None
-        assert lookup(mut s_vttl, "later", 10) is .Some(_)
-        assert s_vttl.evicted_keys >= 1
-
-        // AllKeysRandom and VolatileRandom pick eligible victims cleanly.
-        let s_rnd = Store { eviction: .AllKeysRandom }
-        for i in 0..20 {
-            let k = std.bytes.Bytes.new()
-            k.push_str("r:")
-            k.push_u64(i)
-            set(mut s_rnd, k, "v", NO_EXPIRY, 0)
-        }
-        s_rnd.max_memory = s_rnd.used_bytes
-        ensure_memory(mut s_rnd, mut aof, 64, 1, false, "")?
-        assert s_rnd.evicted_keys >= 1
-
-        let s_vrnd = Store { eviction: .VolatileRandom }
-        for i in 0..100 {
-            let k = std.bytes.Bytes.new()
-            k.push_str("np:")
-            k.push_u64(i)
-            set(mut s_vrnd, k, "v", NO_EXPIRY, 0)
-        }
-        set(mut s_vrnd, "vk", "v", 5000, 0)
-        s_vrnd.max_memory = s_vrnd.used_bytes
-        ensure_memory(mut s_vrnd, mut aof, 48, 1, false, "")?
-        assert lookup(mut s_vrnd, "vk", 1) is .None
-        assert s_vrnd.evicted_keys == 1
-
-        // store_allocated_bytes reflects real Vec.cap allocations and drops to 0 on clear.
-        assert store_allocated_bytes(s_lfu) > 0
-        clear(mut s_lfu)
-        assert store_allocated_bytes(s_lfu) == 0
-    }
-}
-
-test "expiring_count tracks inserts, overwrites, persist, expire, delete, and clear" {
-    let store = Store {}
-    assert store.expiring_count == 0
-    set(mut store, "a", "1", NO_EXPIRY, 0)
-    set(mut store, "b", "2", 1000, 0)
-    assert store.expiring_count == 1
-    set(mut store, "a", "11", 2000, 1)
-    assert store.expiring_count == 2
-    assert persist(mut store, "b", 1)
-    assert store.expiring_count == 1
-    set_int(mut store, "c", 5, 3000, 2)
-    assert store.expiring_count == 2
-    set_int(mut store, "c", 6, NO_EXPIRY, 3)
-    assert store.expiring_count == 1
-    set_expiry_at(mut store, "b", 4000)
-    assert store.expiring_count == 2
-    assert remove_key(mut store, "b")
-    assert store.expiring_count == 1
-    assert remove_key(mut store, "a")
-    assert store.expiring_count == 0
-    set(mut store, "x", "1", 5000, 5)
-    assert store.expiring_count == 1
-    clear(mut store)
-    assert store.expiring_count == 0
-}
-
-test "hash_key fast path agrees with SipKey.hash13 for short keys" {
-    let key = std.crypto.SipKey.from_bytes([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8])
-    let buf: Vec<u8> = []
-    for len in 0..9 {
-        let h_fast = hash_key(key, buf)
-        let h_full = (key.hash13(buf) ^ (key.hash13(buf) >> 32)) & META_HASH_MASK
-        assert h_fast == h_full
-        buf.push((len + 65).to_u8())
-    }
-}
-
-test "SwissTable SIMD probing preserves mirror, wrap-around, and backward-shift delete invariants" {
-    let store = Store {}
-    // Insert, update, delete, and re-insert across multiple table doublings.
-    for i in 0..256 {
-        let k = std.bytes.Bytes.new()
-        k.push_str("sw:")
-        k.push_u64(i)
-        let v = std.bytes.Bytes.new()
-        v.push_u64(i * 7)
-        set(mut store, k, v, NO_EXPIRY, i.to_i64())
-    }
-    let cap = table_cap(store)
-    assert cap >= 32
-    assert store.ctrl.len() == cap + 32
-    for j in 0..32 {
-        assert store.ctrl[j] == store.ctrl[cap + j]
-    }
-    // Delete even keys and confirm odd keys remain discoverable + mirror stays valid.
-    for i in 0..256 {
-        if i % 2 == 0 {
-            let k = std.bytes.Bytes.new()
-            k.push_str("sw:")
-            k.push_u64(i)
-            assert remove_key(mut store, k)
-        }
-    }
-    for j in 0..32 {
-        assert store.ctrl[j] == store.ctrl[cap + j]
-    }
-    for i in 0..256 {
-        let k = std.bytes.Bytes.new()
-        k.push_str("sw:")
-        k.push_u64(i)
-        if i % 2 == 0 {
-            assert lookup(mut store, k, 300) is .None
-        } else {
-            let .Some(idx) = lookup(mut store, k, 300) else {
-                assert false
-                continue
-            }
-            let expected = std.bytes.Bytes.new()
-            expected.push_u64(i * 7)
-            assert std.bytes.eq(entry_bytes_val(store, idx), expected)
-        }
-    }
-    // Force heavy wrap-around in a minimal 32-slot table (24 keys, 75% load).
-    let tiny = Store {}
-    for i in 0..24 {
-        let k = std.bytes.Bytes.new()
-        k.push_u64(i)
-        set(mut tiny, k, "ok", NO_EXPIRY, 0)
-    }
-    assert table_cap(tiny) == 32
-    for i in 0..12 {
-        let k = std.bytes.Bytes.new()
-        k.push_u64(i)
-        assert remove_key(mut tiny, k)
-    }
-    for i in 24..36 {
-        let k = std.bytes.Bytes.new()
-        k.push_u64(i)
-        set(mut tiny, k, "ok2", NO_EXPIRY, 1)
-    }
-    let tcap = table_cap(tiny)
-    for j in 0..32 {
-        assert tiny.ctrl[j] == tiny.ctrl[tcap + j]
-    }
-    for i in 12..36 {
-        let k = std.bytes.Bytes.new()
-        k.push_u64(i)
-        assert lookup(mut tiny, k, 2) is .Some(_)
-    }
 }

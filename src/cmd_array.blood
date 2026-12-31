@@ -1,0 +1,768 @@
+namespace x2b
+
+priv fn array_parse_u64(raw: [u8]) -> u64 fails { InvalidInteger } {
+    let v = integer(raw)?
+    if v < 0 { fail InvalidInteger {} }
+    v.to_u64()
+}
+
+priv fn array_slot_len(a: ArrayVal, idx: u64) -> Option<u64> {
+    let base = (idx >> ARRAY_CHUNK_SHIFT) << ARRAY_CHUNK_SHIFT
+    let rel = idx & ARRAY_CHUNK_MASK
+    let (found, ci) = array_find_chunk(a, base)
+    if !found { return .None }
+    let bit = 1u64 << rel
+    if (a.chunks[ci].mask & bit) == 0u64 { return .None }
+    let rank = array_rank(a.chunks[ci].mask, rel)
+    .Some(a.chunks[ci].lens[rank].to_u64())
+}
+
+priv fn array_chunk_present(a: ArrayVal, base: u64) -> bool {
+    let (found, _) = array_find_chunk(a, base)
+    found
+}
+
+priv fn array_est_write_delta(arrays: [ArrayVal], aid_opt: Option<u32>, idxs: [u64], lens: [u64]) -> u64 {
+    let add: u64 = 0
+    let sub: u64 = 0
+    let new_chunks: Map<u64, bool> = Map.new()
+    for i in 0..idxs.len() {
+        let idx = idxs[i]
+        let vlen = lens[i]
+        let base = (idx >> ARRAY_CHUNK_SHIFT) << ARRAY_CHUNK_SHIFT
+        let have_chunk = match aid_opt { .Some(aid) => array_chunk_present(arrays[aid.to_u64()], base), .None => false }
+        if !have_chunk && !new_chunks.contains(base) {
+            new_chunks.insert(base, true)
+            add += 32
+        }
+        match aid_opt {
+            .Some(aid) => {
+                match array_slot_len(arrays[aid.to_u64()], idx) {
+                    .Some(old_len) => { sub += old_len; add += vlen },
+                    .None => { add += 8 + vlen },
+                }
+            },
+            .None => { add += 8 + vlen },
+        }
+    }
+    if add > sub { add - sub } else { 0 }
+}
+
+priv fn ensure_array_for_write(mut store: Store, mut aof: Aof, key: [u8], now_ms: i64, add_bytes: u64) -> (u32, bool) fails { WrongType, OutOfMemory } {
+    let existing = lookup(mut store, key, now_ms)
+    if existing is .Some(idx) {
+        if !(entry_kind(store, idx) is .Array) { fail WrongType {} }
+        if store.max_memory > 0 && add_bytes > 0 {
+            ensure_memory(mut store, mut aof, add_bytes, now_ms, true, key)?
+            let .Some(idx2) = lookup(mut store, key, now_ms) else {
+                let aid = alloc_array_slot(mut store, ArrayVal {})
+                let _ = insert_raw_entry(mut store, key, .Array, aid.to_u64(), 0, NO_EXPIRY, now_ms)
+                return (aid, true)
+            }
+            if !(entry_kind(store, idx2) is .Array) { fail WrongType {} }
+            return (store.entries[idx2].val_word.to_u32(), false)
+        }
+        return (store.entries[idx].val_word.to_u32(), false)
+    }
+    if store.max_memory > 0 {
+        ensure_memory(mut store, mut aof, ENTRY_OVERHEAD + key.len() + COLL_OVERHEAD + add_bytes, now_ms, false, key)?
+    }
+    let aid = alloc_array_slot(mut store, ArrayVal {})
+    let _ = insert_raw_entry(mut store, key, .Array, aid.to_u64(), 0, NO_EXPIRY, now_ms)
+    (aid, true)
+}
+
+priv fn lookup_array_ro(mut store: Store, key: [u8], now_ms: i64) -> Option<u32> fails { WrongType } {
+    let .Some(idx) = lookup(mut store, key, now_ms) else { return .None }
+    if !(entry_kind(store, idx) is .Array) { fail WrongType {} }
+    .Some(store.entries[idx].val_word.to_u32())
+}
+
+@cold
+priv fn exec_array_cmd(
+    mut store: Store,
+    session: Session,
+    mut aof: Aof,
+    cmd: Cmd,
+    bytes: [u8],
+    spans: [Span],
+    now_ms: i64,
+    reply_limit: u64,
+    mut out: std.bytes.Bytes,
+) fails { SyntaxError, InvalidInteger, OutOfMemory, WrongType } {
+    let count = spans.len()
+    let out_start = out.len()
+    match cmd {
+        .ArSet => {
+            if count < 4 { return wrong_arity(mut out, "arset") }
+            let key = arg(bytes, spans, 1)
+            let start_idx = array_parse_u64(arg(bytes, spans, 2))?
+            let max_idx = std.i64.MAX.to_u64() - 1
+            let nvals = count - 3
+            if start_idx > max_idx || nvals > max_idx - start_idx + 1 {
+                fail InvalidInteger {}
+            }
+            let idxs: Vec<u64> = Vec.with_capacity(nvals)
+            let vlens: Vec<u64> = Vec.with_capacity(nvals)
+            for i in 3..count {
+                let vlen = arg(bytes, spans, i).len()
+                if vlen > ARENA_MAX_BYTES { fail OutOfMemory {} }
+                idxs.push(start_idx + (i - 3))
+                vlens.push(vlen)
+            }
+            let ex_aid = lookup_array_ro(mut store, key, now_ms)?
+            let add_bytes = array_est_write_delta(store.arrays, ex_aid, idxs, vlens)
+            let (aid, is_new) = ensure_array_for_write(mut store, mut aof, key, now_ms, add_bytes)?
+            let wrap = !aof.in_tx && aof_enabled(aof) && (is_new || count > 4)
+            if wrap { aof_tx_begin(mut aof) }
+            defer if wrap { aof_tx_commit(mut aof) }
+            if is_new { aof_del(mut aof, key) }
+            let old_cost = store.arrays[aid.to_u64()].byte_cost
+            let added: i64 = 0
+            for i in 3..count {
+                let idx = start_idx + (i - 3)
+                let v = arg(bytes, spans, i)
+                if array_set(mut store.arrays[aid.to_u64()], idx, v) { added += 1 }
+                aof_arset(mut aof, key, idx, v)
+            }
+            adjust_used_bytes(mut store, old_cost, store.arrays[aid.to_u64()].byte_cost)
+            note_key_mutated(mut store, key)
+            number(mut out, added)
+        },
+        .ArGet => {
+            if count != 3 { return wrong_arity(mut out, "arget") }
+            let key = arg(bytes, spans, 1)
+            let idx = array_parse_u64(arg(bytes, spans, 2))?
+            let .Some(aid) = lookup_array_ro(mut store, key, now_ms)? else {
+                store.keyspace_misses += 1
+                write_null(mut out, session.proto)
+                return
+            }
+            match array_get(store.arrays[aid.to_u64()], idx) {
+                .Some(v) => {
+                    store.keyspace_hits += 1
+                    bulk(mut out, v)
+                },
+                .None => {
+                    store.keyspace_misses += 1
+                    write_null(mut out, session.proto)
+                },
+            }
+        },
+        .ArMset => {
+            if count < 4 || count % 2 != 0 { return wrong_arity(mut out, "armset") }
+            let key = arg(bytes, spans, 1)
+            let max_idx = std.i64.MAX.to_u64() - 1
+            let npairs = (count - 2) / 2
+            let idxs: Vec<u64> = Vec.with_capacity(npairs)
+            let raw_lens: Vec<u64> = Vec.with_capacity(npairs)
+            let p: u64 = 2
+            while p < count {
+                let ix = array_parse_u64(arg(bytes, spans, p))?
+                if ix > max_idx { fail InvalidInteger {} }
+                let vlen = arg(bytes, spans, p + 1).len()
+                if vlen > ARENA_MAX_BYTES { fail OutOfMemory {} }
+                idxs.push(ix)
+                raw_lens.push(vlen)
+                p += 2
+            }
+            let u_idxs: Vec<u64> = []
+            let u_lens: Vec<u64> = []
+            if npairs >= 32 {
+                let last_pos: Map<u64, u64> = Map.new()
+                for pi in 0..npairs { last_pos.insert(idxs[pi], pi) }
+                for pi in 0..npairs {
+                    let is_last = try { last_pos.get(idxs[pi])? == pi } catch { std.NotFound {} => false }
+                    if is_last { u_idxs.push(idxs[pi]); u_lens.push(raw_lens[pi]) }
+                }
+            } else {
+                for pi in 0..npairs {
+                    let dup_later = for pj in (pi + 1)..npairs {
+                        if idxs[pj] == idxs[pi] { break true }
+                    } else { false }
+                    if !dup_later { u_idxs.push(idxs[pi]); u_lens.push(raw_lens[pi]) }
+                }
+            }
+            let ex_aid = lookup_array_ro(mut store, key, now_ms)?
+            let add_bytes = array_est_write_delta(store.arrays, ex_aid, u_idxs, u_lens)
+            let (aid, is_new) = ensure_array_for_write(mut store, mut aof, key, now_ms, add_bytes)?
+            let wrap = !aof.in_tx && aof_enabled(aof)
+            if wrap { aof_tx_begin(mut aof) }
+            defer if wrap { aof_tx_commit(mut aof) }
+            if is_new { aof_del(mut aof, key) }
+            let old_cost = store.arrays[aid.to_u64()].byte_cost
+            let pi: u64 = 0
+            p = 2
+            while p < count {
+                let v = arg(bytes, spans, p + 1)
+                let _ = array_set(mut store.arrays[aid.to_u64()], idxs[pi], v)
+                aof_arset(mut aof, key, idxs[pi], v)
+                pi += 1
+                p += 2
+            }
+            adjust_used_bytes(mut store, old_cost, store.arrays[aid.to_u64()].byte_cost)
+            note_key_mutated(mut store, key)
+            out.push_str("+OK\r\n")
+        },
+        .ArMget => {
+            if count < 3 { return wrong_arity(mut out, "armget") }
+            let key = arg(bytes, spans, 1)
+            let idxs: Vec<u64> = []
+            for i in 2..count { idxs.push(array_parse_u64(arg(bytes, spans, i))?) }
+            let aid_opt = lookup_array_ro(mut store, key, now_ms)?
+            out.push_str("*${idxs.len()}\r\n")
+            for idx in idxs {
+                match aid_opt {
+                    .Some(aid) => {
+                        match array_get(store.arrays[aid.to_u64()], idx) {
+                            .Some(v) => { store.keyspace_hits += 1; bulk(mut out, v) },
+                            .None => { store.keyspace_misses += 1; write_null(mut out, session.proto) },
+                        }
+                    },
+                    .None => { store.keyspace_misses += 1; write_null(mut out, session.proto) },
+                }
+                if check_reply_limit(mut out, out_start, reply_limit) { return }
+            }
+        },
+        .ArLen => {
+            if count != 2 { return wrong_arity(mut out, "arlen") }
+            let .Some(aid) = lookup_array_ro(mut store, arg(bytes, spans, 1), now_ms)? else {
+                number(mut out, 0); return
+            }
+            number(mut out, store.arrays[aid.to_u64()].length.to_i64())
+        },
+        .ArCount => {
+            if count != 2 && count != 4 { return wrong_arity(mut out, "arcount") }
+            let .Some(aid) = lookup_array_ro(mut store, arg(bytes, spans, 1), now_ms)? else {
+                number(mut out, 0); return
+            }
+            if count == 2 {
+                number(mut out, store.arrays[aid.to_u64()].count.to_i64())
+            } else {
+                let s = array_parse_u64(arg(bytes, spans, 2))?
+                let e = array_parse_u64(arg(bytes, spans, 3))?
+                number(mut out, array_count_range(store.arrays[aid.to_u64()], s, e).to_i64())
+            }
+        },
+        .ArDel => {
+            if count < 3 { return wrong_arity(mut out, "ardel") }
+            let key = arg(bytes, spans, 1)
+            let idxs: Vec<u64> = []
+            for i in 2..count { idxs.push(array_parse_u64(arg(bytes, spans, i))?) }
+            let .Some(aid) = lookup_array_ro(mut store, key, now_ms)? else {
+                number(mut out, 0); return
+            }
+            let old_cost = store.arrays[aid.to_u64()].byte_cost
+            let deleted: i64 = 0
+            let wrap = !aof.in_tx && aof_enabled(aof) && idxs.len() > 1
+            if wrap { aof_tx_begin(mut aof) }
+            defer if wrap { aof_tx_commit(mut aof) }
+            for idx in idxs {
+                if array_del(mut store.arrays[aid.to_u64()], idx) {
+                    deleted += 1
+                    aof_ardel(mut aof, key, idx)
+                }
+            }
+            if deleted > 0 {
+                adjust_used_bytes(mut store, old_cost, store.arrays[aid.to_u64()].byte_cost)
+                if store.arrays[aid.to_u64()].count == 0 {
+                    let _ = remove_key(mut store, key)
+                } else {
+                    note_key_mutated(mut store, key)
+                }
+            }
+            number(mut out, deleted)
+        },
+        .ArDelRange => {
+            if count != 4 && count != 5 { return wrong_arity(mut out, "ardelrange") }
+            let key = arg(bytes, spans, 1)
+            let start = array_parse_u64(arg(bytes, spans, 2))?
+            let end = array_parse_u64(arg(bytes, spans, 3))?
+            let compact = false
+            if count == 5 {
+                if eq_letters(arg(bytes, spans, 4), "compact") { compact = true }
+                else { fail SyntaxError {} }
+            }
+            let .Some(aid) = lookup_array_ro(mut store, key, now_ms)? else {
+                number(mut out, 0); return
+            }
+            let old_cost = store.arrays[aid.to_u64()].byte_cost
+            let (deleted, changed) = array_del_range(mut store.arrays[aid.to_u64()], start, end, compact)
+            if changed {
+                adjust_used_bytes(mut store, old_cost, store.arrays[aid.to_u64()].byte_cost)
+                aof_ardelrange(mut aof, key, start, end, compact)
+                if store.arrays[aid.to_u64()].count == 0 {
+                    let _ = remove_key(mut store, key)
+                } else {
+                    note_key_mutated(mut store, key)
+                }
+            }
+            number(mut out, deleted.to_i64())
+        },
+        .ArGetRange => {
+            if count != 4 { return wrong_arity(mut out, "argetrange") }
+            let key = arg(bytes, spans, 1)
+            let start = array_parse_u64(arg(bytes, spans, 2))?
+            let end = array_parse_u64(arg(bytes, spans, 3))?
+            let .Some(aid) = lookup_array_ro(mut store, key, now_ms)? else {
+                out.push_str("*0\r\n"); return
+            }
+            if start > end {
+                out.push_str("*0\r\n"); return
+            }
+            let diff = end - start
+            let max_items = reply_limit / 4 + 1
+            if diff >= max_items {
+                out.push_str("-ERR reply exceeds limit\r\n"); return
+            }
+            let n = diff + 1
+            out.push_str("*$n\r\n")
+            let idx = start
+            while true {
+                match array_get(store.arrays[aid.to_u64()], idx) {
+                    .Some(v) => bulk(mut out, v),
+                    .None => write_null(mut out, session.proto),
+                }
+                if check_reply_limit(mut out, out_start, reply_limit) { return }
+                if idx == end { break }
+                idx += 1
+            }
+        },
+        .ArInsert => {
+            if count < 4 { return wrong_arity(mut out, "arinsert") }
+            let key = arg(bytes, spans, 1)
+            let idx = array_parse_u64(arg(bytes, spans, 2))?
+            let max_idx = std.i64.MAX.to_u64() - 1
+            if idx > max_idx || (count - 3) > max_idx - idx + 1 { fail InvalidInteger {} }
+            let vals: Vec<Vec<u8>> = []
+            let add_bytes: u64 = 0
+            for i in 3..count {
+                let v = arg(bytes, spans, i)
+                if v.len() > ARENA_MAX_BYTES { fail OutOfMemory {} }
+                add_bytes += 8 + v.len()
+                vals.push(v.to_vec())
+            }
+            let (aid, is_new) = ensure_array_for_write(mut store, mut aof, key, now_ms, add_bytes)?
+            let wrap = !aof.in_tx && aof_enabled(aof) && is_new
+            if wrap { aof_tx_begin(mut aof) }
+            defer if wrap { aof_tx_commit(mut aof) }
+            if is_new { aof_del(mut aof, key) }
+            let old_cost = store.arrays[aid.to_u64()].byte_cost
+            array_insert(mut store.arrays[aid.to_u64()], idx, vals)
+            adjust_used_bytes(mut store, old_cost, store.arrays[aid.to_u64()].byte_cost)
+            aof_arinsert(mut aof, key, idx, vals)
+            note_key_mutated(mut store, key)
+            number(mut out, store.arrays[aid.to_u64()].length.to_i64())
+        },
+        .ArLastItems => {
+            if count != 3 { return wrong_arity(mut out, "arlastitems") }
+            let key = arg(bytes, spans, 1)
+            let lim = array_parse_u64(arg(bytes, spans, 2))?
+            let .Some(aid) = lookup_array_ro(mut store, key, now_ms)? else {
+                out.push_str("*0\r\n"); return
+            }
+            let items = array_last_items(store.arrays[aid.to_u64()], lim)
+            out.push_str("*${items.len()}\r\n")
+            for (idx, val) in items {
+                out.push_str("*2\r\n")
+                number(mut out, idx.to_i64())
+                bulk(mut out, val)
+                if check_reply_limit(mut out, out_start, reply_limit) { return }
+            }
+        },
+        .ArScan => {
+            if count < 3 { return wrong_arity(mut out, "arscan") }
+            let key = arg(bytes, spans, 1)
+            let cur = array_parse_u64(arg(bytes, spans, 2))?
+            let pat: [u8] = "*"
+            let has_pat = false
+            let scan_cnt: u64 = 10
+            let p: u64 = 3
+            while p < count {
+                let opt = arg(bytes, spans, p)
+                if eq_letters(opt, "match") {
+                    if p + 1 >= count { fail SyntaxError {} }
+                    pat = arg(bytes, spans, p + 1)
+                    has_pat = true
+                    p += 2
+                } else if eq_letters(opt, "count") {
+                    if p + 1 >= count { fail SyntaxError {} }
+                    scan_cnt = array_parse_u64(arg(bytes, spans, p + 1))?
+                    if scan_cnt == 0 { scan_cnt = 10 }
+                    p += 2
+                } else { fail SyntaxError {} }
+            }
+            let .Some(aid) = lookup_array_ro(mut store, key, now_ms)? else {
+                out.push_str("*2\r\n$1\r\n0\r\n*0\r\n"); return
+            }
+            let arr = store.arrays[aid.to_u64()]
+            let matched = std.bytes.Bytes.new()
+            let emitted: u64 = 0
+            let next_cur: u64 = 0
+            let done_early = false
+            for c in arr.chunks {
+                if c.base + 63 < cur { continue }
+                let m = c.mask
+                let rank: u64 = 0
+                while m != 0u64 {
+                    let tz = std.u64.trailing_zeros(m)
+                    let idx = c.base + tz
+                    if idx >= cur {
+                        if emitted >= scan_cnt {
+                            next_cur = idx
+                            done_early = true
+                            break
+                        }
+                        let off = c.offs[rank].to_u64()
+                        let len = c.lens[rank].to_u64()
+                        let val = c.data[off..off + len]
+                        if !has_pat || glob_match(pat, val) {
+                            matched.push_str("*2\r\n")
+                            number(mut matched, idx.to_i64())
+                            bulk(mut matched, val)
+                            emitted += 1
+                            if matched.len() > reply_limit {
+                                out.push_str("-ERR reply exceeds limit\r\n"); return
+                            }
+                        }
+                    }
+                    m = m & (m - 1u64)
+                    rank += 1
+                }
+                if done_early { break }
+            }
+            out.push_str("*2\r\n")
+            bulk(mut out, "$next_cur")
+            out.push_str("*$emitted\r\n")
+            out.push_bytes(matched)
+        },
+        .ArSeek => {
+            if count != 3 && count != 4 { return wrong_arity(mut out, "arseek") }
+            let key = arg(bytes, spans, 1)
+            let off = integer(arg(bytes, spans, 2))?
+            let mode: u8 = 0u8
+            if count == 4 {
+                let m = arg(bytes, spans, 3)
+                if eq_letters(m, "start") { mode = 0u8 }
+                else if eq_letters(m, "end") { mode = 1u8 }
+                else if eq_letters(m, "cur") { mode = 2u8 }
+                else { fail SyntaxError {} }
+            }
+            let .Some(aid) = lookup_array_ro(mut store, key, now_ms)? else {
+                number(mut out, 0); return
+            }
+            let len = store.arrays[aid.to_u64()].length.to_i64()
+            let max_cur = std.i64.MAX
+            let target: i64 = if mode == 0u8 { off }
+                else if mode == 1u8 {
+                    try { len.checked_add(off)? } catch { std.Overflow {} => if off > 0 { max_cur } else { 0 } }
+                } else {
+                    try { store.arrays[aid.to_u64()].cursor.checked_add(off)? } catch { std.Overflow {} => if off > 0 { max_cur } else { 0 } }
+                }
+            if target < 0 { target = 0 }
+            if target != store.arrays[aid.to_u64()].cursor {
+                store.arrays[aid.to_u64()].cursor = target
+                aof_arcursor(mut aof, key, target)
+                note_key_mutated(mut store, key)
+            }
+            number(mut out, target)
+        },
+        .ArNext => {
+            if count != 2 && count != 4 { return wrong_arity(mut out, "arnext") }
+            let key = arg(bytes, spans, 1)
+            let want: u64 = 1
+            if count == 4 {
+                if !eq_letters(arg(bytes, spans, 2), "count") { fail SyntaxError {} }
+                want = array_parse_u64(arg(bytes, spans, 3))?
+            }
+            let .Some(aid) = lookup_array_ro(mut store, key, now_ms)? else {
+                out.push_str("*0\r\n"); return
+            }
+            let start_c = if store.arrays[aid.to_u64()].cursor < 0 { 0 } else { store.arrays[aid.to_u64()].cursor.to_u64() }
+            let items: Vec<(u64, Vec<u8>)> = []
+            let pos = start_c
+            let tmp_body = std.bytes.Bytes.new()
+            let est_hdr: u64 = 16
+            while items.len() < want && pos <= std.i64.MAX.to_u64() - 1 {
+                match array_find_next_used(store.arrays[aid.to_u64()], pos) {
+                    .Some((idx, val)) => {
+                        tmp_body.push_str("*2\r\n")
+                        number(mut tmp_body, idx.to_i64())
+                        bulk(mut tmp_body, val)
+                        if tmp_body.len() + est_hdr > reply_limit {
+                            out.push_str("-ERR reply exceeds limit\r\n")
+                            return
+                        }
+                        items.push((idx, move val))
+                        pos = idx + 1
+                    },
+                    .None => break,
+                }
+            }
+            if !items.is_empty() {
+                let next_cur = if pos > std.i64.MAX.to_u64() { std.i64.MAX } else { pos.to_i64() }
+                store.arrays[aid.to_u64()].cursor = next_cur
+                aof_arcursor(mut aof, key, next_cur)
+                note_key_mutated(mut store, key)
+            }
+            out.push_str("*${items.len()}\r\n")
+            out.push_bytes(tmp_body)
+            let _ = check_reply_limit(mut out, out_start, reply_limit)
+        },
+        .ArRing => {
+            if count < 4 { return wrong_arity(mut out, "arring") }
+            let key = arg(bytes, spans, 1)
+            let maxlen = array_parse_u64(arg(bytes, spans, 2))?
+            if maxlen == 0 || maxlen > std.i64.MAX.to_u64() {
+                out.push_str("-ERR maxlen must be positive\r\n"); return
+            }
+            let vals: Vec<Vec<u8>> = []
+            let ex_aid = lookup_array_ro(mut store, key, now_ms)?
+            let cur_start = match ex_aid {
+                .Some(aid) => if store.arrays[aid.to_u64()].cursor < 0 { 0 } else { store.arrays[aid.to_u64()].cursor.to_u64() % maxlen },
+                .None => 0,
+            }
+            let r_idxs: Vec<u64> = []
+            let r_lens: Vec<u64> = []
+            let sim_c = cur_start
+            for i in 3..count {
+                let v = arg(bytes, spans, i)
+                if v.len() > ARENA_MAX_BYTES { fail OutOfMemory {} }
+                vals.push(v.to_vec())
+                r_idxs.push(sim_c)
+                r_lens.push(v.len())
+                sim_c = (sim_c + 1) % maxlen
+            }
+            let u_idxs: Vec<u64> = []
+            let u_lens: Vec<u64> = []
+            let nr = r_idxs.len()
+            if nr >= 32 {
+                let last_pos: Map<u64, u64> = Map.new()
+                for ri in 0..nr { last_pos.insert(r_idxs[ri], ri) }
+                for ri in 0..nr {
+                    let is_last = try { last_pos.get(r_idxs[ri])? == ri } catch { std.NotFound {} => false }
+                    if is_last { u_idxs.push(r_idxs[ri]); u_lens.push(r_lens[ri]) }
+                }
+            } else {
+                for ri in 0..nr {
+                    let dup_later = for rj in (ri + 1)..nr {
+                        if r_idxs[rj] == r_idxs[ri] { break true }
+                    } else { false }
+                    if !dup_later { u_idxs.push(r_idxs[ri]); u_lens.push(r_lens[ri]) }
+                }
+            }
+            let add_bytes = array_est_write_delta(store.arrays, ex_aid, u_idxs, u_lens)
+            let (aid, is_new) = ensure_array_for_write(mut store, mut aof, key, now_ms, add_bytes)?
+            let wrap = !aof.in_tx && aof_enabled(aof) && is_new
+            if wrap { aof_tx_begin(mut aof) }
+            defer if wrap { aof_tx_commit(mut aof) }
+            if is_new { aof_del(mut aof, key) }
+            let old_cost = store.arrays[aid.to_u64()].byte_cost
+            let next_c = array_ring_push(mut store.arrays[aid.to_u64()], maxlen, vals)
+            adjust_used_bytes(mut store, old_cost, store.arrays[aid.to_u64()].byte_cost)
+            aof_arring(mut aof, key, maxlen, vals)
+            note_key_mutated(mut store, key)
+            number(mut out, next_c.to_i64())
+        },
+        .ArGrep => {
+            if count < 3 { return wrong_arity(mut out, "argrep") }
+            let key = arg(bytes, spans, 1)
+            let pat = arg(bytes, spans, 2)
+            let lim: u64 = std.u64.MAX
+            let use_re = false
+            let nocase = false
+            let p: u64 = 3
+            while p < count {
+                let opt = arg(bytes, spans, p)
+                if eq_letters(opt, "count") {
+                    if p + 1 >= count { fail SyntaxError {} }
+                    lim = array_parse_u64(arg(bytes, spans, p + 1))?
+                    p += 2
+                } else if eq_letters(opt, "re") {
+                    use_re = true
+                    p += 1
+                } else if eq_letters(opt, "nocase") {
+                    nocase = true
+                    p += 1
+                } else {
+                    fail SyntaxError {}
+                }
+            }
+            if nocase && !use_re { fail SyntaxError {} }
+            let re_opt: Option<CompiledRegex> = if use_re {
+                match regex_compile(pat, nocase) {
+                    .Some(r) => .Some(r),
+                    .None => {
+                        out.push_str("-ERR invalid regex pattern\r\n")
+                        return
+                    },
+                }
+            } else { .None }
+            let .Some(aid) = lookup_array_ro(mut store, key, now_ms)? else {
+                out.push_str("*0\r\n"); return
+            }
+            let arr = store.arrays[aid.to_u64()]
+            let matched = std.bytes.Bytes.new()
+            let emitted: u64 = 0
+            for c in arr.chunks {
+                if emitted >= lim { break }
+                let m = c.mask
+                let rank: u64 = 0
+                while m != 0u64 {
+                    if emitted >= lim { break }
+                    let tz = std.u64.trailing_zeros(m)
+                    let idx = c.base + tz
+                    let off = c.offs[rank].to_u64()
+                    let len = c.lens[rank].to_u64()
+                    let val = c.data[off..off + len]
+                    let hit = match re_opt {
+                        .Some(r) => match regex_search(r, val) {
+                            .Some(found) => found,
+                            .None => {
+                                out.push_str("-ERR regex step limit exceeded\r\n")
+                                return
+                            },
+                        },
+                        .None => glob_match(pat, val),
+                    }
+                    if hit {
+                        matched.push_str("*2\r\n")
+                        number(mut matched, idx.to_i64())
+                        bulk(mut matched, val)
+                        emitted += 1
+                        if matched.len() > reply_limit {
+                            out.push_str("-ERR reply exceeds limit\r\n"); return
+                        }
+                    }
+                    m = m & (m - 1u64)
+                    rank += 1
+                }
+            }
+            out.push_str("*$emitted\r\n")
+            out.push_bytes(matched)
+        },
+        .ArInfo => {
+            if count != 2 { return wrong_arity(mut out, "arinfo") }
+            let .Some(aid) = lookup_array_ro(mut store, arg(bytes, spans, 1), now_ms)? else {
+                write_null(mut out, session.proto); return
+            }
+            let a = store.arrays[aid.to_u64()]
+            write_map_header(mut out, 5, session.proto)
+            out.push_str("$6\r\nlength\r\n")
+            number(mut out, a.length.to_i64())
+            out.push_str("$5\r\ncount\r\n")
+            number(mut out, a.count.to_i64())
+            out.push_str("$6\r\nchunks\r\n")
+            number(mut out, a.chunks.len().to_i64())
+            out.push_str("$6\r\ncursor\r\n")
+            number(mut out, a.cursor)
+            out.push_str("$9\r\nbyte-cost\r\n")
+            number(mut out, a.byte_cost.to_i64())
+        },
+        .ArOp => {
+            if count < 3 { return wrong_arity(mut out, "arop") }
+            let sub = arg(bytes, spans, 1)
+            if eq_letters(sub, "copy") {
+                if count != 4 { return wrong_arity(mut out, "arop|copy") }
+                let src = arg(bytes, spans, 2)
+                let dst = arg(bytes, spans, 3)
+                let .Some(said) = lookup_array_ro(mut store, src, now_ms)? else {
+                    number(mut out, 0); return
+                }
+                let cloned = array_clone(store.arrays[said.to_u64()])
+                let cost = cloned.byte_cost
+                let dst_opt = lookup(mut store, dst, now_ms)
+                let new_bytes = ENTRY_OVERHEAD + dst.len() + cost
+                if store.max_memory > 0 {
+                    let old_dst = match dst_opt { .Some(di) => entry_bytes_in_store(store, di), .None => 0 }
+                    let delta = if new_bytes > old_dst { new_bytes - old_dst } else { 0 }
+                    if delta > 0 {
+                        ensure_memory(mut store, mut aof, delta, now_ms, dst_opt is .Some(_), dst)?
+                    }
+                }
+                let _ = remove_key(mut store, dst)
+                let saved_cursor = cloned.cursor
+                let daid = alloc_array_slot(mut store, move cloned)
+                let _ = insert_raw_entry(mut store, dst, .Array, daid.to_u64(), cost, NO_EXPIRY, now_ms)
+                let wrap = !aof.in_tx && aof_enabled(aof)
+                if wrap { aof_tx_begin(mut aof) }
+                defer if wrap { aof_tx_commit(mut aof) }
+                aof_del(mut aof, dst)
+                let items = array_collect_all(store.arrays[daid.to_u64()])
+                for (i, v) in items { aof_arset(mut aof, dst, i, v) }
+                if saved_cursor != 0 { aof_arcursor(mut aof, dst, saved_cursor) }
+                note_key_mutated(mut store, dst)
+                number(mut out, 1)
+            } else if eq_letters(sub, "concat") {
+                if count < 4 { return wrong_arity(mut out, "arop|concat") }
+                let dst = arg(bytes, spans, 2)
+                let out_arr = ArrayVal {}
+                let next_idx: u64 = 0
+                for ki in 3..count {
+                    let k = arg(bytes, spans, ki)
+                    if lookup_array_ro(mut store, k, now_ms)? is .Some(said) {
+                        let items = array_collect_all(store.arrays[said.to_u64()])
+                        for (_, v) in items {
+                            let _ = array_set(mut out_arr, next_idx, v)
+                            next_idx += 1
+                        }
+                    }
+                }
+                let cost = out_arr.byte_cost
+                let dst_opt = lookup(mut store, dst, now_ms)
+                if store.max_memory > 0 {
+                    let new_bytes = if out_arr.count > 0 { ENTRY_OVERHEAD + dst.len() + cost } else { 0 }
+                    let old_dst = match dst_opt { .Some(di) => entry_bytes_in_store(store, di), .None => 0 }
+                    let delta = if new_bytes > old_dst { new_bytes - old_dst } else { 0 }
+                    if delta > 0 {
+                        ensure_memory(mut store, mut aof, delta, now_ms, dst_opt is .Some(_), dst)?
+                    }
+                }
+                let _ = remove_key(mut store, dst)
+                if out_arr.count > 0 {
+                    let daid = alloc_array_slot(mut store, move out_arr)
+                    let _ = insert_raw_entry(mut store, dst, .Array, daid.to_u64(), cost, NO_EXPIRY, now_ms)
+                    let wrap = !aof.in_tx && aof_enabled(aof)
+                    if wrap { aof_tx_begin(mut aof) }
+                    defer if wrap { aof_tx_commit(mut aof) }
+                    aof_del(mut aof, dst)
+                    let items = array_collect_all(store.arrays[daid.to_u64()])
+                    for (i, v) in items { aof_arset(mut aof, dst, i, v) }
+                } else {
+                    aof_del(mut aof, dst)
+                }
+                note_key_mutated(mut store, dst)
+                number(mut out, next_idx.to_i64())
+            } else if eq_letters(sub, "trim") {
+                if count != 5 { return wrong_arity(mut out, "arop|trim") }
+                let key = arg(bytes, spans, 2)
+                let start = array_parse_u64(arg(bytes, spans, 3))?
+                let end = array_parse_u64(arg(bytes, spans, 4))?
+                let .Some(aid) = lookup_array_ro(mut store, key, now_ms)? else {
+                    out.push_str("+OK\r\n"); return
+                }
+                let old_cost = store.arrays[aid.to_u64()].byte_cost
+                array_trim_range(mut store.arrays[aid.to_u64()], start, end)
+                adjust_used_bytes(mut store, old_cost, store.arrays[aid.to_u64()].byte_cost)
+                aof_artrim(mut aof, key, start, end)
+                if store.arrays[aid.to_u64()].count == 0 {
+                    let _ = remove_key(mut store, key)
+                } else {
+                    note_key_mutated(mut store, key)
+                }
+                out.push_str("+OK\r\n")
+            } else if eq_letters(sub, "clear") {
+                if count != 3 { return wrong_arity(mut out, "arop|clear") }
+                let key = arg(bytes, spans, 2)
+                if lookup_array_ro(mut store, key, now_ms)? is .Some(_) {
+                    let _ = remove_key(mut store, key)
+                    aof_del(mut aof, key)
+                }
+                out.push_str("+OK\r\n")
+            } else {
+                out.push_str("-ERR unknown AROP subcommand\r\n")
+            }
+        },
+        _ => out.push_str("-ERR unknown command\r\n"),
+    }
+}

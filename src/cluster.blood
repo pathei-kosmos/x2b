@@ -1,0 +1,838 @@
+namespace x2b
+
+// Redis Cluster core state, CRC16 slot hashing, routing, elections, and nodes.conf persistence.
+const CLUSTER_SLOTS: u64 = 16384
+const CLUSTER_NO_NODE: u16 = 0xffffu16
+const CLUSTER_MAX_NODES: u64 = 128
+const CLUSTER_ID_LEN: u64 = 40
+const CLUSTER_BITMAP_BYTES: u64 = 2048
+
+const CF_MYSELF: u16 = 1u16
+const CF_MASTER: u16 = 2u16
+const CF_REPLICA: u16 = 4u16
+const CF_PFAIL: u16 = 8u16
+const CF_FAIL: u16 = 16u16
+const CF_HANDSHAKE: u16 = 32u16
+const CF_NOADDR: u16 = 64u16
+
+const CRC16_TABLE: [u16; 256] = [
+    0x0000u16, 0x1021u16, 0x2042u16, 0x3063u16, 0x4084u16, 0x50a5u16, 0x60c6u16, 0x70e7u16,
+    0x8108u16, 0x9129u16, 0xa14au16, 0xb16bu16, 0xc18cu16, 0xd1adu16, 0xe1ceu16, 0xf1efu16,
+    0x1231u16, 0x0210u16, 0x3273u16, 0x2252u16, 0x52b5u16, 0x4294u16, 0x72f7u16, 0x62d6u16,
+    0x9339u16, 0x8318u16, 0xb37bu16, 0xa35au16, 0xd3bdu16, 0xc39cu16, 0xf3ffu16, 0xe3deu16,
+    0x2462u16, 0x3443u16, 0x0420u16, 0x1401u16, 0x64e6u16, 0x74c7u16, 0x44a4u16, 0x5485u16,
+    0xa56au16, 0xb54bu16, 0x8528u16, 0x9509u16, 0xe5eeu16, 0xf5cfu16, 0xc5acu16, 0xd58du16,
+    0x3653u16, 0x2672u16, 0x1611u16, 0x0630u16, 0x76d7u16, 0x66f6u16, 0x5695u16, 0x46b4u16,
+    0xb75bu16, 0xa77au16, 0x9719u16, 0x8738u16, 0xf7dfu16, 0xe7feu16, 0xd79du16, 0xc7bcu16,
+    0x48c4u16, 0x58e5u16, 0x6886u16, 0x78a7u16, 0x0840u16, 0x1861u16, 0x2802u16, 0x3823u16,
+    0xc9ccu16, 0xd9edu16, 0xe98eu16, 0xf9afu16, 0x8948u16, 0x9969u16, 0xa90au16, 0xb92bu16,
+    0x5af5u16, 0x4ad4u16, 0x7ab7u16, 0x6a96u16, 0x1a71u16, 0x0a50u16, 0x3a33u16, 0x2a12u16,
+    0xdbfdu16, 0xcbdcu16, 0xfbbfu16, 0xeb9eu16, 0x9b79u16, 0x8b58u16, 0xbb3bu16, 0xab1au16,
+    0x6ca6u16, 0x7c87u16, 0x4ce4u16, 0x5cc5u16, 0x2c22u16, 0x3c03u16, 0x0c60u16, 0x1c41u16,
+    0xedaeu16, 0xfd8fu16, 0xcdecu16, 0xddcdu16, 0xad2au16, 0xbd0bu16, 0x8d68u16, 0x9d49u16,
+    0x7e97u16, 0x6eb6u16, 0x5ed5u16, 0x4ef4u16, 0x3e13u16, 0x2e32u16, 0x1e51u16, 0x0e70u16,
+    0xff9fu16, 0xefbeu16, 0xdfddu16, 0xcffcu16, 0xbf1bu16, 0xaf3au16, 0x9f59u16, 0x8f78u16,
+    0x9188u16, 0x81a9u16, 0xb1cau16, 0xa1ebu16, 0xd10cu16, 0xc12du16, 0xf14eu16, 0xe16fu16,
+    0x1080u16, 0x00a1u16, 0x30c2u16, 0x20e3u16, 0x5004u16, 0x4025u16, 0x7046u16, 0x6067u16,
+    0x83b9u16, 0x9398u16, 0xa3fbu16, 0xb3dau16, 0xc33du16, 0xd31cu16, 0xe37fu16, 0xf35eu16,
+    0x02b1u16, 0x1290u16, 0x22f3u16, 0x32d2u16, 0x4235u16, 0x5214u16, 0x6277u16, 0x7256u16,
+    0xb5eau16, 0xa5cbu16, 0x95a8u16, 0x8589u16, 0xf56eu16, 0xe54fu16, 0xd52cu16, 0xc50du16,
+    0x34e2u16, 0x24c3u16, 0x14a0u16, 0x0481u16, 0x7466u16, 0x6447u16, 0x5424u16, 0x4405u16,
+    0xa7dbu16, 0xb7fau16, 0x8799u16, 0x97b8u16, 0xe75fu16, 0xf77eu16, 0xc71du16, 0xd73cu16,
+    0x26d3u16, 0x36f2u16, 0x0691u16, 0x16b0u16, 0x6657u16, 0x7676u16, 0x4615u16, 0x5634u16,
+    0xd94cu16, 0xc96du16, 0xf90eu16, 0xe92fu16, 0x99c8u16, 0x89e9u16, 0xb98au16, 0xa9abu16,
+    0x5844u16, 0x4865u16, 0x7806u16, 0x6827u16, 0x18c0u16, 0x08e1u16, 0x3882u16, 0x28a3u16,
+    0xcb7du16, 0xdb5cu16, 0xeb3fu16, 0xfb1eu16, 0x8bf9u16, 0x9bd8u16, 0xabbbu16, 0xbb9au16,
+    0x4a75u16, 0x5a54u16, 0x6a37u16, 0x7a16u16, 0x0af1u16, 0x1ad0u16, 0x2ab3u16, 0x3a92u16,
+    0xfd2eu16, 0xed0fu16, 0xdd6cu16, 0xcd4du16, 0xbdaau16, 0xad8bu16, 0x9de8u16, 0x8dc9u16,
+    0x7c26u16, 0x6c07u16, 0x5c64u16, 0x4c45u16, 0x3ca2u16, 0x2c83u16, 0x1ce0u16, 0x0cc1u16,
+    0xef1fu16, 0xff3eu16, 0xcf5du16, 0xdf7cu16, 0xaf9bu16, 0xbfbau16, 0x8fd9u16, 0x9ff8u16,
+    0x6e17u16, 0x7e36u16, 0x4e55u16, 0x5e74u16, 0x2e93u16, 0x3eb2u16, 0x0ed1u16, 0x1ef0u16,
+]
+
+@inline
+priv fn cluster_crc16(data: [u8]) -> u16 {
+    let crc: u16 = 0u16
+    for b in data {
+        let idx = ((crc >> 8) ^ b.to_u16()) & 0xffu16
+        crc = (crc << 8) ^ CRC16_TABLE[idx.to_u64()]
+    }
+    crc
+}
+
+@inline
+fn cluster_key_slot(key: [u8]) -> u16 {
+    let n = key.len()
+    let s: u64 = 0
+    while s < n {
+        if key[s] == '{' { break }
+        s += 1
+    }
+    if s == n {
+        return cluster_crc16(key) & 0x3fffu16
+    }
+    let e = s + 1
+    while e < n {
+        if key[e] == '}' { break }
+        e += 1
+    }
+    if e == n || e == s + 1 {
+        return cluster_crc16(key) & 0x3fffu16
+    }
+    cluster_crc16(key[s + 1..e]) & 0x3fffu16
+}
+
+struct ClusterNode {
+    id: Vec<u8> = [],
+    addr: str = "127.0.0.1",
+    port: u16 = 6380u16,
+    bus_port: u16 = 16380u16,
+    flags: u16 = CF_MASTER,
+    master_idx: u16 = CLUSTER_NO_NODE,
+    config_epoch: u64 = 0,
+    ping_sent_ms: i64 = 0,
+    pong_recv_ms: i64 = 0,
+    link_state: u8 = 0u8,
+    fail_reports: Vec<u16> = [],
+}
+
+struct ClusterPubMsg {
+    channel: Vec<u8> = [],
+    payload: Vec<u8> = [],
+    sharded: bool = false,
+}
+
+@derive(Copy)
+struct ClusterVoteAck {
+    target_idx: u16 = 0u16,
+    epoch: u64 = 0,
+}
+
+struct ClusterState {
+    enabled: bool = false,
+    owners: Vec<u16> = [],
+    migrating: Vec<u16> = [],
+    importing: Vec<u16> = [],
+    slot_keys_written: Vec<u64> = [],
+    slot_cpu_usec: Vec<u64> = [],
+    slot_net_bytes: Vec<u64> = [],
+    nodes: Vec<ClusterNode> = [],
+    myself: u16 = 0u16,
+    current_epoch: u64 = 0,
+    last_vote_epoch: u64 = 0,
+    node_timeout_ms: i64 = 15000,
+    require_full_coverage: bool = true,
+    allow_reads_when_down: bool = false,
+    bus_port: u16 = 0u16,
+    bus_protected_mode: bool = true,
+    tls_cluster: bool = false,
+    config_file: str = "nodes.conf",
+    saveconfig_pending: bool = false,
+    migration_barrier: u64 = 1,
+    allow_replica_migration: bool = true,
+    slot_stats_enabled: bool = true,
+    state_ok: bool = false,
+    slots_assigned: u64 = 0,
+    stats_messages_sent: u64 = 0,
+    stats_messages_received: u64 = 0,
+    pending_publish: Vec<ClusterPubMsg> = [],
+    pending_vote_acks: Vec<ClusterVoteAck> = [],
+    pending_vote_req_epoch: u64 = 0,
+    failover_auth_count: u64 = 0,
+    failover_in_progress: bool = false,
+    manual_failover_mode: u8 = 0u8,
+    save_seq: u64 = 0,
+}
+
+priv enum ClusterRoute {
+    Ok,
+    Err { reply: str },
+}
+
+priv fn cluster_is_hex_id(id: [u8]) -> bool {
+    if id.len() != CLUSTER_ID_LEN { return false }
+    for b in id {
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn cluster_hex_digit(v: u8) -> u8 {
+    if v < 10u8 { '0' + v } else { 'a' + (v - 10u8) }
+}
+
+priv fn cluster_gen_node_id() -> Vec<u8> needs { std.sys.Random } {
+    let raw: Vec<u8> = try { std.sys.Random.bytes(20)? } catch {
+        std.os.Errno { .. } => {
+            let fb: Vec<u8> = Vec.with_capacity(20)
+            for i in 0..20 { fb.push((i * 13 + 7).to_u8()) }
+            fb
+        },
+    }
+    let out: Vec<u8> = Vec.with_capacity(CLUSTER_ID_LEN)
+    for b in raw {
+        out.push(cluster_hex_digit(b >> 4))
+        out.push(cluster_hex_digit(b & 0x0fu8))
+    }
+    out
+}
+
+priv fn cluster_ensure_tables(mut c: ClusterState) {
+    if c.owners.len() != CLUSTER_SLOTS { c.owners = Vec.filled(CLUSTER_SLOTS, CLUSTER_NO_NODE) }
+    if c.migrating.len() != CLUSTER_SLOTS { c.migrating = Vec.filled(CLUSTER_SLOTS, CLUSTER_NO_NODE) }
+    if c.importing.len() != CLUSTER_SLOTS { c.importing = Vec.filled(CLUSTER_SLOTS, CLUSTER_NO_NODE) }
+    if c.slot_keys_written.len() != CLUSTER_SLOTS { c.slot_keys_written = Vec.filled(CLUSTER_SLOTS, 0u64) }
+    if c.slot_cpu_usec.len() != CLUSTER_SLOTS { c.slot_cpu_usec = Vec.filled(CLUSTER_SLOTS, 0u64) }
+    if c.slot_net_bytes.len() != CLUSTER_SLOTS { c.slot_net_bytes = Vec.filled(CLUSTER_SLOTS, 0u64) }
+}
+
+priv fn cluster_init_myself(mut c: ClusterState, id: [u8], addr: str, port: u16, bus_port: u16) {
+    cluster_ensure_tables(mut c)
+    let bp = if bus_port > 0u16 { bus_port } else {
+        if port <= 55535u16 { port + 10000u16 } else { port }
+    }
+    c.bus_port = bp
+    c.nodes.clear()
+    c.nodes.push(ClusterNode {
+        id: id.to_vec(),
+        addr: addr.clone(),
+        port,
+        bus_port: bp,
+        flags: CF_MYSELF | CF_MASTER,
+    })
+    c.myself = 0u16
+    cluster_recompute_state(mut c)
+}
+
+priv fn cluster_find_node_by_id(c: ClusterState, id: [u8]) -> Option<u16> {
+    for i in 0..c.nodes.len() {
+        if std.bytes.eq(c.nodes[i].id, id) { return .Some(i.to_u16()) }
+    }
+    .None
+}
+
+priv fn cluster_find_node_by_addr(c: ClusterState, addr: str, port: u16) -> Option<u16> {
+    for i in 0..c.nodes.len() {
+        if c.nodes[i].addr == addr && c.nodes[i].port == port { return .Some(i.to_u16()) }
+    }
+    .None
+}
+
+priv fn cluster_node_healthy(n: ClusterNode) -> bool {
+    (n.flags & (CF_PFAIL | CF_FAIL | CF_HANDSHAKE | CF_NOADDR)) == 0u16
+}
+
+priv fn cluster_node_slot_count(c: ClusterState, node_idx: u16) -> u64 {
+    let n: u64 = 0
+    for s in 0..CLUSTER_SLOTS {
+        if c.owners[s] == node_idx { n += 1 }
+    }
+    n
+}
+
+priv fn cluster_count_voting_masters(c: ClusterState) -> u64 {
+    let voters: u64 = 0
+    for i in 0..c.nodes.len() {
+        if (c.nodes[i].flags & CF_MASTER) == 0u16 { continue }
+        if cluster_node_slot_count(c, i.to_u16()) > 0 { voters += 1 }
+    }
+    voters
+}
+
+priv fn cluster_quorum(c: ClusterState) -> u64 {
+    cluster_count_voting_masters(c) / 2 + 1
+}
+
+priv fn cluster_recompute_state(mut c: ClusterState) {
+    let assigned: u64 = 0
+    let ok = true
+    for s in 0..CLUSTER_SLOTS {
+        let owner = c.owners[s]
+        if owner == CLUSTER_NO_NODE {
+            if c.require_full_coverage { ok = false }
+        } else {
+            assigned += 1
+            if owner.to_u64() >= c.nodes.len() {
+                ok = false
+            } else if (c.nodes[owner.to_u64()].flags & CF_FAIL) != 0u16 {
+                ok = false
+            }
+        }
+    }
+    c.slots_assigned = assigned
+    if assigned == 0 {
+        c.state_ok = false
+        return
+    }
+    if !c.require_full_coverage {
+        let my_ok = c.myself.to_u64() < c.nodes.len() && (c.nodes[c.myself.to_u64()].flags & CF_FAIL) == 0u16
+        c.state_ok = ok && my_ok
+    } else {
+        c.state_ok = ok
+    }
+}
+
+priv fn cluster_slot_bitmap_encode(c: ClusterState, node_idx: u16, mut out: std.bytes.Bytes) {
+    let bm: Vec<u8> = Vec.filled(CLUSTER_BITMAP_BYTES, 0u8)
+    for s in 0..CLUSTER_SLOTS {
+        if c.owners[s] == node_idx {
+            bm[s >> 3] = bm[s >> 3] | (1u8 << (s & 7).to_u8())
+        }
+    }
+    out.push_bytes(bm)
+}
+
+priv fn cluster_slot_bitmap_apply(mut c: ClusterState, node_idx: u16, bm: [u8]) {
+    if bm.len() < CLUSTER_BITMAP_BYTES { return }
+    for s in 0..CLUSTER_SLOTS {
+        let set_bit = (bm[s >> 3] & (1u8 << (s & 7).to_u8())) != 0u8
+        if set_bit {
+            c.owners[s] = node_idx
+        } else if c.owners[s] == node_idx {
+            c.owners[s] = CLUSTER_NO_NODE
+        }
+    }
+    cluster_recompute_state(mut c)
+}
+
+priv fn cluster_record_pfail_report(mut c: ClusterState, target_idx: u16, reporter_idx: u16) -> bool {
+    if target_idx.to_u64() >= c.nodes.len() || reporter_idx.to_u64() >= c.nodes.len() { return false }
+    if (c.nodes[reporter_idx.to_u64()].flags & CF_MASTER) == 0u16 { return false }
+    if cluster_node_slot_count(c, reporter_idx) == 0 { return false }
+    let t = target_idx.to_u64()
+    if (c.nodes[t].flags & CF_FAIL) != 0u16 { return false }
+    let dup = for r in c.nodes[t].fail_reports {
+        if r == reporter_idx { break true }
+    } else { false }
+    if !dup {
+        c.nodes[t].fail_reports.push(reporter_idx)
+    }
+    let valid_reports: u64 = 0
+    for r in c.nodes[t].fail_reports {
+        if r.to_u64() < c.nodes.len() && (c.nodes[r.to_u64()].flags & CF_MASTER) != 0u16 && cluster_node_slot_count(c, r) > 0 {
+            valid_reports += 1
+        }
+    }
+    if valid_reports >= cluster_quorum(c) {
+        c.nodes[t].flags = (c.nodes[t].flags | CF_FAIL) & (0xffffu16 ^ CF_PFAIL)
+        cluster_recompute_state(mut c)
+        c.saveconfig_pending = true
+        return true
+    }
+    false
+}
+
+priv fn cluster_grant_vote(mut c: ClusterState, candidate_idx: u16, req_epoch: u64) -> bool needs { std.sys.Fs } {
+    if candidate_idx.to_u64() >= c.nodes.len() { return false }
+    if c.myself.to_u64() >= c.nodes.len() { return false }
+    let my = c.myself.to_u64()
+    if (c.nodes[my].flags & CF_MASTER) == 0u16 || cluster_node_slot_count(c, c.myself) == 0 {
+        return false
+    }
+    if req_epoch <= c.last_vote_epoch || req_epoch < c.current_epoch {
+        return false
+    }
+    let cand = c.nodes[candidate_idx.to_u64()]
+    if (cand.flags & CF_REPLICA) == 0u16 || cand.master_idx == CLUSTER_NO_NODE {
+        return false
+    }
+    let midx = cand.master_idx.to_u64()
+    if midx >= c.nodes.len() { return false }
+    if (c.nodes[midx].flags & (CF_FAIL | CF_PFAIL)) == 0u16 {
+        return false
+    }
+    let prev_vote = c.last_vote_epoch
+    let prev_epoch = c.current_epoch
+    c.last_vote_epoch = req_epoch
+    if req_epoch > c.current_epoch { c.current_epoch = req_epoch }
+    c.save_seq += 1
+    let saved = try { cluster_save_config(mut c, c.save_seq)?; true } catch { std.sys.IoError { .. } => false }
+    if !saved {
+        c.last_vote_epoch = prev_vote
+        c.current_epoch = prev_epoch
+        return false
+    }
+    c.pending_vote_acks.push(ClusterVoteAck { target_idx: candidate_idx, epoch: req_epoch })
+    true
+}
+
+priv fn cluster_promote_self_to_master(mut c: ClusterState) {
+    let my = c.myself.to_u64()
+    if my >= c.nodes.len() { return }
+    let old_master = c.nodes[my].master_idx
+    if old_master != CLUSTER_NO_NODE && old_master.to_u64() < c.nodes.len() {
+        for s in 0..CLUSTER_SLOTS {
+            if c.owners[s] == old_master {
+                c.owners[s] = c.myself
+            }
+        }
+        c.nodes[old_master.to_u64()].flags = (c.nodes[old_master.to_u64()].flags & (0xffffu16 ^ CF_MASTER)) | CF_REPLICA
+        c.nodes[old_master.to_u64()].master_idx = c.myself
+    }
+    c.current_epoch += 1
+    c.nodes[my].flags = (c.nodes[my].flags & (0xffffu16 ^ CF_REPLICA)) | CF_MASTER
+    c.nodes[my].master_idx = CLUSTER_NO_NODE
+    c.nodes[my].config_epoch = c.current_epoch
+    c.failover_in_progress = false
+    c.manual_failover_mode = 0u8
+    c.saveconfig_pending = true
+    cluster_recompute_state(mut c)
+}
+
+priv fn cluster_handle_failover(mut c: ClusterState, mode: u8) -> Result<(), str> {
+    let my = c.myself.to_u64()
+    if my >= c.nodes.len() { return .Err("Cluster not initialized") }
+    if (c.nodes[my].flags & CF_REPLICA) == 0u16 || c.nodes[my].master_idx == CLUSTER_NO_NODE {
+        return .Err("You should send CLUSTER FAILOVER to a replica")
+    }
+    if mode == 3u8 {
+        // TAKEOVER bypasses consensus and claims slots immediately.
+        cluster_promote_self_to_master(mut c)
+        return .Ok(())
+    }
+    if mode == 2u8 {
+        // FORCE skips master pause handshake and starts election immediately.
+        c.current_epoch += 1
+        c.pending_vote_req_epoch = c.current_epoch
+        c.failover_auth_count = 0
+        c.failover_in_progress = true
+        c.manual_failover_mode = 2u8
+        if cluster_count_voting_masters(c) <= 1 {
+            cluster_promote_self_to_master(mut c)
+        }
+        return .Ok(())
+    }
+    c.failover_in_progress = true
+    c.manual_failover_mode = 1u8
+    c.current_epoch += 1
+    c.pending_vote_req_epoch = c.current_epoch
+    c.failover_auth_count = 0
+    .Ok(())
+}
+
+priv fn cluster_check_replica_migration(mut c: ClusterState) {
+    if !c.allow_replica_migration { return }
+    let orphan: Option<u16> = .None
+    for i in 0..c.nodes.len() {
+        if (c.nodes[i].flags & CF_MASTER) == 0u16 || !cluster_node_healthy(c.nodes[i]) { continue }
+        if cluster_node_slot_count(c, i.to_u16()) == 0 { continue }
+        let rep_cnt: u64 = 0
+        for j in 0..c.nodes.len() {
+            if (c.nodes[j].flags & CF_REPLICA) != 0u16 && c.nodes[j].master_idx == i.to_u16() && cluster_node_healthy(c.nodes[j]) {
+                rep_cnt += 1
+            }
+        }
+        if rep_cnt == 0 { orphan = .Some(i.to_u16()); break }
+    }
+    let .Some(orphan_idx) = orphan else { return }
+    let best_donor: Option<u16> = .None
+    let best_cnt: u64 = 0
+    for i in 0..c.nodes.len() {
+        if (c.nodes[i].flags & CF_MASTER) == 0u16 || !cluster_node_healthy(c.nodes[i]) { continue }
+        let rep_cnt: u64 = 0
+        for j in 0..c.nodes.len() {
+            if (c.nodes[j].flags & CF_REPLICA) != 0u16 && c.nodes[j].master_idx == i.to_u16() && cluster_node_healthy(c.nodes[j]) {
+                rep_cnt += 1
+            }
+        }
+        if rep_cnt > c.migration_barrier && rep_cnt > best_cnt {
+            best_cnt = rep_cnt
+            best_donor = .Some(i.to_u16())
+        }
+    }
+    let .Some(donor_idx) = best_donor else { return }
+    let pick: Option<u16> = .None
+    for j in 0..c.nodes.len() {
+        if (c.nodes[j].flags & CF_REPLICA) == 0u16 || c.nodes[j].master_idx != donor_idx || !cluster_node_healthy(c.nodes[j]) { continue }
+        match pick {
+            .None => { pick = .Some(j.to_u16()) },
+            .Some(prev) => {
+                if std.bytes.cmp(c.nodes[j].id, c.nodes[prev.to_u64()].id) is .Less {
+                    pick = .Some(j.to_u16())
+                }
+            },
+        }
+    }
+    if pick is .Some(rep_idx) {
+        c.nodes[rep_idx.to_u64()].master_idx = orphan_idx
+        c.saveconfig_pending = true
+    }
+}
+
+priv fn cluster_route_command(
+    mut store: Store,
+    mut session: Session,
+    c: ClusterState,
+    cmd: Cmd,
+    bytes: [u8],
+    spans: [Span],
+    now_ms: i64,
+) -> ClusterRoute {
+    let asking = session.asking
+    if !(cmd is .Asking || cmd is .Multi || cmd is .Exec || cmd is .Discard) {
+        session.asking = false
+    }
+    if cmd is .Cluster || cmd is .Asking || cmd is .ReadOnly || cmd is .ReadWrite || cmd is .Ping || cmd is .Echo || cmd is .Auth || cmd is .Hello || cmd is .Client || cmd is .Quit || cmd is .Reset || cmd is .Config || cmd is .Info || cmd is .Command || cmd is .Latency || cmd is .Hotkeys || cmd is .Memory || cmd is .Module || cmd is .Debug || cmd is .Slowlog || cmd is .Time || cmd is .Shutdown || cmd is .ReplicaOf || cmd is .Replconf || cmd is .Psync || cmd is .Sync || cmd is .Role || cmd is .Save || cmd is .BgSave || cmd is .LastSave || cmd is .Bgrewriteaof || cmd is .Backup || cmd is .Acl || cmd is .Script || cmd is .Function || cmd is .Flushdb || cmd is .FlushAll || cmd is .Dbsize || cmd is .Keys || cmd is .Scan || cmd is .RandomKey || cmd is .Multi || cmd is .Exec || cmd is .Discard || cmd is .Unwatch || cmd is .Subscribe || cmd is .Unsubscribe || cmd is .Psubscribe || cmd is .Punsubscribe || cmd is .Ssubscribe || cmd is .Sunsubscribe || cmd is .Publish || cmd is .Spublish || cmd is .Pubsub || cmd is .Monitor || cmd is .Migrate {
+        return .Ok
+    }
+    let key_idxs = cmd_get_key_indices(bytes, spans, cmd)
+    if key_idxs.is_empty() { return .Ok }
+    let slot = cluster_key_slot(arg(bytes, spans, key_idxs[0]))
+    for i in 1..key_idxs.len() {
+        let s2 = cluster_key_slot(arg(bytes, spans, key_idxs[i]))
+        if s2 != slot {
+            return .Err("-CROSSSLOT Keys in request don't hash to the same slot\r\n")
+        }
+    }
+    if session.in_multi {
+        if session.tx_slot >= 0 && session.tx_slot != slot.to_i32() {
+            return .Err("-CROSSSLOT Keys in request don't hash to the same slot\r\n")
+        }
+        session.tx_slot = slot.to_i32()
+    }
+    let is_ro = cmd_is_read(cmd)
+    if !c.state_ok && !(c.allow_reads_when_down && is_ro) {
+        return .Err("-CLUSTERDOWN The cluster is down\r\n")
+    }
+    let owner = c.owners[slot.to_u64()]
+    if owner == CLUSTER_NO_NODE || owner.to_u64() >= c.nodes.len() {
+        return .Err("-CLUSTERDOWN Hash slot not served\r\n")
+    }
+    let my = c.myself
+    let my_is_replica = my.to_u64() < c.nodes.len() && (c.nodes[my.to_u64()].flags & CF_REPLICA) != 0u16
+    if my_is_replica && c.nodes[my.to_u64()].master_idx == owner {
+        if is_ro && session.readonly { return .Ok }
+        let m = c.nodes[owner.to_u64()]
+        return .Err("-MOVED $slot ${m.addr}:${m.port}\r\n")
+    }
+    if owner != my {
+        let imp = c.importing[slot.to_u64()]
+        if imp != CLUSTER_NO_NODE && (asking || cmd is .RestoreAsking) {
+            return .Ok
+        }
+        let m = c.nodes[owner.to_u64()]
+        return .Err("-MOVED $slot ${m.addr}:${m.port}\r\n")
+    }
+    let mig = c.migrating[slot.to_u64()]
+    if mig != CLUSTER_NO_NODE && mig.to_u64() < c.nodes.len() {
+        let present: u64 = 0
+        let missing: u64 = 0
+        for ki in key_idxs {
+            if lookup_no_touch(mut store, arg(bytes, spans, ki), now_ms) is .Some(_) {
+                present += 1
+            } else {
+                missing += 1
+            }
+        }
+        if missing > 0 {
+            if present > 0 && key_idxs.len() > 1 {
+                return .Err("-TRYAGAIN Multiple keys request during rehashing of slot\r\n")
+            }
+            if !asking && !(cmd is .RestoreAsking) {
+                let dst = c.nodes[mig.to_u64()]
+                return .Err("-ASK $slot ${dst.addr}:${dst.port}\r\n")
+            }
+        }
+    }
+    .Ok
+}
+
+priv fn cluster_node_flags_str(flags: u16) -> str {
+    let out = ""
+    let sep = ""
+    if (flags & CF_MYSELF) != 0u16 { out.push(sep); out.push("myself"); sep = "," }
+    if (flags & CF_MASTER) != 0u16 { out.push(sep); out.push("master"); sep = "," }
+    if (flags & CF_REPLICA) != 0u16 { out.push(sep); out.push("slave"); sep = "," }
+    if (flags & CF_PFAIL) != 0u16 { out.push(sep); out.push("fail?"); sep = "," }
+    if (flags & CF_FAIL) != 0u16 { out.push(sep); out.push("fail"); sep = "," }
+    if (flags & CF_HANDSHAKE) != 0u16 { out.push(sep); out.push("handshake"); sep = "," }
+    if (flags & CF_NOADDR) != 0u16 { out.push(sep); out.push("noaddr"); sep = "," }
+    if out.is_empty() { "noflags" } else { out }
+}
+
+priv fn cluster_format_slot_ranges(c: ClusterState, node_idx: u16, include_mig: bool, mut out: std.bytes.Bytes) {
+    let s: u64 = 0
+    while s < CLUSTER_SLOTS {
+        if c.owners[s] == node_idx {
+            let start = s
+            while s + 1 < CLUSTER_SLOTS && c.owners[s + 1] == node_idx { s += 1 }
+            if start == s { out.push_str(" $start") } else { out.push_str(" $start-$s") }
+        }
+        s += 1
+    }
+    if include_mig {
+        for slot in 0..CLUSTER_SLOTS {
+            let m = c.migrating[slot]
+            if m != CLUSTER_NO_NODE && m.to_u64() < c.nodes.len() && node_idx == c.myself {
+                out.push_str(" [$slot->-")
+                out.push_bytes(c.nodes[m.to_u64()].id)
+                out.push_byte(']')
+            }
+            let im = c.importing[slot]
+            if im != CLUSTER_NO_NODE && im.to_u64() < c.nodes.len() && node_idx == c.myself {
+                out.push_str(" [$slot-<-")
+                out.push_bytes(c.nodes[im.to_u64()].id)
+                out.push_byte(']')
+            }
+        }
+    }
+}
+
+priv fn cluster_format_nodes(c: ClusterState, include_mig: bool, mut out: std.bytes.Bytes) {
+    for i in 0..c.nodes.len() {
+        let n = c.nodes[i]
+        out.push_bytes(n.id)
+        out.push_str(" ${n.addr}:${n.port}@${n.bus_port} ")
+        out.push_str(cluster_node_flags_str(n.flags))
+        out.push_byte(' ')
+        if n.master_idx != CLUSTER_NO_NODE && n.master_idx.to_u64() < c.nodes.len() {
+            out.push_bytes(c.nodes[n.master_idx.to_u64()].id)
+        } else {
+            out.push_byte('-')
+        }
+        let link = if n.link_state == 0u8 { "connected" } else { "disconnected" }
+        out.push_str(" ${n.ping_sent_ms} ${n.pong_recv_ms} ${n.config_epoch} $link")
+        if (n.flags & CF_MASTER) != 0u16 {
+            cluster_format_slot_ranges(c, i.to_u16(), include_mig, mut out)
+        }
+        out.push_byte('\n')
+    }
+}
+
+priv fn cluster_format_nodes_conf(c: ClusterState) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    cluster_format_nodes(c, true, mut out)
+    out.push_str("vars currentEpoch ${c.current_epoch} lastVoteEpoch ${c.last_vote_epoch}\n")
+    out
+}
+
+priv fn cluster_split_ws(line: [u8]) -> Vec<Vec<u8>> {
+    let toks: Vec<Vec<u8>> = []
+    let p: u64 = 0
+    while p < line.len() {
+        while p < line.len() && (line[p] == ' ' || line[p] == '\t' || line[p] == '\r') { p += 1 }
+        let st = p
+        while p < line.len() && line[p] != ' ' && line[p] != '\t' && line[p] != '\r' { p += 1 }
+        if p > st { toks.push(line[st..p].to_vec()) }
+    }
+    toks
+}
+
+priv fn cluster_parse_u64(raw: [u8]) -> Result<u64, str> {
+    if raw.is_empty() { return .Err("empty integer in nodes.conf") }
+    let v: u64 = 0
+    for b in raw {
+        if b < '0' || b > '9' { return .Err("invalid integer in nodes.conf") }
+        let d = (b - '0').to_u64()
+        if v > (std.u64.MAX - d) / 10 { return .Err("integer overflow in nodes.conf") }
+        v = v * 10 + d
+    }
+    .Ok(v)
+}
+
+priv fn cluster_parse_nodes_conf(mut c: ClusterState, text: str) -> Result<(), str> {
+    let raw: [u8] = text
+    if raw.is_empty() { return .Err("empty nodes.conf") }
+    let parsed_nodes: Vec<ClusterNode> = []
+    let master_ids: Vec<Vec<u8>> = []
+    let slot_owner_ids: Vec<Option<Vec<u8>>> = Vec.filled(CLUSTER_SLOTS, .None)
+    let cur_epoch: u64 = 0
+    let last_vote: u64 = 0
+    let seen_vars = false
+    let found_myself = false
+    let p: u64 = 0
+    while p < raw.len() {
+        let st = p
+        while p < raw.len() && raw[p] != '\n' { p += 1 }
+        let line = raw[st..p]
+        if p < raw.len() { p += 1 }
+        let toks = cluster_split_ws(line)
+        if toks.is_empty() { continue }
+        if std.bytes.eq(toks[0], "vars") {
+            if toks.len() != 5 || !std.bytes.eq(toks[1], "currentEpoch") || !std.bytes.eq(toks[3], "lastVoteEpoch") {
+                return .Err("malformed vars line in nodes.conf")
+            }
+            cur_epoch = cluster_parse_u64(toks[2])?
+            last_vote = cluster_parse_u64(toks[4])?
+            seen_vars = true
+            continue
+        }
+        if toks.len() < 8 { return .Err("truncated node line in nodes.conf") }
+        if !cluster_is_hex_id(toks[0]) { return .Err("invalid node id in nodes.conf") }
+        if parsed_nodes.len() >= CLUSTER_MAX_NODES { return .Err("too many nodes in nodes.conf") }
+        let ep = toks[1]
+        let colon: Option<u64> = .None
+        let at: Option<u64> = .None
+        for i in 0..ep.len() {
+            if ep[i] == ':' { colon = .Some(i) }
+            else if ep[i] == '@' { at = .Some(i) }
+        }
+        let (.Some(ci), .Some(ai)) = (colon, at) else { return .Err("invalid endpoint in nodes.conf") }
+        if ci == 0 || ai <= ci + 1 || ai + 1 >= ep.len() { return .Err("malformed endpoint in nodes.conf") }
+        let addr = try { std.bytes.to_str(ep[0..ci])?.clone() } catch { std.Malformed { .. } => return .Err("invalid host utf8 in nodes.conf") }
+        let port_u = cluster_parse_u64(ep[ci + 1..ai])?
+        let bport_u = cluster_parse_u64(ep[ai + 1..ep.len()])?
+        if port_u > 65535 || bport_u > 65535 { return .Err("port out of range in nodes.conf") }
+        let flags: u16 = 0u16
+        let ftok = toks[2]
+        let fp: u64 = 0
+        while fp < ftok.len() {
+            let fst = fp
+            while fp < ftok.len() && ftok[fp] != ',' { fp += 1 }
+            let fl = ftok[fst..fp]
+            if fp < ftok.len() { fp += 1 }
+            if std.bytes.eq(fl, "myself") { flags = flags | CF_MYSELF; found_myself = true }
+            else if std.bytes.eq(fl, "master") { flags = flags | CF_MASTER }
+            else if std.bytes.eq(fl, "slave") { flags = flags | CF_REPLICA }
+            else if std.bytes.eq(fl, "fail?") { flags = flags | CF_PFAIL }
+            else if std.bytes.eq(fl, "fail") { flags = flags | CF_FAIL }
+            else if std.bytes.eq(fl, "handshake") { flags = flags | CF_HANDSHAKE }
+            else if std.bytes.eq(fl, "noaddr") { flags = flags | CF_NOADDR }
+        }
+        let mid_raw = if std.bytes.eq(toks[3], "-") { [] } else {
+            if !cluster_is_hex_id(toks[3]) { return .Err("invalid master id in nodes.conf") }
+            toks[3].clone()
+        }
+        let psent = cluster_parse_u64(toks[4])?.to_i64()
+        let precv = cluster_parse_u64(toks[5])?.to_i64()
+        let cfgep = cluster_parse_u64(toks[6])?
+        let link_st: u8 = if std.bytes.eq(toks[7], "connected") { 0u8 } else if std.bytes.eq(toks[7], "disconnected") { 1u8 } else { return .Err("invalid link state in nodes.conf") }
+        for ti in 8..toks.len() {
+            let st_tok = toks[ti]
+            if st_tok.len() >= 2 && st_tok[0] == '[' && st_tok[st_tok.len() - 1] == ']' { continue }
+            let dash: Option<u64> = .None
+            for bi in 0..st_tok.len() { if st_tok[bi] == '-' { dash = .Some(bi); break } }
+            match dash {
+                .None => {
+                    let sl = cluster_parse_u64(st_tok)?
+                    if sl >= CLUSTER_SLOTS { return .Err("slot out of range in nodes.conf") }
+                    if slot_owner_ids[sl] is .Some(_) { return .Err("duplicate slot in nodes.conf") }
+                    slot_owner_ids[sl] = .Some(toks[0].clone())
+                },
+                .Some(di) => {
+                    let a = cluster_parse_u64(st_tok[0..di])?
+                    let b = cluster_parse_u64(st_tok[di + 1..st_tok.len()])?
+                    if a > b || b >= CLUSTER_SLOTS { return .Err("invalid slot range in nodes.conf") }
+                    for sl in a..(b + 1) {
+                        if slot_owner_ids[sl] is .Some(_) { return .Err("duplicate slot in nodes.conf") }
+                        slot_owner_ids[sl] = .Some(toks[0].clone())
+                    }
+                },
+            }
+        }
+        parsed_nodes.push(ClusterNode {
+            id: toks[0].clone(),
+            addr,
+            port: port_u.to_u16(),
+            bus_port: bport_u.to_u16(),
+            flags,
+            config_epoch: cfgep,
+            ping_sent_ms: psent,
+            pong_recv_ms: precv,
+            link_state: link_st,
+        })
+        master_ids.push(move mid_raw)
+    }
+    if !seen_vars || !found_myself || parsed_nodes.is_empty() {
+        return .Err("incomplete nodes.conf")
+    }
+    c.nodes = move parsed_nodes
+    c.owners = Vec.filled(CLUSTER_SLOTS, CLUSTER_NO_NODE)
+    c.migrating = Vec.filled(CLUSTER_SLOTS, CLUSTER_NO_NODE)
+    c.importing = Vec.filled(CLUSTER_SLOTS, CLUSTER_NO_NODE)
+    if c.slot_keys_written.len() != CLUSTER_SLOTS { c.slot_keys_written = Vec.filled(CLUSTER_SLOTS, 0u64) }
+    if c.slot_cpu_usec.len() != CLUSTER_SLOTS { c.slot_cpu_usec = Vec.filled(CLUSTER_SLOTS, 0u64) }
+    if c.slot_net_bytes.len() != CLUSTER_SLOTS { c.slot_net_bytes = Vec.filled(CLUSTER_SLOTS, 0u64) }
+    c.current_epoch = cur_epoch
+    c.last_vote_epoch = last_vote
+    for i in 0..c.nodes.len() {
+        if (c.nodes[i].flags & CF_MYSELF) != 0u16 {
+            c.myself = i.to_u16()
+            c.bus_port = c.nodes[i].bus_port
+        }
+        if !master_ids[i].is_empty() {
+            if cluster_find_node_by_id(c, master_ids[i]) is .Some(mi) {
+                c.nodes[i].master_idx = mi
+            }
+        }
+    }
+    for sl in 0..CLUSTER_SLOTS {
+        if slot_owner_ids[sl] is .Some(oid) {
+            if cluster_find_node_by_id(c, oid) is .Some(ni) {
+                c.owners[sl] = ni
+            }
+        }
+    }
+    cluster_recompute_state(mut c)
+    .Ok(())
+}
+
+priv fn cluster_save_config(mut c: ClusterState, seq: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if c.config_file.is_empty() { return }
+    let data = cluster_format_nodes_conf(c)
+    write_file_atomic(c.config_file, data, seq)?
+    c.saveconfig_pending = false
+}
+
+test "cluster CRC16 vectors, hash tags, quorum, elections, and nodes.conf round-trip" {
+    assert cluster_crc16("123456789") == 0x31c3u16
+    assert cluster_key_slot("foo") == 12182u16
+    assert cluster_key_slot("{user1000}.following") == cluster_key_slot("{user1000}.followers")
+    assert cluster_key_slot("{}") == cluster_crc16("{}") & 0x3fffu16
+    assert cluster_key_slot("a{b}c{d}") == cluster_key_slot("b")
+
+    let c = ClusterState { enabled: true, config_file: "test_nodes.conf" }
+    let id0: [u8] = "0000000000000000000000000000000000000001"
+    let id1: [u8] = "0000000000000000000000000000000000000002"
+    let id2: [u8] = "0000000000000000000000000000000000000003"
+    let id3: [u8] = "0000000000000000000000000000000000000004"
+    cluster_init_myself(mut c, id0, "127.0.0.1", 7000u16, 17000u16)
+    c.nodes.push(ClusterNode { id: id1.to_vec(), addr: "127.0.0.1", port: 7001u16, bus_port: 17001u16, flags: CF_MASTER })
+    c.nodes.push(ClusterNode { id: id2.to_vec(), addr: "127.0.0.1", port: 7002u16, bus_port: 17002u16, flags: CF_MASTER })
+    // Replica of node 1.
+    c.nodes.push(ClusterNode { id: id3.to_vec(), addr: "127.0.0.1", port: 7003u16, bus_port: 17003u16, flags: CF_REPLICA, master_idx: 1u16 })
+    for s in 0..5500 { c.owners[s] = 0u16 }
+    for s in 5500..11000 { c.owners[s] = 1u16 }
+    for s in 11000..16384 { c.owners[s] = 2u16 }
+    cluster_recompute_state(mut c)
+    assert c.state_ok
+    assert cluster_count_voting_masters(c) == 3
+    assert cluster_quorum(c) == 2
+
+    // Empty master must not affect quorum.
+    let id4: [u8] = "0000000000000000000000000000000000000005"
+    c.nodes.push(ClusterNode { id: id4.to_vec(), addr: "127.0.0.1", port: 7004u16, bus_port: 17004u16, flags: CF_MASTER })
+    assert cluster_count_voting_masters(c) == 3
+    assert !cluster_record_pfail_report(mut c, 1u16, 4u16)
+    assert !cluster_record_pfail_report(mut c, 1u16, 0u16)
+    assert cluster_record_pfail_report(mut c, 1u16, 2u16)
+    assert (c.nodes[1].flags & CF_FAIL) != 0u16
+
+    // Strictly monotonic lastVoteEpoch prevents double voting.
+    provide { std.sys.MemFs() } {
+        assert cluster_grant_vote(mut c, 3u16, 5)
+        assert !cluster_grant_vote(mut c, 3u16, 5)
+        assert !cluster_grant_vote(mut c, 3u16, 4)
+        assert cluster_grant_vote(mut c, 3u16, 6)
+    }
+
+    // nodes.conf round-trip and corrupt refusal.
+    let txt = cluster_format_nodes_conf(c).to_str()?.clone()
+    let c2 = ClusterState { enabled: true }
+    assert cluster_parse_nodes_conf(mut c2, txt) is .Ok(())
+    assert c2.current_epoch == c.current_epoch
+    assert c2.last_vote_epoch == 6
+    assert c2.owners[12000] == 2u16
+    assert cluster_parse_nodes_conf(mut c2, "corrupt truncated line") is .Err(_)
+
+    // Rollback epochs when cluster_save_config fails (invalid path under MemFs).
+    c.config_file = "missing_dir/nodes.conf"
+    let pv = c.last_vote_epoch
+    let pe = c.current_epoch
+    provide { std.sys.MemFs() } {
+        assert !cluster_grant_vote(mut c, 3u16, 9)
+    }
+    assert c.last_vote_epoch == pv
+    assert c.current_epoch == pe
+}

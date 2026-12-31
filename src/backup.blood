@@ -1,0 +1,332 @@
+namespace x2b
+
+// Online backup coordinator: writes a streaming base.rdb snapshot, records incremental
+// AOF delta bytes while active, and maintains atomic manifest.conf metadata files.
+// Disk I/O executes in backup_tick outside execute() so command handlers stay Fs-free.
+
+struct BackupEntry {
+    id: str,
+    dir: str,
+    state: str, // "running", "ready", "sealed", "aborted"
+    started_sec: i64 = 0,
+    sealed_sec: i64 = 0,
+    base_bytes: u64 = 0,
+    delta_bytes: u64 = 0,
+}
+
+struct BackupState {
+    active_id: str = "",
+    active_dir: str = "",
+    active_started_sec: i64 = 0,
+    active_base_bytes: u64 = 0,
+    active_delta_bytes: u64 = 0,
+    active_delta_pending: std.bytes.Bytes = std.bytes.Bytes.new(),
+    active_base_pending: bool = false,
+    active_base_done: bool = false,
+    active_seal_pending: bool = false,
+    active_abort_pending: bool = false,
+    cleanup_pending: bool = false,
+    last_error: str = "",
+    seq: u64 = 0,
+    entries: Vec<BackupEntry> = [],
+}
+
+priv fn backup_is_active(bk: BackupState) -> bool {
+    !bk.active_id.is_empty()
+}
+
+priv fn backup_root_dir(ctrl: ServerControl) -> str {
+    let sub = if ctrl.backup_dirname.is_empty() { "backups" } else { ctrl.backup_dirname }
+    rdb_join_path(ctrl.rdb_dir, sub)
+}
+
+priv fn backup_find_entry(bk: BackupState, id: str) -> Option<u64> {
+    for i in 0..bk.entries.len() {
+        if bk.entries[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn backup_manifest_text(e: BackupEntry) -> str {
+    "id=${e.id}\nstate=${e.state}\nstarted_sec=${e.started_sec}\nsealed_sec=${e.sealed_sec}\nbase_bytes=${e.base_bytes}\ndelta_bytes=${e.delta_bytes}\n"
+}
+
+priv fn backup_write_manifest(e: BackupEntry, seq: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = rdb_join_path(e.dir, "manifest.conf")
+    write_file_atomic(path, backup_manifest_text(e), seq)?
+}
+
+priv fn backup_capture_delta(mut bk: BackupState, data: [u8]) {
+    if !backup_is_active(bk) || data.is_empty() { return }
+    bk.active_delta_pending.push_bytes(data)
+}
+
+priv fn backup_flush_delta(mut bk: BackupState) needs { std.sys.Fs } {
+    if bk.active_dir.is_empty() || bk.active_delta_pending.is_empty() { return }
+    let dpath = rdb_join_path(bk.active_dir, "delta.aof")
+    let res: Result<(), std.sys.IoError> = try {
+        let fd = std.sys.Fs.open(dpath, .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, bk.active_delta_pending)?
+        std.sys.Fs.sync(fd, .Ordered)?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    match res {
+        .Ok(()) => {
+            bk.active_delta_bytes += bk.active_delta_pending.len()
+            bk.active_delta_pending.clear()
+            if backup_find_entry(bk, bk.active_id) is .Some(ei) {
+                bk.entries[ei].delta_bytes = bk.active_delta_bytes
+            }
+        },
+        .Err(err) => {
+            bk.last_error = err.kind.message()
+        },
+    }
+}
+
+@cold
+priv fn backup_remove_dir_files(dir: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove_tree(dir) ?? ()
+}
+
+@cold
+priv fn backup_cleanup_now(mut bk: BackupState, now_sec: i64, ttl_s: i64) -> u64 needs { std.sys.Fs } {
+    let removed: u64 = 0
+    let keep: Vec<BackupEntry> = []
+    for e in bk.entries {
+        let is_aborted = e.state == "aborted"
+        let is_expired_sealed = e.state == "sealed" && ttl_s > 0 && now_sec >= e.sealed_sec && now_sec - e.sealed_sec >= ttl_s
+        if is_aborted || is_expired_sealed {
+            backup_remove_dir_files(e.dir)
+            removed += 1
+        } else {
+            keep.push(BackupEntry {
+                id: e.id.clone(),
+                dir: e.dir.clone(),
+                state: e.state.clone(),
+                started_sec: e.started_sec,
+                sealed_sec: e.sealed_sec,
+                base_bytes: e.base_bytes,
+                delta_bytes: e.delta_bytes,
+            })
+        }
+    }
+    bk.entries = move keep
+    bk.cleanup_pending = false
+    removed
+}
+
+@cold
+priv fn backup_tick(
+    mut ctrl: ServerControl,
+    store: Store,
+    mut aof: Aof,
+    now_ms: i64,
+    wall_offset_ms: i64,
+) needs { std.sys.Fs } {
+    let wall_now_ms = now_ms + wall_offset_ms
+    let now_sec = wall_now_ms / 1000
+    if !aof.backup_delta.is_empty() {
+        backup_capture_delta(mut ctrl.backup, aof.backup_delta)
+        aof.backup_delta.clear()
+    }
+    if ctrl.backup.active_abort_pending {
+        ctrl.backup.active_abort_pending = false
+        let old_dir = ctrl.backup.active_dir.clone()
+        let old_id = ctrl.backup.active_id.clone()
+        if !old_dir.is_empty() { backup_remove_dir_files(old_dir) }
+        if backup_find_entry(ctrl.backup, old_id) is .Some(ei) {
+            ctrl.backup.entries[ei].state = "aborted"
+        }
+        ctrl.backup.active_id = ""
+        ctrl.backup.active_dir = ""
+        ctrl.backup.active_base_pending = false
+        ctrl.backup.active_base_done = false
+        ctrl.backup.active_seal_pending = false
+        ctrl.backup.active_delta_pending.clear()
+        aof.backup_active = false
+        aof.backup_delta.clear()
+        return
+    }
+    if ctrl.backup.active_base_pending && !ctrl.backup.active_dir.is_empty() {
+        ctrl.backup.active_base_pending = false
+        if std.sys.Fs.exists(ctrl.backup.active_dir) ?? true {
+            ctrl.backup.last_error = "backup directory already exists"
+            ctrl.backup.entries.truncate(ctrl.backup.entries.len() - 1)
+            ctrl.backup.active_id = ""
+            ctrl.backup.active_dir = ""
+            return
+        }
+        aof.backup_active = true
+        if aof.current_db != 0u8 { encode_select(mut ctrl.backup.active_delta_pending, aof.current_db) }
+        std.sys.Fs.make_dir_all(ctrl.backup.active_dir) ?? ()
+        let base_path = rdb_join_path(ctrl.backup.active_dir, "base.rdb")
+        ctrl.file_op_seq += 1
+        let save_seq = ctrl.file_op_seq
+        let save_res: Result<u64, RdbError> = try {
+            rdb_save_file_stream(base_path, store, ctrl.extra_dbs, ctrl.scripts.libs, now_ms, wall_now_ms, save_seq)?
+            let sz = try { std.sys.Fs.stat(base_path)?.len } catch { std.sys.IoError { .. } => 0 }
+            .Ok(sz)
+        } catch {
+            e => .Err(e),
+        }
+        match save_res {
+            .Ok(written) => {
+                ctrl.backup.active_base_bytes = written
+                ctrl.backup.active_base_done = true
+                ctrl.backup.last_error = ""
+                if backup_find_entry(ctrl.backup, ctrl.backup.active_id) is .Some(ei) {
+                    ctrl.backup.entries[ei].base_bytes = written
+                    ctrl.backup.entries[ei].state = "ready"
+                    ctrl.file_op_seq += 1
+                    try { backup_write_manifest(ctrl.backup.entries[ei], ctrl.file_op_seq)? } catch {
+                        err => { ctrl.backup.last_error = err.kind.message() },
+                    }
+                }
+            },
+            .Err(RdbError { message }) => {
+                ctrl.backup.last_error = message
+                if backup_find_entry(ctrl.backup, ctrl.backup.active_id) is .Some(ei) {
+                    ctrl.backup.entries[ei].state = "aborted"
+                }
+                ctrl.backup.active_id = ""
+                ctrl.backup.active_dir = ""
+                ctrl.backup.active_delta_pending.clear()
+                aof.backup_active = false
+                aof.backup_delta.clear()
+                return
+            },
+        }
+    }
+    if backup_is_active(ctrl.backup) && !ctrl.backup.active_delta_pending.is_empty() && ctrl.backup.last_error.is_empty() {
+        backup_flush_delta(mut ctrl.backup)
+    }
+    if ctrl.backup.active_seal_pending && backup_is_active(ctrl.backup) {
+        ctrl.backup.active_seal_pending = false
+        if !ctrl.backup.last_error.is_empty() { return }
+        if backup_find_entry(ctrl.backup, ctrl.backup.active_id) is .Some(ei) {
+            ctrl.backup.entries[ei].state = "sealed"
+            ctrl.backup.entries[ei].sealed_sec = now_sec
+            ctrl.backup.entries[ei].base_bytes = ctrl.backup.active_base_bytes
+            ctrl.backup.entries[ei].delta_bytes = ctrl.backup.active_delta_bytes
+            ctrl.file_op_seq += 1
+            try { backup_write_manifest(ctrl.backup.entries[ei], ctrl.file_op_seq)? } catch {
+                err => {
+                    ctrl.backup.entries[ei].state = "ready"
+                    ctrl.backup.entries[ei].sealed_sec = 0
+                    ctrl.backup.last_error = err.kind.message()
+                    return
+                },
+            }
+        }
+        ctrl.backup.active_id = ""
+        ctrl.backup.active_dir = ""
+        ctrl.backup.active_base_done = false
+        aof.backup_active = false
+    }
+    if ctrl.backup.cleanup_pending || (ctrl.backup_sealed_ttl_s > 0 && !ctrl.backup.entries.is_empty()) {
+        let _ = backup_cleanup_now(mut ctrl.backup, now_sec, ctrl.backup_sealed_ttl_s)
+    }
+}
+
+@cold
+priv fn exec_backup_cmd(
+    session: Session,
+    mut ctrl: ServerControl,
+    bytes: [u8],
+    spans: [Span],
+    now_ms: i64,
+    wall_offset_ms: i64,
+    mut out: std.bytes.Bytes,
+) fails { SyntaxError } {
+    let count = spans.len()
+    if count < 2 { return wrong_arity(mut out, "backup") }
+    let sub = arg(bytes, spans, 1)
+    let now_sec = (now_ms + wall_offset_ms) / 1000
+    if eq_letters(sub, "start") {
+        if count != 2 { return wrong_arity(mut out, "backup|start") }
+        if backup_is_active(ctrl.backup) {
+            out.push_str("-ERR Backup already in progress\r\n")
+            return
+        }
+        ctrl.backup.seq += 1
+        let id = "bk-${now_sec}-${ctrl.backup.seq}"
+        let dir = rdb_join_path(backup_root_dir(ctrl), id)
+        ctrl.backup.active_id = id.clone()
+        ctrl.backup.active_dir = dir.clone()
+        ctrl.backup.active_started_sec = now_sec
+        ctrl.backup.active_base_bytes = 0
+        ctrl.backup.active_delta_bytes = 0
+        ctrl.backup.active_delta_pending.clear()
+        ctrl.backup.active_base_pending = true
+        ctrl.backup.active_base_done = false
+        ctrl.backup.active_seal_pending = false
+        ctrl.backup.active_abort_pending = false
+        ctrl.backup.last_error = ""
+        ctrl.backup.entries.push(BackupEntry { id: id.clone(), dir, state: "running", started_sec: now_sec })
+        bulk(mut out, id)
+    } else if eq_letters(sub, "status") {
+        if count != 2 { return wrong_arity(mut out, "backup|status") }
+        let st = if !backup_is_active(ctrl.backup) {
+            if ctrl.backup.last_error.is_empty() { "idle" } else { "error" }
+        } else if ctrl.backup.active_base_done {
+            "ready"
+        } else {
+            "running"
+        }
+        write_map_header(mut out, 5, session.proto)
+        bulk(mut out, "state")
+        bulk(mut out, st)
+        bulk(mut out, "id")
+        bulk(mut out, ctrl.backup.active_id)
+        bulk(mut out, "base-bytes")
+        number(mut out, ctrl.backup.active_base_bytes.to_i64())
+        bulk(mut out, "delta-bytes")
+        number(mut out, ctrl.backup.active_delta_bytes.to_i64())
+        bulk(mut out, "last-error")
+        bulk(mut out, ctrl.backup.last_error)
+    } else if eq_letters(sub, "seal") {
+        if count != 2 { return wrong_arity(mut out, "backup|seal") }
+        if !backup_is_active(ctrl.backup) {
+            out.push_str("-ERR No backup in progress\r\n")
+            return
+        }
+        if !ctrl.backup.last_error.is_empty() {
+            out.push_str("-ERR backup failed, abort and restart\r\n")
+            return
+        }
+        ctrl.backup.active_seal_pending = true
+        out.push_str("+OK\r\n")
+    } else if eq_letters(sub, "abort") {
+        if count != 2 { return wrong_arity(mut out, "backup|abort") }
+        if !backup_is_active(ctrl.backup) {
+            out.push_str("-ERR No backup in progress\r\n")
+            return
+        }
+        ctrl.backup.active_abort_pending = true
+        out.push_str("+OK\r\n")
+    } else if eq_letters(sub, "list") {
+        if count != 2 { return wrong_arity(mut out, "backup|list") }
+        let out_start = out.len()
+        out.push_str("*${ctrl.backup.entries.len()}\r\n")
+        for e in ctrl.backup.entries {
+            write_map_header(mut out, 6, session.proto)
+            bulk(mut out, "id"); bulk(mut out, e.id)
+            bulk(mut out, "state"); bulk(mut out, e.state)
+            bulk(mut out, "started-sec"); number(mut out, e.started_sec)
+            bulk(mut out, "sealed-sec"); number(mut out, e.sealed_sec)
+            bulk(mut out, "base-bytes"); number(mut out, e.base_bytes.to_i64())
+            bulk(mut out, "delta-bytes"); number(mut out, e.delta_bytes.to_i64())
+            if check_reply_limit(mut out, out_start, ctrl.limits.reply_limit) { return }
+        }
+    } else if eq_letters(sub, "cleanup") {
+        if count != 2 { return wrong_arity(mut out, "backup|cleanup") }
+        ctrl.backup.cleanup_pending = true
+        out.push_str("+OK\r\n")
+    } else {
+        fail SyntaxError {}
+    }
+}

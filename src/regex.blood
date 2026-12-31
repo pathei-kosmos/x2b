@@ -1,0 +1,492 @@
+namespace x2b
+
+// Linear-time Thompson NFA regex engine (ReDoS-immune, bounded states and steps).
+const REGEX_MAX_STATES: u64 = 512
+const REGEX_MAX_STEPS: u64 = 200000
+const REGEX_MAX_REPEAT: u64 = 64
+
+@derive(Copy)
+enum ReOp {
+    Lit { ch: u8 }
+    Any
+    AnchorStart
+    AnchorEnd
+    Class { cls: u16 }
+    Split { out1: u16, out2: u16 }
+    Match
+}
+
+@derive(Copy)
+struct ReClass {
+    negated: bool = false
+    bits: [u64; 4] = [0u64; 4]
+}
+
+struct CompiledRegex {
+    states: Vec<ReOp> = []
+    out_targets: Vec<u16> = []
+    classes: Vec<ReClass> = []
+    start: u16 = 0u16
+    nocase: bool = false
+}
+
+priv fn re_fold_ascii(b: u8, nocase: bool) -> u8 {
+    if nocase && b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn re_class_set(mut c: ReClass, b: u8) {
+    let idx = (b >> 6).to_u64()
+    c.bits[idx] = c.bits[idx] | (1u64 << (b & 63u8).to_u64())
+}
+
+priv fn re_class_match(c: ReClass, ch: u8, nocase: bool) -> bool {
+    let f = re_fold_ascii(ch, nocase)
+    let hit = (c.bits[(f >> 6).to_u64()] & (1u64 << (f & 63u8).to_u64())) != 0u64
+    if !hit && nocase && ch >= 'A' && ch <= 'Z' {
+        hit = (c.bits[(ch >> 6).to_u64()] & (1u64 << (ch & 63u8).to_u64())) != 0u64
+    }
+    if c.negated { !hit } else { hit }
+}
+
+priv fn re_hex_digit(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10u8) }
+    else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10u8) }
+    else { .None }
+}
+
+priv fn re_add_builtin_class(mut c: ReClass, kind: u8) {
+    if kind == 'd' {
+        for b in '0'..('9' + 1u8) { re_class_set(mut c, b) }
+    } else if kind == 'D' {
+        c.negated = true
+        for b in '0'..('9' + 1u8) { re_class_set(mut c, b) }
+    } else if kind == 'w' {
+        for b in '0'..('9' + 1u8) { re_class_set(mut c, b) }
+        for b in 'a'..('z' + 1u8) { re_class_set(mut c, b) }
+        for b in 'A'..('Z' + 1u8) { re_class_set(mut c, b) }
+        re_class_set(mut c, '_')
+    } else if kind == 'W' {
+        c.negated = true
+        for b in '0'..('9' + 1u8) { re_class_set(mut c, b) }
+        for b in 'a'..('z' + 1u8) { re_class_set(mut c, b) }
+        for b in 'A'..('Z' + 1u8) { re_class_set(mut c, b) }
+        re_class_set(mut c, '_')
+    } else if kind == 's' {
+        re_class_set(mut c, ' '); re_class_set(mut c, '\t'); re_class_set(mut c, '\n'); re_class_set(mut c, '\r')
+    } else if kind == 'S' {
+        c.negated = true
+        re_class_set(mut c, ' '); re_class_set(mut c, '\t'); re_class_set(mut c, '\n'); re_class_set(mut c, '\r')
+    }
+}
+
+struct ReFrag {
+    start: u16
+    outs: Vec<u16>
+}
+
+priv fn re_emit(mut r: CompiledRegex, op: ReOp) -> Option<u16> {
+    if r.states.len() >= REGEX_MAX_STATES { return .None }
+    let id = r.states.len().to_u16()
+    r.states.push(op)
+    r.out_targets.push(0xffffu16)
+    .Some(id)
+}
+
+priv fn re_patch(mut r: CompiledRegex, outs: [u16], target: u16) {
+    for p in outs {
+        let idx = (p & 0x7fffu16).to_u64()
+        let is_s2 = (p & 0x8000u16) != 0u16
+        if is_s2 {
+            match r.states[idx] {
+                .Split { out1, out2: _ } => r.states[idx] = .Split { out1, out2: target },
+                _ => (),
+            }
+        } else {
+            match r.states[idx] {
+                .Split { out1: _, out2 } => r.states[idx] = .Split { out1: target, out2 },
+                _ => r.out_targets[idx] = target,
+            }
+        }
+    }
+}
+
+// Parse a slice of pattern bytes into an NFA fragment by recursive descent.
+priv fn re_parse_alt(pat: [u8], mut pos: u64, mut r: CompiledRegex, depth: u64) -> Option<ReFrag> {
+    if depth > 32 { return .None }
+    let left = re_parse_concat(pat, mut pos, mut r, depth + 1)?
+    while pos < pat.len() && pat[pos] == '|' {
+        pos += 1
+        let right = re_parse_concat(pat, mut pos, mut r, depth + 1)?
+        let sp = re_emit(mut r, .Split { out1: left.start, out2: right.start })?
+        let outs = left.outs
+        for o in right.outs { outs.push(o) }
+        left = ReFrag { start: sp, outs }
+    }
+    .Some(left)
+}
+
+priv fn re_parse_concat(pat: [u8], mut pos: u64, mut r: CompiledRegex, depth: u64) -> Option<ReFrag> {
+    let cur_opt: Option<ReFrag> = .None
+    while pos < pat.len() && pat[pos] != '|' && pat[pos] != ')' {
+        let f = re_parse_quant(pat, mut pos, mut r, depth)?
+        match cur_opt {
+            .None => cur_opt = .Some(f),
+            .Some(prev) => {
+                re_patch(mut r, prev.outs, f.start)
+                cur_opt = .Some(ReFrag { start: prev.start, outs: f.outs })
+            },
+        }
+    }
+    match cur_opt {
+        .Some(f) => .Some(f),
+        .None => {
+            // Empty branch matches epsilon via a Split patched directly to next.
+            let sp = re_emit(mut r, .Split { out1: 0xffffu16, out2: 0xffffu16 })?
+            .Some(ReFrag { start: sp, outs: [sp] })
+        },
+    }
+}
+
+priv fn re_parse_uint(pat: [u8], mut pos: u64) -> Option<u64> {
+    let start = pos
+    let v: u64 = 0
+    while pos < pat.len() && pat[pos] >= '0' && pat[pos] <= '9' {
+        v = v * 10 + (pat[pos] - '0').to_u64()
+        if v > REGEX_MAX_REPEAT { return .None }
+        pos += 1
+    }
+    if pos == start { .None } else { .Some(v) }
+}
+
+priv fn re_parse_quant(pat: [u8], mut pos: u64, mut r: CompiledRegex, depth: u64) -> Option<ReFrag> {
+    let atom_start = pos
+    let frag = re_parse_atom(pat, mut pos, mut r, depth)?
+    let atom_end = pos
+    if pos >= pat.len() { return .Some(frag) }
+    let q = pat[pos]
+    if q == '?' {
+        pos += 1
+        let sp = re_emit(mut r, .Split { out1: frag.start, out2: 0xffffu16 })?
+        let outs = frag.outs
+        outs.push(sp | 0x8000u16)
+        .Some(ReFrag { start: sp, outs })
+    } else if q == '*' {
+        pos += 1
+        let sp = re_emit(mut r, .Split { out1: frag.start, out2: 0xffffu16 })?
+        re_patch(mut r, frag.outs, sp)
+        .Some(ReFrag { start: sp, outs: [sp | 0x8000u16] })
+    } else if q == '+' {
+        pos += 1
+        let sp = re_emit(mut r, .Split { out1: frag.start, out2: 0xffffu16 })?
+        re_patch(mut r, frag.outs, sp)
+        .Some(ReFrag { start: frag.start, outs: [sp | 0x8000u16] })
+    } else if q == '{' {
+        let save = pos
+        pos += 1
+        let min_opt = re_parse_uint(pat, mut pos)
+        if min_opt is .None { pos = save; return .Some(frag) }
+        let .Some(min_r) = min_opt else { return .None }
+        let has_max = false
+        let max_r = min_r
+        if pos < pat.len() && pat[pos] == ',' {
+            pos += 1
+            if pos < pat.len() && pat[pos] == '}' {
+                has_max = false
+            } else {
+                let mx = re_parse_uint(pat, mut pos)?
+                if mx < min_r { return .None }
+                max_r = mx
+                has_max = true
+            }
+        } else {
+            has_max = true
+        }
+        if pos >= pat.len() || pat[pos] != '}' { pos = save; return .Some(frag) }
+        pos += 1
+        // Build min_r required copies and either optional copies or a trailing star.
+        let acc_opt: Option<ReFrag> = .None
+        if min_r > 0 {
+            acc_opt = .Some(ReFrag { start: frag.start, outs: frag.outs.clone() })
+            for _ in 1..min_r {
+                let cp_pos = atom_start
+                let cp = re_parse_atom(pat[0..atom_end], mut cp_pos, mut r, depth)?
+                match acc_opt {
+                    .Some(prev) => {
+                        re_patch(mut r, prev.outs, cp.start)
+                        acc_opt = .Some(ReFrag { start: prev.start, outs: cp.outs })
+                    },
+                    .None => acc_opt = .Some(cp),
+                }
+            }
+        }
+        if !has_max {
+            let cp_pos = atom_start
+            let cp = if min_r == 0 { frag } else { re_parse_atom(pat[0..atom_end], mut cp_pos, mut r, depth)? }
+            let sp = re_emit(mut r, .Split { out1: cp.start, out2: 0xffffu16 })?
+            re_patch(mut r, cp.outs, sp)
+            let star = ReFrag { start: sp, outs: [sp | 0x8000u16] }
+            match acc_opt {
+                .Some(prev) => {
+                    re_patch(mut r, prev.outs, star.start)
+                    acc_opt = .Some(ReFrag { start: prev.start, outs: star.outs })
+                },
+                .None => acc_opt = .Some(star),
+            }
+        } else if max_r > min_r {
+            let extra = max_r - min_r
+            for k in 0..extra {
+                let cp_pos = atom_start
+                let cp = if min_r == 0 && k == 0 { ReFrag { start: frag.start, outs: frag.outs.clone() } } else { re_parse_atom(pat[0..atom_end], mut cp_pos, mut r, depth)? }
+                let sp = re_emit(mut r, .Split { out1: cp.start, out2: 0xffffu16 })?
+                let outs = cp.outs
+                outs.push(sp | 0x8000u16)
+                let opt_f = ReFrag { start: sp, outs }
+                match acc_opt {
+                    .Some(prev) => {
+                        re_patch(mut r, prev.outs, opt_f.start)
+                        acc_opt = .Some(ReFrag { start: prev.start, outs: opt_f.outs })
+                    },
+                    .None => acc_opt = .Some(opt_f),
+                }
+            }
+        }
+        match acc_opt {
+            .Some(res) => .Some(res),
+            .None => {
+                // {0} matches empty string.
+                let sp = re_emit(mut r, .Split { out1: 0xffffu16, out2: 0xffffu16 })?
+                .Some(ReFrag { start: sp, outs: [sp] })
+            },
+        }
+    } else {
+        .Some(frag)
+    }
+}
+
+priv fn re_parse_escape_byte(pat: [u8], mut pos: u64) -> Option<u8> {
+    if pos >= pat.len() { return .None }
+    let e = pat[pos]
+    pos += 1
+    if e == 'n' { .Some('\n') }
+    else if e == 'r' { .Some('\r') }
+    else if e == 't' { .Some('\t') }
+    else if e == 'x' {
+        if pos + 2 > pat.len() { return .None }
+        let hi = re_hex_digit(pat[pos])?
+        let lo = re_hex_digit(pat[pos + 1])?
+        pos += 2
+        .Some((hi << 4) | lo)
+    } else {
+        .Some(e)
+    }
+}
+
+priv fn re_parse_class(pat: [u8], mut pos: u64, mut r: CompiledRegex) -> Option<ReFrag> {
+    if r.classes.len() >= 128 { return .None }
+    let c = ReClass {}
+    if pos < pat.len() && pat[pos] == '^' {
+        c.negated = true
+        pos += 1
+    }
+    let first = true
+    while pos < pat.len() && (first || pat[pos] != ']') {
+        first = false
+        let lo: u8 = 0u8
+        if pat[pos] == '\\' {
+            pos += 1
+            if pos >= pat.len() { return .None }
+            let e = pat[pos]
+            if e == 'd' || e == 'w' || e == 's' {
+                let tmp = ReClass {}
+                re_add_builtin_class(mut tmp, e)
+                for w in 0..4 { c.bits[w] = c.bits[w] | tmp.bits[w] }
+                pos += 1
+                continue
+            }
+            lo = re_parse_escape_byte(pat, mut pos)?
+        } else {
+            lo = pat[pos]
+            pos += 1
+        }
+        if pos + 1 < pat.len() && pat[pos] == '-' && pat[pos + 1] != ']' {
+            pos += 1
+            let hi: u8 = if pat[pos] == '\\' {
+                pos += 1
+                re_parse_escape_byte(pat, mut pos)?
+            } else {
+                let ch = pat[pos]
+                pos += 1
+                ch
+            }
+            if hi < lo { return .None }
+            let b = lo.to_u64()
+            let hi_u = hi.to_u64()
+            while b <= hi_u {
+                re_class_set(mut c, re_fold_ascii(b.to_u8(), r.nocase))
+                b += 1
+            }
+        } else {
+            re_class_set(mut c, re_fold_ascii(lo, r.nocase))
+        }
+    }
+    if pos >= pat.len() || pat[pos] != ']' { return .None }
+    pos += 1
+    let cid = r.classes.len().to_u16()
+    r.classes.push(c)
+    let st = re_emit(mut r, .Class { cls: cid })?
+    .Some(ReFrag { start: st, outs: [st] })
+}
+
+priv fn re_parse_atom(pat: [u8], mut pos: u64, mut r: CompiledRegex, depth: u64) -> Option<ReFrag> {
+    if pos >= pat.len() { return .None }
+    let ch = pat[pos]
+    if ch == '(' {
+        pos += 1
+        let inner = re_parse_alt(pat, mut pos, mut r, depth + 1)?
+        if pos >= pat.len() || pat[pos] != ')' { return .None }
+        pos += 1
+        .Some(inner)
+    } else if ch == '[' {
+        pos += 1
+        re_parse_class(pat, mut pos, mut r)
+    } else if ch == '.' {
+        pos += 1
+        let st = re_emit(mut r, .Any)?
+        .Some(ReFrag { start: st, outs: [st] })
+    } else if ch == '^' {
+        pos += 1
+        let st = re_emit(mut r, .AnchorStart)?
+        .Some(ReFrag { start: st, outs: [st] })
+    } else if ch == '$' {
+        pos += 1
+        let st = re_emit(mut r, .AnchorEnd)?
+        .Some(ReFrag { start: st, outs: [st] })
+    } else if ch == '\\' {
+        pos += 1
+        if pos >= pat.len() { return .None }
+        let e = pat[pos]
+        if e == 'd' || e == 'D' || e == 'w' || e == 'W' || e == 's' || e == 'S' {
+            pos += 1
+            if r.classes.len() >= 128 { return .None }
+            let c = ReClass {}
+            re_add_builtin_class(mut c, e)
+            let cid = r.classes.len().to_u16()
+            r.classes.push(c)
+            let st = re_emit(mut r, .Class { cls: cid })?
+            .Some(ReFrag { start: st, outs: [st] })
+        } else {
+            let b = re_parse_escape_byte(pat, mut pos)?
+            let st = re_emit(mut r, .Lit { ch: re_fold_ascii(b, r.nocase) })?
+            .Some(ReFrag { start: st, outs: [st] })
+        }
+    } else if ch == '*' || ch == '+' || ch == '?' || ch == ')' || ch == '|' {
+        .None
+    } else {
+        pos += 1
+        let st = re_emit(mut r, .Lit { ch: re_fold_ascii(ch, r.nocase) })?
+        .Some(ReFrag { start: st, outs: [st] })
+    }
+}
+
+priv fn regex_compile(pat: [u8], nocase: bool) -> Option<CompiledRegex> {
+    let r = CompiledRegex { nocase }
+    let pos: u64 = 0
+    let frag = re_parse_alt(pat, mut pos, mut r, 0)?
+    if pos != pat.len() { return .None }
+    let m = re_emit(mut r, .Match)?
+    re_patch(mut r, frag.outs, m)
+    r.start = frag.start
+    .Some(r)
+}
+
+priv fn re_add_state(r: CompiledRegex, mut list: Vec<u16>, mut seen: Vec<u32>, gen: u32, sid: u16, pos: u64, input_len: u64, mut stack: Vec<u16>, mut steps: u64) -> bool {
+    stack.clear()
+    stack.push(sid)
+    while !stack.is_empty() {
+        let cur = stack.pop() ?? 0u16
+        if steps >= REGEX_MAX_STEPS { return false }
+        steps += 1
+        let idx = cur.to_u64()
+        if idx >= r.states.len() || seen[idx] == gen { continue }
+        seen[idx] = gen
+        match r.states[idx] {
+            .Split { out1, out2 } => {
+                if out1 != 0xffffu16 { stack.push(out1) }
+                if out2 != 0xffffu16 { stack.push(out2) }
+            },
+            .AnchorStart => {
+                if pos == 0 {
+                    let nxt = r.out_targets[idx]
+                    if nxt != 0xffffu16 { stack.push(nxt) }
+                }
+            },
+            .AnchorEnd => {
+                if pos == input_len {
+                    let nxt = r.out_targets[idx]
+                    if nxt != 0xffffu16 { stack.push(nxt) }
+                }
+            },
+            _ => list.push(cur),
+        }
+    }
+    true
+}
+
+priv fn regex_search(r: CompiledRegex, input: [u8]) -> Option<bool> {
+    let stack: Vec<u16> = []
+    let nstates = r.states.len()
+    let seen: Vec<u32> = Vec.filled(nstates, 0u32)
+    let cur: Vec<u16> = []
+    let nxt: Vec<u16> = []
+    let gen: u32 = 1u32
+    let steps: u64 = 0
+    let n = input.len()
+    for pos in 0..(n + 1) {
+        if !re_add_state(r, mut cur, mut seen, gen, r.start, pos, n, mut stack, mut steps) { return .None }
+        for sid in cur {
+            if r.states[sid.to_u64()] is .Match { return .Some(true) }
+        }
+        if pos == n { break }
+        let ch = input[pos]
+        let ch_f = re_fold_ascii(ch, r.nocase)
+        nxt.clear()
+        let next_gen = gen + 1u32
+        for sid in cur {
+            let idx = sid.to_u64()
+            let hit = match r.states[idx] {
+                .Lit { ch: want } => ch_f == want,
+                .Any => ch != '\n',
+                .Class { cls } => re_class_match(r.classes[cls.to_u64()], ch, r.nocase),
+                _ => false,
+            }
+            if hit {
+                let to = r.out_targets[idx]
+                if to != 0xffffu16 {
+                    if !re_add_state(r, mut nxt, mut seen, next_gen, to, pos + 1, n, mut stack, mut steps) { return .None }
+                }
+            }
+        }
+        gen = next_gen
+        let tmp = std.mem.replace(mut cur, nxt)
+        nxt = tmp
+        nxt.clear()
+    }
+    .Some(false)
+}
+
+test "regex compiles, matches features, and avoids ReDoS" {
+    let .Some(r1) = regex_compile("^foo[0-9]{2,3}(bar|baz)+$", false) else { assert false; return }
+    assert regex_search(r1, "foo12barbaz") is .Some(true)
+    assert regex_search(r1, "foo1bar") is .Some(false)
+    assert regex_search(r1, "foo1234bar") is .Some(false)
+
+    let .Some(r2) = regex_compile("\\d+\\s+\\x41", true) else { assert false; return }
+    assert regex_search(r2, "x 99 a y") is .Some(true)
+    assert regex_search(r2, "no digits") is .Some(false)
+
+    // Classic catastrophic backtracking pattern completes in linear time.
+    let .Some(r3) = regex_compile("^(a+)+b$", false) else { assert false; return }
+    let evil: Vec<u8> = Vec.filled(60, 'a')
+    assert regex_search(r3, evil) is .Some(false)
+}

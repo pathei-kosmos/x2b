@@ -1,6 +1,6 @@
 Package {
     name: "x2b"
-    version: "0.8.0"
+    version: "0.9.0"
     entry: "x2b.main"
     toolchain: "0.0.28"
     deps: [Dep { name: "tls", source: .Blood, caps: [.Fs] }]

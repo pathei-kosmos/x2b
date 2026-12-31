@@ -6,6 +6,7 @@ priv enum BlockKind {
     ListMPop { left: bool, count: u64 },
     ZSetPop { max: bool },
     ZSetMPop { max: bool, count: u64 },
+    ZSetMove { dst: Vec<u8>, max: bool },
     StreamRead { ids: Vec<StreamId>, count: u64 },
     StreamReadGroup { group: Vec<u8>, consumer: Vec<u8>, ids: Vec<StreamId>, count: u64, noack: bool },
 }
@@ -25,6 +26,9 @@ struct BlockRegistry {
     by_key: Map<u64, Vec<u64>> = Map.new(),
     min_deadline_ms: i64 = 0,
     unblocked_ids: Vec<u64> = [],
+    wake_replies: Vec<RawPush> = [],
+    pending_wake_keys: Vec<Vec<u8>> = [],
+    pending_wake_dbs: Vec<u8> = [],
 }
 
 @inline
@@ -157,7 +161,7 @@ priv fn block_expire_timeouts(mut reg: BlockRegistry, mut pubsub: PubSub, now_ms
         if w.deadline_ms > 0 && now_ms >= w.deadline_ms {
             expired_ids.push(w.client_id)
             expired_protos.push(w.proto)
-            expired_is_move.push(w.kind is .ListMove { .. })
+            expired_is_move.push(w.kind is .ListMove { .. } || w.kind is .ZSetMove { .. })
         }
     }
     for i in 0..expired_ids.len() {
@@ -168,7 +172,7 @@ priv fn block_expire_timeouts(mut reg: BlockRegistry, mut pubsub: PubSub, now_ms
         } else {
             write_block_null(mut buf, expired_protos[i])
         }
-        pubsub.raw_pushes.push(RawPush { target: cid, payload: buf.view_of().to_vec() })
+        reg.wake_replies.push(RawPush { target: cid, payload: buf.view_of().to_vec() })
         reg.unblocked_ids.push(cid)
         block_remove_client(mut reg, cid)
     }
@@ -271,8 +275,60 @@ priv fn block_clone_kind(k: BlockKind) -> BlockKind {
         .ListMPop { left, count } => .ListMPop { left, count },
         .ZSetPop { max } => .ZSetPop { max },
         .ZSetMPop { max, count } => .ZSetMPop { max, count },
+        .ZSetMove { dst, max } => .ZSetMove { dst: dst.clone(), max },
         .StreamRead { ids, count } => .StreamRead { ids: ids.clone(), count },
         .StreamReadGroup { group, consumer, ids, count, noack } => .StreamReadGroup { group: group.clone(), consumer: consumer.clone(), ids: ids.clone(), count, noack },
+    }
+}
+
+@cold
+priv fn drain_pending_wakes(
+    mut store: Store,
+    mut aof: Aof,
+    mut pubsub: PubSub,
+    mut ctrl: ServerControl,
+    now_ms: i64,
+) {
+    if ctrl.blocked.pending_wake_keys.is_empty() { return }
+    let keys = std.mem.replace(mut ctrl.blocked.pending_wake_keys, [])
+    let dbs = std.mem.replace(mut ctrl.blocked.pending_wake_dbs, [])
+    if ctrl.blocked.waiters.is_empty() { return }
+    for i in 0..keys.len() {
+        let db = if i < dbs.len() { dbs[i] } else { 0u8 }
+        if db == 0u8 {
+            block_try_wake_key(mut store, mut aof, mut pubsub, mut ctrl.blocked, db, keys[i], now_ms, ctrl.limits)
+        } else {
+            let slot = (db - 1u8).to_u64()
+            if slot < ctrl.extra_dbs.len() {
+                block_try_wake_key(mut ctrl.extra_dbs[slot], mut aof, mut pubsub, mut ctrl.blocked, db, keys[i], now_ms, ctrl.limits)
+            }
+        }
+    }
+}
+
+@cold
+priv fn drain_deferred_wakes(
+    mut store: Store,
+    mut aof: Aof,
+    mut pubsub: PubSub,
+    mut ctrl: ServerControl,
+    active_db: u8,
+    now_ms: i64,
+) {
+    if ctrl.deferred_wake_keys.is_empty() { return }
+    let keys = std.mem.replace(mut ctrl.deferred_wake_keys, [])
+    let dbs = std.mem.replace(mut ctrl.deferred_wake_dbs, [])
+    if ctrl.blocked.waiters.is_empty() { return }
+    for i in 0..keys.len() {
+        let db = if i < dbs.len() { dbs[i] } else { active_db }
+        if db == active_db {
+            block_try_wake_key(mut store, mut aof, mut pubsub, mut ctrl.blocked, db, keys[i], now_ms, ctrl.limits)
+        } else {
+            let slot = db_slot_index(active_db, db)
+            if slot < ctrl.extra_dbs.len() {
+                block_try_wake_key(mut ctrl.extra_dbs[slot], mut aof, mut pubsub, mut ctrl.blocked, db, keys[i], now_ms, ctrl.limits)
+            }
+        }
     }
 }
 
@@ -296,7 +352,7 @@ priv fn block_wake_after_cmd(
                 block_try_wake_key(mut store, mut aof, mut pubsub, mut ctrl.blocked, cur_db, arg(bytes, spans, 1), now_ms, ctrl.limits)
             }
         },
-        .Lmove | .BlMove | .Rename | .RenameNx | .Copy => {
+        .Lmove | .LmoveM | .BlMove | .Zmove | .ZmoveMember | .Bzmove | .Rename | .RenameNx | .Copy => {
             if count >= 3 {
                 block_try_wake_key(mut store, mut aof, mut pubsub, mut ctrl.blocked, cur_db, arg(bytes, spans, 2), now_ms, ctrl.limits)
             }
@@ -402,7 +458,7 @@ priv fn block_try_wake_key(
                     if overflowed {
                         let resp = std.bytes.Bytes.new()
                         resp.push_str("-ERR reply exceeds limit\r\n")
-                        pubsub.raw_pushes.push(RawPush { target: cid, payload: resp.view_of().to_vec() })
+                        reg.wake_replies.push(RawPush { target: cid, payload: resp.view_of().to_vec() })
                         reg.unblocked_ids.push(cid)
                         block_remove_client(mut reg, cid)
                     } else if got_n > 0 {
@@ -414,7 +470,7 @@ priv fn block_try_wake_key(
                         }
                         bulk(mut resp, cur_key)
                         resp.push_bytes(ent_buf)
-                        pubsub.raw_pushes.push(RawPush { target: cid, payload: resp.view_of().to_vec() })
+                        reg.wake_replies.push(RawPush { target: cid, payload: resp.view_of().to_vec() })
                         reg.unblocked_ids.push(cid)
                         block_remove_client(mut reg, cid)
                     }
@@ -452,7 +508,7 @@ priv fn block_try_wake_key(
                         if overflowed {
                             let resp = std.bytes.Bytes.new()
                             resp.push_str("-ERR reply exceeds limit\r\n")
-                            pubsub.raw_pushes.push(RawPush { target: cid, payload: resp.view_of().to_vec() })
+                            reg.wake_replies.push(RawPush { target: cid, payload: resp.view_of().to_vec() })
                             reg.unblocked_ids.push(cid)
                             block_remove_client(mut reg, cid)
                         } else if !dids.is_empty() {
@@ -469,7 +525,7 @@ priv fn block_try_wake_key(
                             }
                             bulk(mut resp, cur_key)
                             resp.push_bytes(ent_buf)
-                            pubsub.raw_pushes.push(RawPush { target: cid, payload: resp.view_of().to_vec() })
+                            reg.wake_replies.push(RawPush { target: cid, payload: resp.view_of().to_vec() })
                             reg.unblocked_ids.push(cid)
                             block_remove_client(mut reg, cid)
                             woken_groups.push(move gname)
@@ -487,7 +543,7 @@ priv fn block_try_wake_key(
                     let compat = if is_l {
                         wk is .ListPop { .. } || wk is .ListMove { .. } || wk is .ListMPop { .. }
                     } else {
-                        wk is .ZSetPop { .. } || wk is .ZSetMPop { .. }
+                        wk is .ZSetPop { .. } || wk is .ZSetMPop { .. } || wk is .ZSetMove { .. }
                     }
                     if compat {
                         cand_id = .Some(cid)
@@ -503,14 +559,29 @@ priv fn block_try_wake_key(
             let woke = false
             match move wkind {
                 .ListPop { left } => {
-                    let popped = try { list_pop_one(mut store, cur_key, left, now_ms)? } catch { WrongType {} => .None }
-                    if popped is .Some(elem) {
-                        aof_select(mut aof, db)
-                        if left { aof_lpop(mut aof, cur_key, 1) } else { aof_rpop(mut aof, cur_key, 1) }
-                        resp.push_str("*2\r\n")
-                        bulk(mut resp, cur_key)
-                        bulk(mut resp, elem)
-                        woke = true
+                    if lookup(mut store, cur_key, now_ms) is .Some(lidx) && is_list(entry_kind(store, lidx)) {
+                        let ln = list_len_at(store, lidx)
+                        if ln > 0 {
+                            let pos = if left { 0 } else { ln - 1 }
+                            let too_big = match list_elem_at(store, lidx, pos) {
+                                .Some(el) => 4 + bulk_resp_len(cur_key.len()) + bulk_resp_len(el.len()) > limits.reply_limit,
+                                .None => false,
+                            }
+                            if too_big {
+                                resp.push_str("-ERR reply exceeds limit\r\n")
+                                woke = true
+                            } else {
+                                let popped = try { list_pop_one(mut store, cur_key, left, now_ms)? } catch { WrongType {} => .None }
+                                if popped is .Some(elem) {
+                                    aof_select(mut aof, db)
+                                    if left { aof_lpop(mut aof, cur_key, 1) } else { aof_rpop(mut aof, cur_key, 1) }
+                                    resp.push_str("*2\r\n")
+                                    bulk(mut resp, cur_key)
+                                    bulk(mut resp, elem)
+                                    woke = true
+                                }
+                            }
+                        }
                     }
                 },
                 .ListMove { dst, from_left, to_left } => {
@@ -551,8 +622,13 @@ priv fn block_try_wake_key(
                                 aof_lmove(mut aof, cur_key, dst, from_left, to_left)
                                 bulk(mut resp, elem)
                                 woke = true
-                                if !std.bytes.eq(dst, cur_key) && wake_queue.len() < 16 {
-                                    wake_queue.push(dst.clone())
+                                if !std.bytes.eq(dst, cur_key) {
+                                    if wake_queue.len() < 16 {
+                                        wake_queue.push(dst.clone())
+                                    } else {
+                                        reg.pending_wake_keys.push(dst.clone())
+                                        reg.pending_wake_dbs.push(db)
+                                    }
                                 }
                             } else {
                                 let _ = try { list_push_one(mut store, cur_key, elem, from_left, now_ms)? } catch { WrongType {} => 0, OutOfMemory {} => 0 }
@@ -571,11 +647,22 @@ priv fn block_try_wake_key(
                     }
                 },
                 .ZSetPop { max } => {
-                    if zset_pop_one(mut store, cur_key, max, now_ms) is .Some((m, sc)) {
-                        aof_select(mut aof, db)
-                        aof_zrem(mut aof, cur_key, m)
-                        format_zpop_single(mut resp, cur_key, m, sc, proto)
-                        woke = true
+                    if lookup(mut store, cur_key, now_ms) is .Some(zidx) && entry_kind(store, zidx) is .ZSet {
+                        let zid = store.entries[zidx].val_word
+                        let mid_opt = if max { zset_val_last_id(store.zsets[zid]) } else { zset_val_first_id(store.zsets[zid]) }
+                        if mid_opt is .Some(mid) {
+                            let mlen = zmember_bytes(store.zsets[zid], mid.to_u64()).len()
+                            let sc_s = format_zscore(store.zsets[zid].members[mid.to_u64()].score)
+                            if 4 + bulk_resp_len(cur_key.len()) + bulk_resp_len(mlen) + bulk_resp_len(sc_s.len()) > limits.reply_limit {
+                                resp.push_str("-ERR reply exceeds limit\r\n")
+                                woke = true
+                            } else if zset_pop_one(mut store, cur_key, max, now_ms) is .Some((m, sc)) {
+                                aof_select(mut aof, db)
+                                aof_zrem(mut aof, cur_key, m)
+                                format_zpop_single(mut resp, cur_key, m, sc, proto)
+                                woke = true
+                            }
+                        }
                     }
                 },
                 .ZSetMPop { max, count } => {
@@ -586,10 +673,72 @@ priv fn block_try_wake_key(
                         woke = true
                     }
                 },
+                .ZSetMove { dst, max } => {
+                    let dst_ok = match lookup(mut store, dst, now_ms) {
+                        .Some(didx) => entry_kind(store, didx) is .ZSet,
+                        .None => true,
+                    }
+                    if !dst_ok {
+                        resp.push_str("-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+                        woke = true
+                    } else if std.bytes.eq(dst, cur_key) {
+                        if lookup(mut store, cur_key, now_ms) is .Some(sidx) && entry_kind(store, sidx) is .ZSet {
+                            let zid = store.entries[sidx].val_word
+                            let mid_opt = if max { zset_val_last_id(store.zsets[zid]) } else { zset_val_first_id(store.zsets[zid]) }
+                            if mid_opt is .Some(mid) {
+                                let m = zmember_bytes(store.zsets[zid], mid.to_u64()).to_vec()
+                                let sc = store.zsets[zid].members[mid.to_u64()].score
+                                resp.push_str("*2\r\n")
+                                bulk(mut resp, m)
+                                write_resp3_double(mut resp, format_zscore(sc), proto)
+                                woke = true
+                            }
+                        }
+                    } else if zset_pop_one(mut store, cur_key, max, now_ms) is .Some((m, sc)) {
+                        let mem_ok = if store.max_memory > 0 {
+                            let dst_exists = lookup(mut store, dst, now_ms) is .Some(_)
+                            let ovh: u64 = if dst_exists { 0 } else { ENTRY_OVERHEAD + COLL_OVERHEAD + dst.len() }
+                            try {
+                                ensure_memory(mut store, mut aof, ovh + m.len() + 24, now_ms, dst_exists, dst)?
+                                true
+                            } catch { OutOfMemory {} => false }
+                        } else { true }
+                        let ok = if mem_ok {
+                            try {
+                                let _ = zset_add_member(mut store, dst, m, sc, ZAddFlags {}, now_ms)?
+                                true
+                            } catch { WrongType {} => false, OutOfMemory {} => false }
+                        } else { false }
+                        if ok {
+                            aof_select(mut aof, db)
+                            let wrap = !aof.in_tx && aof_enabled(aof)
+                            if wrap { aof_tx_begin(mut aof) }
+                            defer if wrap { aof_tx_commit(mut aof) }
+                            aof_zrem(mut aof, cur_key, m)
+                            aof_zadd(mut aof, dst, m, sc)
+                            resp.push_str("*2\r\n")
+                            bulk(mut resp, m)
+                            write_resp3_double(mut resp, format_zscore(sc), proto)
+                            woke = true
+                            if !std.bytes.eq(dst, cur_key) {
+                                if wake_queue.len() < 16 {
+                                    wake_queue.push(dst.clone())
+                                } else {
+                                    reg.pending_wake_keys.push(dst.clone())
+                                    reg.pending_wake_dbs.push(db)
+                                }
+                            }
+                        } else {
+                            let _ = try { zset_add_member(mut store, cur_key, m, sc, ZAddFlags {}, now_ms)? } catch { WrongType {} => ZAddResult { added: false, changed: false }, OutOfMemory {} => ZAddResult { added: false, changed: false } }
+                            resp.push_str("-OOM command not allowed when used memory > 'maxmemory'\r\n")
+                            woke = true
+                        }
+                    }
+                },
                 .StreamRead { .. } | .StreamReadGroup { .. } => {},
             }
             if !woke { break }
-            pubsub.raw_pushes.push(RawPush { target: cid, payload: resp.view_of().to_vec() })
+            reg.wake_replies.push(RawPush { target: cid, payload: resp.view_of().to_vec() })
             reg.unblocked_ids.push(cid)
             block_remove_client(mut reg, cid)
         }
@@ -677,13 +826,19 @@ priv fn exec_blocking_cmd(
             if lookup(mut store, dst, now_ms) is .Some(didx) {
                 if !is_list(entry_kind(store, didx)) { fail WrongType {} }
             }
-            if lookup(mut store, src, now_ms) is .Some(_) {
+            if lookup(mut store, src, now_ms) is .Some(sidx_l) {
+                if std.bytes.eq(src, dst) && list_len_at(store, sidx_l) == 1 {
+                    if list_elem_at(store, sidx_l, 0) is .Some(el) {
+                        bulk(mut out, el)
+                        return
+                    }
+                }
+                let dst_is_new = !std.bytes.eq(src, dst) && lookup(mut store, dst, now_ms) is .None
                 if list_pop_one(mut store, src, from_left, now_ms)? is .Some(elem) {
                     if store.max_memory > 0 && !std.bytes.eq(src, dst) {
-                        let dst_opt = lookup(mut store, dst, now_ms)
-                        let delta: u64 = if dst_opt is .Some(_) { elem.len() + 16 } else { ENTRY_OVERHEAD + dst.len() + elem.len() + 16 }
+                        let delta: u64 = if dst_is_new { ENTRY_OVERHEAD + dst.len() + elem.len() + 16 } else { elem.len() + 16 }
                         let mem_ok = try {
-                            ensure_memory(mut store, mut aof, delta, now_ms, dst_opt is .Some(_), dst)?
+                            ensure_memory(mut store, mut aof, delta, now_ms, !dst_is_new, dst)?
                             true
                         } catch {
                             OutOfMemory {} => false,
@@ -693,6 +848,10 @@ priv fn exec_blocking_cmd(
                             fail OutOfMemory {}
                         }
                     }
+                    let wrap = !aof.in_tx && aof_enabled(aof) && dst_is_new
+                    if wrap { aof_tx_begin(mut aof) }
+                    defer if wrap { aof_tx_commit(mut aof) }
+                    if dst_is_new { aof_del(mut aof, dst) }
                     let _ = list_push_one(mut store, dst, elem, to_left, now_ms)?
                     aof_lmove(mut aof, src, dst, from_left, to_left)
                     bulk(mut out, elem)
@@ -870,6 +1029,76 @@ priv fn exec_blocking_cmd(
                 deadline_ms,
                 keys: move keys,
                 kind: .ZSetMPop { max, count: pop_count },
+            })
+            session.blocked = true
+            session_refresh_plain(mut session)
+        },
+        .Bzmove => {
+            if count != 5 { return wrong_arity(mut out, "bzmove") }
+            let src = arg(bytes, spans, 1)
+            let dst = arg(bytes, spans, 2)
+            let dir = arg(bytes, spans, 3)
+            let max = if eq_letters(dir, "max") { true } else if eq_letters(dir, "min") { false } else { fail SyntaxError {} }
+            let dl_opt = try { block_parse_timeout(arg(bytes, spans, 4), now_ms)? } catch {
+                InvalidFloat {} => { out.push_str("-ERR timeout is not a float or out of range\r\n"); return },
+            }
+            let .Some(deadline_ms) = dl_opt else {
+                out.push_str("-ERR timeout is negative\r\n"); return
+            }
+            let src_opt = lookup(mut store, src, now_ms)
+            if src_opt is .Some(si) && !(entry_kind(store, si) is .ZSet) { fail WrongType {} }
+            let dst_opt = lookup(mut store, dst, now_ms)
+            if dst_opt is .Some(di) && !(entry_kind(store, di) is .ZSet) { fail WrongType {} }
+            if src_opt is .Some(si) {
+                if std.bytes.eq(src, dst) {
+                    let zid = store.entries[si].val_word
+                    let mid_opt = if max { zset_val_last_id(store.zsets[zid]) } else { zset_val_first_id(store.zsets[zid]) }
+                    if mid_opt is .Some(mid) {
+                        let m = zmember_bytes(store.zsets[zid], mid.to_u64()).to_vec()
+                        let sc = store.zsets[zid].members[mid.to_u64()].score
+                        out.push_str("*2\r\n")
+                        bulk(mut out, m)
+                        write_resp3_double(mut out, format_zscore(sc), session.proto)
+                        return
+                    }
+                } else if zset_pop_one(mut store, src, max, now_ms) is .Some((m, sc)) {
+                    let mem_ok = if store.max_memory > 0 {
+                        let dst_exists = lookup(mut store, dst, now_ms) is .Some(_)
+                        let ovh: u64 = if dst_exists { 0 } else { ENTRY_OVERHEAD + COLL_OVERHEAD + dst.len() }
+                        try {
+                            ensure_memory(mut store, mut aof, ovh + m.len() + 24, now_ms, dst_exists, dst)?
+                            true
+                        } catch { OutOfMemory {} => false }
+                    } else { true }
+                    if !mem_ok {
+                        let _ = try { zset_add_member(mut store, src, m, sc, ZAddFlags {}, now_ms)? } catch { WrongType {} => ZAddResult { added: false, changed: false }, OutOfMemory {} => ZAddResult { added: false, changed: false } }
+                        fail OutOfMemory {}
+                    }
+                    let dst_is_new = lookup(mut store, dst, now_ms) is .None
+                    let _ = zset_add_member(mut store, dst, m, sc, ZAddFlags {}, now_ms)?
+                    let wrap = !aof.in_tx && aof_enabled(aof)
+                    if wrap { aof_tx_begin(mut aof) }
+                    defer if wrap { aof_tx_commit(mut aof) }
+                    if dst_is_new { aof_del(mut aof, dst) }
+                    aof_zrem(mut aof, src, m)
+                    aof_zadd(mut aof, dst, m, sc)
+                    out.push_str("*2\r\n")
+                    bulk(mut out, m)
+                    write_resp3_double(mut out, format_zscore(sc), session.proto)
+                    return
+                }
+            }
+            if in_tx_exec {
+                write_block_null(mut out, session.proto)
+                return
+            }
+            block_register(mut ctrl.blocked, store.sip_key, BlockedClient {
+                client_id: session.id,
+                db: session.db,
+                proto: session.proto,
+                deadline_ms,
+                keys: [src.to_vec()],
+                kind: .ZSetMove { dst: dst.to_vec(), max },
             })
             session.blocked = true
             session_refresh_plain(mut session)

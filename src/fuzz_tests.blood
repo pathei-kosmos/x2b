@@ -108,7 +108,7 @@ test "fuzz AOF replay handles bit flips, truncation, and trailing noise" {
 
     let clean_store = Store {}
     let _ex_clean: Vec<Store> = []
-    let (_off_clean, _) = replay_aof_dbs_with_db(base, mut clean_store, mut _ex_clean, 100, 1000)?
+    let (_off_clean, _) = replay_aof_dbs_full(base, mut clean_store, mut _ex_clean, mut [], 100, 1000)?
     assert _off_clean == base.len()
 
     let rng: u64 = 0xc3a5c85c97cb3127u64
@@ -126,7 +126,7 @@ test "fuzz AOF replay handles bit flips, truncation, and trailing noise" {
             let cut = fuzz_next(mut rng) % (mut_buf.len() + 1)
             let store = Store {}
             let _ = try {
-                let _ = { let _ex_db: Vec<Store> = []; let (_off, _) = replay_aof_dbs_with_db(mut_buf[0..cut], mut store, mut _ex_db, 100, 1000)?; _off }
+                let _ = { let _ex_db: Vec<Store> = []; let (_off, _) = replay_aof_dbs_full(mut_buf[0..cut], mut store, mut _ex_db, mut [], 100, 1000)?; _off }
                 true
             } catch {
                 CorruptLog { .. } => false,
@@ -141,7 +141,7 @@ test "fuzz AOF replay handles bit flips, truncation, and trailing noise" {
         }
         let store = Store {}
         let _ = try {
-            let _ = { let _ex_db: Vec<Store> = []; let (_off, _) = replay_aof_dbs_with_db(mut_buf, mut store, mut _ex_db, 100, 1000)?; _off }
+            let _ = { let _ex_db: Vec<Store> = []; let (_off, _) = replay_aof_dbs_full(mut_buf, mut store, mut _ex_db, mut [], 100, 1000)?; _off }
             true
         } catch {
             CorruptLog { .. } => false,
@@ -221,8 +221,9 @@ test "fuzz RDB decoder and RESTORE handle mutated and truncated payloads" {
         let _ = run_command(mut seed_store, 0, ["RPUSH", "l", "a", "b"])
         let _ = run_command(mut seed_store, 0, ["SADD", "st", "1", "2"])
         let _ = run_command(mut seed_store, 0, ["ZADD", "z", "1.5", "m"])
-        let base_rdb = rdb_serialize_dbs(seed_store, ctrl.extra_dbs, ctrl.scripts.libs, 10, 1010)
-        let base_dump = rdb_dump_key(seed_store, 0, 10, 1010)
+        rdb_save_file_stream("fz_base.rdb", seed_store, ctrl.extra_dbs, ctrl.scripts.libs, 10, 1010, 0)?
+        let base_rdb = std.sys.Fs.read("fz_base.rdb")?
+        let base_dump = rdb_dump_key_with_limit(seed_store, 0, 10, 1010, rdb_crc64_table(), std.u64.MAX) ?? []
         let rng: u64 = 0x9e3779b97f4a7c15u64
         let checked: u64 = 0
         let buf: Vec<u8> = []
@@ -237,7 +238,7 @@ test "fuzz RDB decoder and RESTORE handle mutated and truncated payloads" {
                     let pos = fuzz_next(mut rng) % buf.len()
                     buf[pos] = (fuzz_next(mut rng) & 0xffu64).to_u8()
                 }
-                let _ = try { rdb_save_file("fz.rdb", buf, case_i)?; true } catch { RdbError { .. } => false }
+                let _ = try { write_file_atomic("fz.rdb", buf, case_i)?; true } catch { std.sys.IoError { .. } => false }
                 let ls = Store {}
                 let lex: Vec<Store> = []
                 let lf: Vec<FuncAofEntry> = []
@@ -245,7 +246,7 @@ test "fuzz RDB decoder and RESTORE handle mutated and truncated payloads" {
             } else if mode == 1 {
                 // Truncated RDB snapshot.
                 let cut = fuzz_next(mut rng) % (base_rdb.len() + 1)
-                let _ = try { rdb_save_file("fz.rdb", base_rdb[0..cut], case_i)?; true } catch { RdbError { .. } => false }
+                let _ = try { write_file_atomic("fz.rdb", base_rdb[0..cut], case_i)?; true } catch { std.sys.IoError { .. } => false }
                 let ls = Store {}
                 let lex: Vec<Store> = []
                 let lf: Vec<FuncAofEntry> = []
@@ -271,7 +272,7 @@ test "fuzz RDB decoder and RESTORE handle mutated and truncated payloads" {
                 // Pure garbage RDB bytes.
                 let n = 1 + (fuzz_next(mut rng) % 64)
                 for _ in 0..n { buf.push((fuzz_next(mut rng) & 0xffu64).to_u8()) }
-                let _ = try { rdb_save_file("fz.rdb", buf, case_i)?; true } catch { RdbError { .. } => false }
+                let _ = try { write_file_atomic("fz.rdb", buf, case_i)?; true } catch { std.sys.IoError { .. } => false }
                 let ls = Store {}
                 let lex: Vec<Store> = []
                 let lf: Vec<FuncAofEntry> = []
@@ -326,4 +327,169 @@ test "fuzz Lua compiler and VM handle mutated and random scripts" {
         checked += 1
     }
     assert checked == 200
+}
+
+test "fuzz sparse ArrayVal operations match reference model" {
+    let a = ArrayVal {}
+    let model: Map<u64, Vec<u8>> = Map.new()
+    let rng: u64 = 0x7a3b9c1d5e2f4081u64
+    for step in 0..300 {
+        let op = fuzz_next(mut rng) % 5
+        let idx = fuzz_next(mut rng) % 160
+        if op == 0 {
+            let v = std.bytes.Bytes.new()
+            v.push_str("v")
+            v.push_u64(step)
+            let _ = array_set(mut a, idx, v)
+            model.insert(idx, v.view_of().to_vec())
+        } else if op == 1 {
+            let d1 = array_del(mut a, idx)
+            let d2 = model.remove(idx) is .Some(_)
+            assert d1 == d2
+        } else if op == 2 {
+            let stop = idx + (fuzz_next(mut rng) % 24)
+            let compact = (fuzz_next(mut rng) % 2) == 0
+            let shift = stop - idx + 1
+            let _ = array_del_range(mut a, idx, stop, compact)
+            let next_m: Map<u64, Vec<u8>> = Map.new()
+            let ks = model.keys_view()
+            let vs = model.values_view()
+            for i in 0..ks.len() {
+                let k = ks[i]
+                if k < idx {
+                    next_m.insert(k, vs[i].clone())
+                } else if k > stop {
+                    next_m.insert(if compact { k - shift } else { k }, vs[i].clone())
+                }
+            }
+            model = move next_m
+        } else if op == 3 {
+            let v = std.bytes.Bytes.new()
+            v.push_str("ins")
+            v.push_u64(step)
+            let vals: Vec<Vec<u8>> = [v.view_of().to_vec()]
+            array_insert(mut a, idx, vals)
+            let next_m: Map<u64, Vec<u8>> = Map.new()
+            let ks = model.keys_view()
+            let vs = model.values_view()
+            for i in 0..ks.len() {
+                let k = ks[i]
+                next_m.insert(if k >= idx { k + 1 } else { k }, vs[i].clone())
+            }
+            next_m.insert(idx, v.view_of().to_vec())
+            model = move next_m
+        } else {
+            let v = std.bytes.Bytes.new()
+            v.push_str("r")
+            v.push_u64(step)
+            let maxlen: u64 = 12
+            let pos = if a.cursor < 0 { 0 } else { (a.cursor.to_u64()) % maxlen }
+            let vals: Vec<Vec<u8>> = [v.view_of().to_vec()]
+            let _ = array_ring_push(mut a, maxlen, vals)
+            model.insert(pos, v.view_of().to_vec())
+        }
+        assert a.count == model.len()
+        if step % 15 == 0 {
+            let expected_len: u64 = 0
+            let ks = model.keys_view()
+            let vs = model.values_view()
+            for i in 0..ks.len() {
+                let k = ks[i]
+                if k + 1 > expected_len { expected_len = k + 1 }
+                let got = array_get(a, k)
+                assert got is .Some(gv) && std.bytes.eq(gv, vs[i])
+            }
+            assert a.length == expected_len
+        }
+    }
+}
+
+test "fuzz set member expiry matches reference model" {
+    let store = Store {}
+    let exp_ms: Map<u64, i64> = Map.new()
+    let now_ms: i64 = 1000
+    let rng: u64 = 0x3c6ef372fe94f82bu64
+    for _ in 0..250 {
+        now_ms += (fuzz_next(mut rng) % 4).to_i64()
+        let m = fuzz_next(mut rng) % 10
+        let ms = std.bytes.Bytes.new()
+        ms.push_str("m")
+        ms.push_u64(m)
+        let ms_str = ms.to_str()?
+        let op = fuzz_next(mut rng) % 4
+        if op == 0 {
+            let ttl_ms = 1 + (fuzz_next(mut rng) % 12).to_i64()
+            let _ = run_command(mut store, now_ms, ["SADDEX", "es", "PX", "$ttl_ms", "MEMBERS", "1", ms_str])
+            exp_ms.insert(m, now_ms + ttl_ms)
+        } else if op == 1 {
+            let ttl_ms = 1 + (fuzz_next(mut rng) % 12).to_i64()
+            let _ = run_command(mut store, now_ms, ["SPEXPIRE", "es", "$ttl_ms", "MEMBERS", "1", ms_str])
+            let alive = try {
+                let dl = exp_ms.get(m)?
+                dl == NO_EXPIRY || now_ms < dl
+            } catch { std.NotFound {} => false }
+            if alive { exp_ms.insert(m, now_ms + ttl_ms) }
+        } else if op == 2 {
+            let _ = run_command(mut store, now_ms, ["SPERSIST", "es", "MEMBERS", "1", ms_str])
+            let alive = try {
+                let dl = exp_ms.get(m)?
+                dl == NO_EXPIRY || now_ms < dl
+            } catch { std.NotFound {} => false }
+            if alive { exp_ms.insert(m, NO_EXPIRY) }
+        } else {
+            let rep = run_command(mut store, now_ms, ["SISMEMBER", "es", ms_str])
+            let alive = try {
+                let dl = exp_ms.get(m)?
+                dl == NO_EXPIRY || now_ms < dl
+            } catch { std.NotFound {} => false }
+            assert rep == (if alive { ":1\r\n" } else { ":0\r\n" })
+        }
+    }
+    let live_cnt: i64 = 0
+    let ks = exp_ms.keys_view()
+    let vs = exp_ms.values_view()
+    for i in 0..ks.len() {
+        if vs[i] == NO_EXPIRY || now_ms < vs[i] { live_cnt += 1 }
+    }
+    assert run_command(mut store, now_ms, ["SCARD", "es"]) == ":$live_cnt\r\n"
+}
+
+test "fuzz quoted inline escapes and config file parser handle hostile inputs" {
+    let lim = Limits {
+        arg_limit: 16,
+        bulk_limit: 128,
+        req_limit: 512,
+        reply_limit: 512,
+        tx_bytes: 512,
+        pubsub_limit: 512,
+    }
+    let spans: Vec<Span> = Vec.with_capacity(16)
+    let out_spans: Vec<Span> = Vec.with_capacity(16)
+    let scratch = std.bytes.Bytes.new()
+    let buf: Vec<u8> = []
+    let alpha: Vec<u8> = ['"', '\'', '\\', 'n', 'r', 't', 'x', 'a', '0', ' ', '#', '\n', '\r', '1', 'f', 0u8, 255u8]
+    let rng: u64 = 0x123456789abcdef1u64
+    let checked: u64 = 0
+    for _ in 0..250 {
+        buf.clear()
+        let n = 1 + (fuzz_next(mut rng) % 40)
+        for _ in 0..n {
+            buf.push(alpha[fuzz_next(mut rng) % alpha.len()])
+        }
+        buf.push_bytes("\r\n")
+        let at: u64 = 0
+        let _ = try {
+            read_frame(buf, mut at, mut spans, lim)?
+            let _ = inline_materialize_escapes(buf, spans, mut scratch, mut out_spans)
+            true
+        } catch {
+            Incomplete {} => false,
+            Invalid {} => false,
+        }
+        checked += 1
+        let line_s = try { std.text.from_utf8(buf)? } catch { std.Malformed {} => continue }
+        let cfg = Config {}
+        let _ = try { parse_conf_text(line_s, mut cfg)?; true } catch { ConfigError { .. } => false }
+    }
+    assert checked == 250
 }

@@ -1,0 +1,528 @@
+namespace x2b
+
+// CLUSTER, ASKING, READONLY, READWRITE, and RESTORE-ASKING command handlers.
+priv fn cluster_slot_key_count(store: Store, slot: u16) -> u64 {
+    if !store.cluster_enabled || slot.to_u64() >= store.cluster_slot_counts.len() { return 0 }
+    store.cluster_slot_counts[slot.to_u64()].to_u64()
+}
+
+priv fn cluster_format_info(c: ClusterState, mut out: std.bytes.Bytes) {
+    let st = if c.state_ok { "ok" } else { "fail" }
+    let ok_slots: u64 = 0
+    let pfail_slots: u64 = 0
+    let fail_slots: u64 = 0
+    for s in 0..CLUSTER_SLOTS {
+        let o = c.owners[s]
+        if o != CLUSTER_NO_NODE && o.to_u64() < c.nodes.len() {
+            let fl = c.nodes[o.to_u64()].flags
+            if (fl & CF_FAIL) != 0u16 { fail_slots += 1 }
+            else if (fl & CF_PFAIL) != 0u16 { pfail_slots += 1 }
+            else { ok_slots += 1 }
+        }
+    }
+    let my_ep: u64 = if c.myself.to_u64() < c.nodes.len() { c.nodes[c.myself.to_u64()].config_epoch } else { 0 }
+    out.push_str("cluster_state:$st\r\n")
+    out.push_str("cluster_slots_assigned:${c.slots_assigned}\r\n")
+    out.push_str("cluster_slots_ok:$ok_slots\r\n")
+    out.push_str("cluster_slots_pfail:$pfail_slots\r\n")
+    out.push_str("cluster_slots_fail:$fail_slots\r\n")
+    out.push_str("cluster_known_nodes:${c.nodes.len()}\r\n")
+    out.push_str("cluster_size:${cluster_count_voting_masters(c)}\r\n")
+    out.push_str("cluster_current_epoch:${c.current_epoch}\r\n")
+    out.push_str("cluster_my_epoch:$my_ep\r\n")
+    out.push_str("cluster_stats_messages_sent:${c.stats_messages_sent}\r\n")
+    out.push_str("cluster_stats_messages_received:${c.stats_messages_received}\r\n")
+}
+
+priv fn cluster_parse_slot(raw: [u8]) -> Option<u16> {
+    let v = try { integer(raw)? } catch { InvalidInteger {} => return .None }
+    if v < 0 || v >= CLUSTER_SLOTS.to_i64() { return .None }
+    .Some(v.to_u16())
+}
+
+@cold
+priv fn exec_cluster_cmd(
+    mut store: Store,
+    session: Session,
+    mut ctrl: ServerControl,
+    bytes: [u8],
+    spans: [Span],
+    now_ms: i64,
+    mut out: std.bytes.Bytes,
+) fails { SyntaxError, InvalidInteger } {
+    let count = spans.len()
+    if count < 2 { return wrong_arity(mut out, "cluster") }
+    let sub = arg(bytes, spans, 1)
+    if eq_letters(sub, "keyslot") {
+        if count != 3 { return wrong_arity(mut out, "cluster|keyslot") }
+        number(mut out, cluster_key_slot(arg(bytes, spans, 2)).to_i64())
+        return
+    }
+    if eq_letters(sub, "help") {
+        out.push_str("*1\r\n$60\r\nCLUSTER <subcommand> [<arg> ...]. See docs for subcommands.\r\n")
+        return
+    }
+    if !ctrl.cluster.enabled {
+        out.push_str("-ERR This instance has cluster support disabled\r\n")
+        return
+    }
+    if eq_letters(sub, "info") {
+        if count != 2 { return wrong_arity(mut out, "cluster|info") }
+        let buf = std.bytes.Bytes.new()
+        cluster_format_info(ctrl.cluster, mut buf)
+        bulk(mut out, buf)
+    } else if eq_letters(sub, "myid") || eq_letters(sub, "myshardid") {
+        if count != 2 { return wrong_arity(mut out, "cluster|myid") }
+        let my = ctrl.cluster.myself.to_u64()
+        if my < ctrl.cluster.nodes.len() {
+            bulk(mut out, ctrl.cluster.nodes[my].id)
+        } else {
+            out.push_str("-ERR Cluster node id not initialized\r\n")
+        }
+    } else if eq_letters(sub, "nodes") {
+        if count != 2 { return wrong_arity(mut out, "cluster|nodes") }
+        let buf = std.bytes.Bytes.new()
+        cluster_format_nodes(ctrl.cluster, true, mut buf)
+        bulk(mut out, buf)
+    } else if eq_letters(sub, "slots") {
+        if count != 2 { return wrong_arity(mut out, "cluster|slots") }
+        let ranges: Vec<(u64, u64, u16)> = []
+        let s: u64 = 0
+        while s < CLUSTER_SLOTS {
+            let o = ctrl.cluster.owners[s]
+            if o != CLUSTER_NO_NODE && o.to_u64() < ctrl.cluster.nodes.len() {
+                let st = s
+                while s + 1 < CLUSTER_SLOTS && ctrl.cluster.owners[s + 1] == o { s += 1 }
+                ranges.push((st, s, o))
+            }
+            s += 1
+        }
+        out.push_str("*${ranges.len()}\r\n")
+        for (st, en, owner) in ranges {
+            let m = ctrl.cluster.nodes[owner.to_u64()]
+            out.push_str("*3\r\n")
+            number(mut out, st.to_i64())
+            number(mut out, en.to_i64())
+            out.push_str("*3\r\n")
+            bulk(mut out, m.addr)
+            number(mut out, m.port.to_i64())
+            bulk(mut out, m.id)
+        }
+    } else if eq_letters(sub, "shards") {
+        if count != 2 { return wrong_arity(mut out, "cluster|shards") }
+        let masters: Vec<u16> = []
+        for i in 0..ctrl.cluster.nodes.len() {
+            if (ctrl.cluster.nodes[i].flags & CF_MASTER) != 0u16 { masters.push(i.to_u16()) }
+        }
+        out.push_str("*${masters.len()}\r\n")
+        for mi in masters {
+            let sr: Vec<(u64, u64)> = []
+            let s: u64 = 0
+            while s < CLUSTER_SLOTS {
+                if ctrl.cluster.owners[s] == mi {
+                    let st = s
+                    while s + 1 < CLUSTER_SLOTS && ctrl.cluster.owners[s + 1] == mi { s += 1 }
+                    sr.push((st, s))
+                }
+                s += 1
+            }
+            let members: Vec<u16> = [mi]
+            for j in 0..ctrl.cluster.nodes.len() {
+                if (ctrl.cluster.nodes[j].flags & CF_REPLICA) != 0u16 && ctrl.cluster.nodes[j].master_idx == mi {
+                    members.push(j.to_u16())
+                }
+            }
+            write_map_header(mut out, 2, session.proto)
+            bulk(mut out, "slots")
+            out.push_str("*${sr.len() * 2}\r\n")
+            for (st, en) in sr { number(mut out, st.to_i64()); number(mut out, en.to_i64()) }
+            bulk(mut out, "nodes")
+            out.push_str("*${members.len()}\r\n")
+            for mem in members {
+                let n = ctrl.cluster.nodes[mem.to_u64()]
+                let role = if (n.flags & CF_MASTER) != 0u16 { "master" } else { "replica" }
+                let health = if (n.flags & CF_FAIL) != 0u16 { "fail" } else if (n.flags & CF_PFAIL) != 0u16 { "loading" } else { "online" }
+                write_map_header(mut out, 5, session.proto)
+                bulk(mut out, "id"); bulk(mut out, n.id)
+                bulk(mut out, "port"); number(mut out, n.port.to_i64())
+                bulk(mut out, "ip"); bulk(mut out, n.addr)
+                bulk(mut out, "role"); bulk(mut out, role)
+                bulk(mut out, "health"); bulk(mut out, health)
+            }
+        }
+    } else if eq_letters(sub, "links") {
+        if count != 2 { return wrong_arity(mut out, "cluster|links") }
+        let peers: Vec<u16> = []
+        for i in 0..ctrl.cluster.nodes.len() {
+            if i.to_u16() != ctrl.cluster.myself { peers.push(i.to_u16()) }
+        }
+        out.push_str("*${peers.len()}\r\n")
+        for pi in peers {
+            let n = ctrl.cluster.nodes[pi.to_u64()]
+            write_map_header(mut out, 3, session.proto)
+            bulk(mut out, "direction"); bulk(mut out, "to")
+            bulk(mut out, "node"); bulk(mut out, n.id)
+            bulk(mut out, "send-buffer-allocated"); number(mut out, 0)
+        }
+    } else if eq_letters(sub, "countkeysinslot") {
+        if count != 3 { return wrong_arity(mut out, "cluster|countkeysinslot") }
+        let .Some(sl) = cluster_parse_slot(arg(bytes, spans, 2)) else {
+            out.push_str("-ERR Invalid or out of range slot\r\n"); return
+        }
+        number(mut out, cluster_slot_key_count(store, sl).to_i64())
+    } else if eq_letters(sub, "getkeysinslot") {
+        if count != 4 { return wrong_arity(mut out, "cluster|getkeysinslot") }
+        let .Some(sl) = cluster_parse_slot(arg(bytes, spans, 2)) else {
+            out.push_str("-ERR Invalid or out of range slot\r\n"); return
+        }
+        let max_n = integer(arg(bytes, spans, 3))?
+        if max_n < 0 { out.push_str("-ERR COUNT must be non-negative\r\n"); return }
+        let cap = max_n.to_u64()
+        let found: Vec<Vec<u8>> = []
+        for i in 0..store_len(store) {
+            if found.len() >= cap { break }
+            if entry_is_expired(store, i, now_ms) { continue }
+            let k = entry_key(store, i)
+            if cluster_key_slot(k) == sl { found.push(k.to_vec()) }
+        }
+        out.push_str("*${found.len()}\r\n")
+        for k in found { bulk(mut out, k) }
+    } else if eq_letters(sub, "addslots") {
+        if count < 3 { return wrong_arity(mut out, "cluster|addslots") }
+        let slots: Vec<u16> = []
+        for i in 2..count {
+            let .Some(sl) = cluster_parse_slot(arg(bytes, spans, i)) else {
+                out.push_str("-ERR Invalid or out of range slot\r\n"); return
+            }
+            if ctrl.cluster.owners[sl.to_u64()] != CLUSTER_NO_NODE {
+                out.push_str("-ERR Slot $sl is already busy\r\n"); return
+            }
+            slots.push(sl)
+        }
+        for sl in slots { ctrl.cluster.owners[sl.to_u64()] = ctrl.cluster.myself }
+        ctrl.cluster.saveconfig_pending = true
+        cluster_recompute_state(mut ctrl.cluster)
+        out.push_str("+OK\r\n")
+    } else if eq_letters(sub, "addslotsrange") {
+        if count < 4 || count % 2 != 0 { return wrong_arity(mut out, "cluster|addslotsrange") }
+        let ranges: Vec<(u16, u16)> = []
+        let p: u64 = 2
+        while p < count {
+            let (.Some(a), .Some(b)) = (cluster_parse_slot(arg(bytes, spans, p)), cluster_parse_slot(arg(bytes, spans, p + 1))) else {
+                out.push_str("-ERR Invalid or out of range slot\r\n"); return
+            }
+            if a > b { out.push_str("-ERR start slot number $a is greater than end slot number $b\r\n"); return }
+            for sl in a.to_u64()..(b.to_u64() + 1) {
+                if ctrl.cluster.owners[sl] != CLUSTER_NO_NODE {
+                    out.push_str("-ERR Slot $sl is already busy\r\n"); return
+                }
+            }
+            ranges.push((a, b))
+            p += 2
+        }
+        for (a, b) in ranges {
+            for sl in a.to_u64()..(b.to_u64() + 1) {
+                ctrl.cluster.owners[sl] = ctrl.cluster.myself
+            }
+        }
+        ctrl.cluster.saveconfig_pending = true
+        cluster_recompute_state(mut ctrl.cluster)
+        out.push_str("+OK\r\n")
+    } else if eq_letters(sub, "delslots") {
+        if count < 3 { return wrong_arity(mut out, "cluster|delslots") }
+        for i in 2..count {
+            let .Some(sl) = cluster_parse_slot(arg(bytes, spans, i)) else {
+                out.push_str("-ERR Invalid or out of range slot\r\n"); return
+            }
+            ctrl.cluster.owners[sl.to_u64()] = CLUSTER_NO_NODE
+            ctrl.cluster.migrating[sl.to_u64()] = CLUSTER_NO_NODE
+            ctrl.cluster.importing[sl.to_u64()] = CLUSTER_NO_NODE
+        }
+        ctrl.cluster.saveconfig_pending = true
+        cluster_recompute_state(mut ctrl.cluster)
+        out.push_str("+OK\r\n")
+    } else if eq_letters(sub, "delslotsrange") {
+        if count < 4 || count % 2 != 0 { return wrong_arity(mut out, "cluster|delslotsrange") }
+        let p: u64 = 2
+        while p < count {
+            let (.Some(a), .Some(b)) = (cluster_parse_slot(arg(bytes, spans, p)), cluster_parse_slot(arg(bytes, spans, p + 1))) else {
+                out.push_str("-ERR Invalid or out of range slot\r\n"); return
+            }
+            if a > b { out.push_str("-ERR start slot number $a is greater than end slot number $b\r\n"); return }
+            for sl in a.to_u64()..(b.to_u64() + 1) {
+                ctrl.cluster.owners[sl] = CLUSTER_NO_NODE
+                ctrl.cluster.migrating[sl] = CLUSTER_NO_NODE
+                ctrl.cluster.importing[sl] = CLUSTER_NO_NODE
+            }
+            p += 2
+        }
+        ctrl.cluster.saveconfig_pending = true
+        cluster_recompute_state(mut ctrl.cluster)
+        out.push_str("+OK\r\n")
+    } else if eq_letters(sub, "flushslots") {
+        if count != 2 { return wrong_arity(mut out, "cluster|flushslots") }
+        for sl in 0..CLUSTER_SLOTS {
+            if ctrl.cluster.owners[sl] == ctrl.cluster.myself {
+                ctrl.cluster.owners[sl] = CLUSTER_NO_NODE
+            }
+            ctrl.cluster.migrating[sl] = CLUSTER_NO_NODE
+            ctrl.cluster.importing[sl] = CLUSTER_NO_NODE
+        }
+        ctrl.cluster.saveconfig_pending = true
+        cluster_recompute_state(mut ctrl.cluster)
+        out.push_str("+OK\r\n")
+    } else if eq_letters(sub, "setslot") {
+        if count < 4 { return wrong_arity(mut out, "cluster|setslot") }
+        let .Some(sl) = cluster_parse_slot(arg(bytes, spans, 2)) else {
+            out.push_str("-ERR Invalid or out of range slot\r\n"); return
+        }
+        let act = arg(bytes, spans, 3)
+        let su = sl.to_u64()
+        if eq_letters(act, "stable") {
+            ctrl.cluster.migrating[su] = CLUSTER_NO_NODE
+            ctrl.cluster.importing[su] = CLUSTER_NO_NODE
+            out.push_str("+OK\r\n")
+        } else if eq_letters(act, "migrating") {
+            if count != 5 { return wrong_arity(mut out, "cluster|setslot") }
+            let .Some(ti) = cluster_find_node_by_id(ctrl.cluster, arg(bytes, spans, 4)) else {
+                out.push_str("-ERR I don't know about node\r\n"); return
+            }
+            ctrl.cluster.migrating[su] = ti
+            ctrl.cluster.importing[su] = CLUSTER_NO_NODE
+            out.push_str("+OK\r\n")
+        } else if eq_letters(act, "importing") {
+            if count != 5 { return wrong_arity(mut out, "cluster|setslot") }
+            let .Some(si) = cluster_find_node_by_id(ctrl.cluster, arg(bytes, spans, 4)) else {
+                out.push_str("-ERR I don't know about node\r\n"); return
+            }
+            ctrl.cluster.importing[su] = si
+            ctrl.cluster.migrating[su] = CLUSTER_NO_NODE
+            out.push_str("+OK\r\n")
+        } else if eq_letters(act, "node") {
+            if count != 5 { return wrong_arity(mut out, "cluster|setslot") }
+            let .Some(ni) = cluster_find_node_by_id(ctrl.cluster, arg(bytes, spans, 4)) else {
+                out.push_str("-ERR I don't know about node\r\n"); return
+            }
+            ctrl.cluster.owners[su] = ni
+            ctrl.cluster.migrating[su] = CLUSTER_NO_NODE
+            ctrl.cluster.importing[su] = CLUSTER_NO_NODE
+            ctrl.cluster.saveconfig_pending = true
+            cluster_recompute_state(mut ctrl.cluster)
+            out.push_str("+OK\r\n")
+        } else {
+            out.push_str("-ERR Invalid CLUSTER SETSLOT action\r\n")
+        }
+    } else if eq_letters(sub, "bumpepoch") {
+        if count != 2 { return wrong_arity(mut out, "cluster|bumpepoch") }
+        ctrl.cluster.current_epoch += 1
+        let my = ctrl.cluster.myself.to_u64()
+        if my < ctrl.cluster.nodes.len() {
+            ctrl.cluster.nodes[my].config_epoch = ctrl.cluster.current_epoch
+        }
+        ctrl.cluster.saveconfig_pending = true
+        out.push_str("+BUMPED\r\n")
+    } else if eq_ascii_ci(sub, "set-config-epoch") {
+        if count != 3 { return wrong_arity(mut out, "cluster|set-config-epoch") }
+        let ep = integer(arg(bytes, spans, 2))?
+        if ep < 0 { out.push_str("-ERR Invalid config epoch\r\n"); return }
+        let epu = ep.to_u64()
+        if epu > ctrl.cluster.current_epoch { ctrl.cluster.current_epoch = epu }
+        let my = ctrl.cluster.myself.to_u64()
+        if my < ctrl.cluster.nodes.len() { ctrl.cluster.nodes[my].config_epoch = epu }
+        ctrl.cluster.saveconfig_pending = true
+        out.push_str("+OK\r\n")
+    } else if eq_letters(sub, "reset") {
+        let hard = count == 3 && eq_letters(arg(bytes, spans, 2), "hard")
+        if count > 3 || (count == 3 && !hard && !eq_letters(arg(bytes, spans, 2), "soft")) {
+            fail SyntaxError {}
+        }
+        let my = ctrl.cluster.myself.to_u64()
+        if my < ctrl.cluster.nodes.len() && (ctrl.cluster.nodes[my].flags & CF_MASTER) != 0u16 && live_key_count(store, now_ms) > 0 {
+            out.push_str("-ERR To reset a master node, it must contain no keys\r\n")
+            return
+        }
+        ctrl.cluster.owners = Vec.filled(CLUSTER_SLOTS, CLUSTER_NO_NODE)
+        ctrl.cluster.migrating = Vec.filled(CLUSTER_SLOTS, CLUSTER_NO_NODE)
+        ctrl.cluster.importing = Vec.filled(CLUSTER_SLOTS, CLUSTER_NO_NODE)
+        if hard {
+            ctrl.cluster.current_epoch = 0
+            ctrl.cluster.last_vote_epoch = 0
+        }
+        if my < ctrl.cluster.nodes.len() {
+            let keep = ClusterNode {
+                id: ctrl.cluster.nodes[my].id.clone(),
+                addr: ctrl.cluster.nodes[my].addr.clone(),
+                port: ctrl.cluster.nodes[my].port,
+                bus_port: ctrl.cluster.nodes[my].bus_port,
+                flags: CF_MYSELF | CF_MASTER,
+            }
+            ctrl.cluster.nodes = [move keep]
+            ctrl.cluster.myself = 0u16
+        }
+        ctrl.cluster.saveconfig_pending = true
+        cluster_recompute_state(mut ctrl.cluster)
+        out.push_str("+OK\r\n")
+    } else if eq_letters(sub, "saveconfig") {
+        if count != 2 { return wrong_arity(mut out, "cluster|saveconfig") }
+        ctrl.cluster.saveconfig_pending = true
+        out.push_str("+OK\r\n")
+    } else if eq_letters(sub, "meet") {
+        if count != 4 && count != 5 { return wrong_arity(mut out, "cluster|meet") }
+        let host = try { std.bytes.to_str(arg(bytes, spans, 2))?.clone() } catch { std.Malformed { .. } => { out.push_str("-ERR Invalid IP address\r\n"); return } }
+        let port_i = integer(arg(bytes, spans, 3))?
+        if port_i <= 0 || port_i > 65535 { out.push_str("-ERR Invalid port\r\n"); return }
+        let port = port_i.to_u16()
+        let bport: u16 = if count == 5 {
+            let bp = integer(arg(bytes, spans, 4))?
+            if bp <= 0 || bp > 65535 { out.push_str("-ERR Invalid bus port\r\n"); return }
+            bp.to_u16()
+        } else if port <= 55535u16 { port + 10000u16 } else { port }
+        if cluster_find_node_by_addr(ctrl.cluster, host, port) is .None && ctrl.cluster.nodes.len() < CLUSTER_MAX_NODES {
+            let placeholder_id = "000000000000000000000000000000000000${ctrl.cluster.nodes.len()}"
+            let pid_b: [u8] = placeholder_id
+            let padded: Vec<u8> = Vec.with_capacity(CLUSTER_ID_LEN)
+            for b in pid_b { if padded.len() < CLUSTER_ID_LEN { padded.push(b) } }
+            if padded.len() < CLUSTER_ID_LEN { padded.resize_u8(CLUSTER_ID_LEN, '0') }
+            ctrl.cluster.nodes.push(ClusterNode {
+                id: move padded,
+                addr: host,
+                port,
+                bus_port: bport,
+                flags: CF_HANDSHAKE | CF_MASTER,
+            })
+        }
+        out.push_str("+OK\r\n")
+    } else if eq_letters(sub, "forget") {
+        if count != 3 { return wrong_arity(mut out, "cluster|forget") }
+        let .Some(ni) = cluster_find_node_by_id(ctrl.cluster, arg(bytes, spans, 2)) else {
+            out.push_str("-ERR Unknown node\r\n"); return
+        }
+        if ni == ctrl.cluster.myself {
+            out.push_str("-ERR I tried hard but I can't forget myself...\r\n"); return
+        }
+        let nu = ni.to_u64()
+        for sl in 0..CLUSTER_SLOTS {
+            if ctrl.cluster.owners[sl] == ni { ctrl.cluster.owners[sl] = CLUSTER_NO_NODE }
+            if ctrl.cluster.migrating[sl] == ni { ctrl.cluster.migrating[sl] = CLUSTER_NO_NODE }
+            if ctrl.cluster.importing[sl] == ni { ctrl.cluster.importing[sl] = CLUSTER_NO_NODE }
+        }
+        let last = ctrl.cluster.nodes.len() - 1
+        if nu != last {
+            let last_u16 = last.to_u16()
+            ctrl.cluster.nodes.swap(nu, last)
+            for sl in 0..CLUSTER_SLOTS {
+                if ctrl.cluster.owners[sl] == last_u16 { ctrl.cluster.owners[sl] = ni }
+                if ctrl.cluster.migrating[sl] == last_u16 { ctrl.cluster.migrating[sl] = ni }
+                if ctrl.cluster.importing[sl] == last_u16 { ctrl.cluster.importing[sl] = ni }
+            }
+            if ctrl.cluster.myself == last_u16 { ctrl.cluster.myself = ni }
+        }
+        ctrl.cluster.nodes.truncate(last)
+        let last_u16 = last.to_u16()
+        for i in 0..ctrl.cluster.nodes.len() {
+            if ctrl.cluster.nodes[i].master_idx == ni {
+                ctrl.cluster.nodes[i].master_idx = CLUSTER_NO_NODE
+            } else if ctrl.cluster.nodes[i].master_idx == last_u16 && nu != last {
+                ctrl.cluster.nodes[i].master_idx = ni
+            }
+            let keep: u64 = 0
+            for j in 0..ctrl.cluster.nodes[i].fail_reports.len() {
+                let r = ctrl.cluster.nodes[i].fail_reports[j]
+                if r == ni { continue }
+                ctrl.cluster.nodes[i].fail_reports[keep] = if r == last_u16 && nu != last { ni } else { r }
+                keep += 1
+            }
+            ctrl.cluster.nodes[i].fail_reports.truncate(keep)
+        }
+        ctrl.cluster.saveconfig_pending = true
+        cluster_recompute_state(mut ctrl.cluster)
+        out.push_str("+OK\r\n")
+    } else if eq_letters(sub, "replicate") {
+        if count != 3 { return wrong_arity(mut out, "cluster|replicate") }
+        let .Some(mi) = cluster_find_node_by_id(ctrl.cluster, arg(bytes, spans, 2)) else {
+            out.push_str("-ERR Unknown node\r\n"); return
+        }
+        if mi == ctrl.cluster.myself {
+            out.push_str("-ERR Can't replicate myself\r\n"); return
+        }
+        let my = ctrl.cluster.myself.to_u64()
+        ctrl.cluster.nodes[my].flags = (ctrl.cluster.nodes[my].flags & (0xffffu16 ^ CF_MASTER)) | CF_REPLICA
+        ctrl.cluster.nodes[my].master_idx = mi
+        for sl in 0..CLUSTER_SLOTS {
+            if ctrl.cluster.owners[sl] == ctrl.cluster.myself {
+                ctrl.cluster.owners[sl] = CLUSTER_NO_NODE
+            }
+        }
+        ctrl.cluster.saveconfig_pending = true
+        cluster_recompute_state(mut ctrl.cluster)
+        out.push_str("+OK\r\n")
+    } else if eq_letters(sub, "replicas") || eq_letters(sub, "slaves") {
+        if count != 3 { return wrong_arity(mut out, "cluster|replicas") }
+        let .Some(mi) = cluster_find_node_by_id(ctrl.cluster, arg(bytes, spans, 2)) else {
+            out.push_str("-ERR The specified node is not known\r\n"); return
+        }
+        let lines: Vec<Vec<u8>> = []
+        for i in 0..ctrl.cluster.nodes.len() {
+            let n = ctrl.cluster.nodes[i]
+            if (n.flags & CF_REPLICA) != 0u16 && n.master_idx == mi {
+                let b = std.bytes.Bytes.new()
+                b.push_bytes(n.id)
+                b.push_str(" ${n.addr}:${n.port}@${n.bus_port} ${cluster_node_flags_str(n.flags)} ")
+                b.push_bytes(ctrl.cluster.nodes[mi.to_u64()].id)
+                b.push_str(" ${n.ping_sent_ms} ${n.pong_recv_ms} ${n.config_epoch} connected")
+                lines.push(b.view_of().to_vec())
+            }
+        }
+        out.push_str("*${lines.len()}\r\n")
+        for ln in lines { bulk(mut out, ln) }
+    } else if eq_letters(sub, "failover") {
+        let mode: u8 = 1u8
+        if count == 3 {
+            let m = arg(bytes, spans, 2)
+            if eq_letters(m, "force") { mode = 2u8 }
+            else if eq_letters(m, "takeover") { mode = 3u8 }
+            else { fail SyntaxError {} }
+        } else if count > 3 {
+            fail SyntaxError {}
+        }
+        match cluster_handle_failover(mut ctrl.cluster, mode) {
+            .Ok(()) => out.push_str("+OK\r\n"),
+            .Err(msg) => out.push_str("-ERR $msg\r\n"),
+        }
+    } else if eq_ascii_ci(sub, "slot-stats") {
+        if !ctrl.cluster.slot_stats_enabled {
+            out.push_str("-ERR Slot stats are disabled\r\n"); return
+        }
+        let entries: Vec<u64> = []
+        if count >= 4 && eq_ascii_ci(arg(bytes, spans, 2), "slotsrange") {
+            let a_opt = cluster_parse_slot(arg(bytes, spans, 3))
+            let b_opt: Option<u16> = if count >= 5 { cluster_parse_slot(arg(bytes, spans, 4)) } else { .None }
+            let (.Some(a), .Some(b)) = (a_opt, b_opt) else {
+                out.push_str("-ERR Invalid slot range\r\n"); return
+            }
+            if a <= b {
+                for sl in a.to_u64()..(b.to_u64() + 1) {
+                    if entries.len() < 128 { entries.push(sl) }
+                }
+            }
+        } else {
+            for sl in 0..CLUSTER_SLOTS {
+                if ctrl.cluster.slot_cpu_usec[sl] > 0 || ctrl.cluster.slot_keys_written[sl] > 0 || ctrl.cluster.slot_net_bytes[sl] > 0 {
+                    entries.push(sl)
+                    if entries.len() >= 128 { break }
+                }
+            }
+        }
+        out.push_str("*${entries.len()}\r\n")
+        for sl in entries {
+            out.push_str("*2\r\n")
+            number(mut out, sl.to_i64())
+            write_map_header(mut out, 3, session.proto)
+            bulk(mut out, "key-count"); number(mut out, cluster_slot_key_count(store, sl.to_u16()).to_i64())
+            bulk(mut out, "cpu-usec"); number(mut out, ctrl.cluster.slot_cpu_usec[sl].to_i64())
+            bulk(mut out, "network-bytes-out"); number(mut out, ctrl.cluster.slot_net_bytes[sl].to_i64())
+        }
+    } else {
+        out.push_str("-ERR Unknown subcommand or wrong number of arguments for CLUSTER\r\n")
+    }
+}

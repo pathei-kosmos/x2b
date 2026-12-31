@@ -41,14 +41,14 @@ test "handshake and connection commands match RESP2 rules" {
     assert run_session(mut store, mut session, 0, ["SELECT", "16"]) == "-ERR DB index is out of range\r\n"
     assert run_session(mut store, mut session, 0, ["SELECT", "-1"]) == "-ERR DB index is out of range\r\n"
     assert run_session(mut store, mut session, 0, ["SELECT", "abc"]) == "-ERR value is not an integer or out of range\r\n"
-    let expected_hello = "*14\r\n$6\r\nserver\r\n$3\r\nx2b\r\n$7\r\nversion\r\n$5\r\n0.8.0\r\n$5\r\nproto\r\n:2\r\n$2\r\nid\r\n:7\r\n$4\r\nmode\r\n$10\r\nstandalone\r\n$4\r\nrole\r\n$6\r\nmaster\r\n$7\r\nmodules\r\n*0\r\n"
+    let expected_hello = "*14\r\n$6\r\nserver\r\n$3\r\nx2b\r\n$7\r\nversion\r\n$5\r\n0.9.0\r\n$5\r\nproto\r\n:2\r\n$2\r\nid\r\n:7\r\n$4\r\nmode\r\n$10\r\nstandalone\r\n$4\r\nrole\r\n$6\r\nmaster\r\n$7\r\nmodules\r\n*0\r\n"
     assert run_session(mut store, mut session, 0, ["HELLO"]) == expected_hello
     assert run_session(mut store, mut session, 0, ["HELLO", "2"]) == expected_hello
     assert run_session(mut store, mut session, 0, ["HELLO", "2", "SETNAME", "app"]) == expected_hello
     assert run_session(mut store, mut session, 0, ["CLIENT", "GETNAME"]) == "$3\r\napp\r\n"
     assert run_session(mut store, mut session, 0, ["HELLO", "2", "SETNAME", "next", "BAD"]) == "-ERR Syntax error in HELLO option 'BAD'\r\n"
     assert run_session(mut store, mut session, 0, ["CLIENT", "GETNAME"]) == "$3\r\napp\r\n"
-    assert run_session(mut store, mut session, 0, ["HELLO", "3"]) == "%7\r\n$6\r\nserver\r\n$3\r\nx2b\r\n$7\r\nversion\r\n$5\r\n0.8.0\r\n$5\r\nproto\r\n:3\r\n$2\r\nid\r\n:7\r\n$4\r\nmode\r\n$10\r\nstandalone\r\n$4\r\nrole\r\n$6\r\nmaster\r\n$7\r\nmodules\r\n*0\r\n"
+    assert run_session(mut store, mut session, 0, ["HELLO", "3"]) == "%7\r\n$6\r\nserver\r\n$3\r\nx2b\r\n$7\r\nversion\r\n$5\r\n0.9.0\r\n$5\r\nproto\r\n:3\r\n$2\r\nid\r\n:7\r\n$4\r\nmode\r\n$10\r\nstandalone\r\n$4\r\nrole\r\n$6\r\nmaster\r\n$7\r\nmodules\r\n*0\r\n"
     assert run_session(mut store, mut session, 0, ["GET", "missing"]) == "_\r\n"
     assert run_session(mut store, mut session, 0, ["HELLO", "2"]) == expected_hello
     assert run_session(mut store, mut session, 0, ["HELLO", "4"]) == "-NOPROTO unsupported protocol version\r\n"
@@ -157,7 +157,7 @@ test "SET options, millisecond expiry, batch, and admin commands match RESP2 rul
     assert run_command(mut store, 0, ["DBSIZE"]) == ":1\r\n"
     assert run_command(mut store, 0, ["BGREWRITEAOF"]) == "-ERR AOF is not enabled\r\n"
     let info = run_command(mut store, 0, ["INFO"])
-    assert info.contains("x2b_version:0.8.0\r\n")
+    assert info.contains("x2b_version:0.9.0\r\n")
     assert info.contains("used_memory:")
     assert info.contains("maxmemory_policy:noeviction\r\n")
     assert info.contains("db0:keys=1\r\n")
@@ -1211,4 +1211,290 @@ test "OBJECT ENCODING, FREQ, IDLETIME, MEMORY USAGE, INFO memory, and Session.pl
         assert run_feature_cmd(mut store, mut sess, mut ps, mut aof, mut ctrl, 0, ["AUTH", "pw"]) == "+OK\r\n"
         assert sess.plain
     }
+}
+
+@derive(Copy)
+priv struct RealServerNetModel {}
+
+impl verify.Model<Vec<u64>, u64> for RealServerNetModel {
+    fn init(m: Self, mut out: Vec<Vec<u64>>) { out.push([]) }
+
+    fn actions(m: Self, history: Vec<u64>, mut out: Vec<u64>) {
+        if history.len() < 3 {
+            let last_partial = !history.is_empty() && history[history.len() - 1] == 0
+            // 0: partial PING, 1: complete PING, 2: pipelined SET+GET,
+            // 3: short-write flush, 4: Pub/Sub slow-consumer burst, 5: QUIT close.
+            let start: u64 = if last_partial { 1 } else { 0 }
+            for action in start..6 { out.push(action) }
+        }
+    }
+
+    fn step(m: Self, history: Vec<u64>, action: u64) -> Option<Vec<u64>> {
+        let next = history.clone()
+        next.push(action)
+        .Some(move next)
+    }
+
+    fn check(m: Self, history: Vec<u64>, mut broken: Vec<verify.FailureId>) {
+        let err = real_net_trace_ok(history)
+        if err != "" {
+            broken.push(verify.FailureId.invariant("server", .Custom(err)))
+        }
+    }
+}
+
+priv fn real_net_trace_ok(history: Vec<u64>) -> str {
+    provide { std.sys.MemFs(), std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimNetStore(), std.sim.SimClock, std.sim.SimRandom, std.sim.SimNet, std.sim.SimPoll, std.sys.Signals.Test() } {
+        let out_err = try {
+            let addr = std.sys.SocketAddr.localhost(6384)
+            let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listener)
+            std.sys.Net.set_nonblocking(listener, true)?
+            let poll = std.sys.Poll.open()?
+            defer std.sys.Poll.close(mut poll) ?? ()
+            let signals = std.sys.Signals.open([.Int, .Term])?
+            defer std.sys.Signals.close(move signals) ?? ()
+            let server = Server {}
+            let aof = aof_disabled()
+            defer aof_close(move aof)
+            defer close_clients(server.clients)
+            watch(mut poll, listener)?
+            let ready = Vec.with_capacity(std.sys.POLL_BATCH)
+            let small_ps = Limits { arg_limit: 64, bulk_limit: 4096, req_limit: 8192, reply_limit: 8192, tx_bytes: 8192, pubsub_limit: 256 }
+            let ctrl = ServerControl { limits: small_ps }
+            let tls_s: Option<tls.TlsServer> = .None
+            defer tls_close_opt(move tls_s)
+            let tls_slots: Vec<ClientTls> = []
+            let tls_free: Vec<u64> = []
+            defer tls_slots_close_all(move tls_slots)
+
+            let c1 = std.sys.Net.connect(addr, .None)?
+            defer std.sys.Net.close_quiet(move c1)
+            let c2 = std.sys.Net.connect(addr, .None)?
+            defer std.sys.Net.close_quiet(move c2)
+            assert poll_once(mut server, mut aof, listener, -1, tls_s, mut tls_slots, mut tls_free, mut poll, mut ready, signals, mut ctrl)?
+            assert poll_once(mut server, mut aof, listener, -1, tls_s, mut tls_slots, mut tls_free, mut poll, mut ready, signals, mut ctrl)?
+            let c1_open = true
+            let partial = false
+            let expect_c1 = ""
+            let recv_c1 = std.bytes.Bytes.new()
+            for action in history {
+                if !c1_open { break }
+                if action == 0 {
+                    std.sys.Net.send(c1, "*1\r\n$4\r\nPI")?
+                    partial = true
+                } else if action == 1 {
+                    if partial {
+                        std.sys.Net.send(c1, "NG\r\n")?
+                        partial = false
+                    } else {
+                        std.sys.Net.send(c1, "*1\r\n$4\r\nPING\r\n")?
+                    }
+                    expect_c1.push("+PONG\r\n")
+                } else if action == 2 {
+                    if partial {
+                        std.sys.Net.send(c1, "NG\r\n")?
+                        partial = false
+                        expect_c1.push("+PONG\r\n")
+                    }
+                    std.sys.Net.send(c1, "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n*2\r\n$3\r\nGET\r\n$1\r\nk\r\n")?
+                    expect_c1.push("+OK\r\n$1\r\nv\r\n")
+                } else if action == 3 {
+                    if partial {
+                        std.sys.Net.send(c1, "NG\r\n")?
+                        partial = false
+                        expect_c1.push("+PONG\r\n")
+                    }
+                    std.sys.Net.send(c1, "*1\r\n$4\r\nPING\r\n")?
+                    expect_c1.push("+PONG\r\n")
+                    std.sim.TapeCtrl.load([0, 1])
+                    std.sim.NetCtrl.set_faults(std.sim.NetFaults { short_io: true })
+                    assert poll_once(mut server, mut aof, listener, -1, tls_s, mut tls_slots, mut tls_free, mut poll, mut ready, signals, mut ctrl)?
+                    std.sim.NetCtrl.set_faults(std.sim.NetFaults {})
+                } else if action == 4 {
+                    if partial {
+                        std.sys.Net.send(c1, "NG\r\n")?
+                        partial = false
+                        expect_c1.push("+PONG\r\n")
+                    }
+                    std.sys.Net.send(c1, "*2\r\n$9\r\nSUBSCRIBE\r\n$1\r\nc\r\n")?
+                    assert poll_once(mut server, mut aof, listener, -1, tls_s, mut tls_slots, mut tls_free, mut poll, mut ready, signals, mut ctrl)?
+                    let big: Vec<u8> = Vec.filled(400, 'z')
+                    let pub_cmd = std.bytes.Bytes.new()
+                    pub_cmd.push_str("*3\r\n$7\r\nPUBLISH\r\n$1\r\nc\r\n$400\r\n")
+                    pub_cmd.push_bytes(big)
+                    pub_cmd.push_str("\r\n")
+                    std.sys.Net.send(c2, pub_cmd)?
+                    assert poll_once(mut server, mut aof, listener, -1, tls_s, mut tls_slots, mut tls_free, mut poll, mut ready, signals, mut ctrl)?
+                    // Subscriber exceeding pubsub_limit is dropped while publisher stays healthy.
+                    let pub_rep = std.bytes.Bytes.new()
+                    let _ = std.sys.Net.recv_upto(c2, mut pub_rep, 64)?
+                    std.sys.Net.send(c2, "*1\r\n$4\r\nPING\r\n")?
+                    assert poll_once(mut server, mut aof, listener, -1, tls_s, mut tls_slots, mut tls_free, mut poll, mut ready, signals, mut ctrl)?
+                    pub_rep.clear()
+                    let _ = std.sys.Net.recv_upto(c2, mut pub_rep, 64)?
+                    if !pub_rep.to_str()?.contains("+PONG\r\n") { return "missing pong after slow sub drop" }
+                    c1_open = false
+                } else {
+                    if partial {
+                        std.sys.Net.send(c1, "NG\r\n")?
+                        partial = false
+                        expect_c1.push("+PONG\r\n")
+                    }
+                    std.sys.Net.send(c1, "*1\r\n$4\r\nQUIT\r\n")?
+                    expect_c1.push("+OK\r\n")
+                    assert poll_once(mut server, mut aof, listener, -1, tls_s, mut tls_slots, mut tls_free, mut poll, mut ready, signals, mut ctrl)?
+                    c1_open = false
+                }
+                assert poll_once(mut server, mut aof, listener, -1, tls_s, mut tls_slots, mut tls_free, mut poll, mut ready, signals, mut ctrl)?
+            }
+            if c1_open {
+                for _ in 0..8 {
+                    let avail = std.sys.Net.readable(c1)?
+                    if avail > 0 {
+                        let got = std.sys.Net.recv_upto(c1, mut recv_c1, 1024)?
+                        if got == 0 { break }
+                    }
+                    if recv_c1.len() >= expect_c1.len() { break }
+                    assert poll_once(mut server, mut aof, listener, -1, tls_s, mut tls_slots, mut tls_free, mut poll, mut ready, signals, mut ctrl)?
+                }
+                if !std.bytes.eq(recv_c1, expect_c1) { return "reply mismatch: got=${recv_c1.len()} exp=${expect_c1.len()}" }
+            }
+            ""
+        } catch {
+            std.sys.IoError { .. } => "io error",
+            std.Malformed {} => "utf8 error",
+        }
+        out_err
+    }
+}
+
+test "model check real server network framing, short writes, and slow Pub/Sub" {
+    let spec = verify.spec<RealServerNetModel, Vec<u64>, u64>(RealServerNetModel {})
+    let graph = spec.explore(verify.ExploreOptions {})
+    assert graph.is_exhausted()
+    assert graph.states_len() == 247
+}
+
+@derive(Copy, std.Eq, std.Hash)
+priv struct ReplBacklogModelState {
+    base: u64 = 0,
+    tail: u64 = 0,
+    cap: u64 = 4,
+    r0: u64 = 0,
+    r1: u64 = 0,
+    steps: u64 = 0,
+}
+
+@derive(Copy)
+priv struct ReplBacklogModel {}
+
+impl verify.Model<ReplBacklogModelState, u64> for ReplBacklogModel {
+    fn init(m: Self, mut out: Vec<ReplBacklogModelState>) {
+        out.push(ReplBacklogModelState {})
+    }
+
+    fn actions(m: Self, s: ReplBacklogModelState, mut out: Vec<u64>) {
+        if s.steps >= 5 { return }
+        for a in 0..4 { out.push(a) }
+    }
+
+    fn step(m: Self, s: ReplBacklogModelState, action: u64) -> Option<ReplBacklogModelState> {
+        let next = s
+        next.steps += 1
+        if action == 0 || action == 1 {
+            let n: u64 = if action == 0 { 1 } else { 3 }
+            next.tail += n
+            if next.tail - next.base > next.cap {
+                next.base = next.tail - next.cap
+            }
+        } else if action == 2 {
+            if next.r0 >= next.base && next.r0 < next.tail { next.r0 += 1 }
+        } else if action == 3 {
+            if next.r1 >= next.base && next.r1 < next.tail { next.r1 += 1 }
+        }
+        .Some(next)
+    }
+
+    fn check(m: Self, s: ReplBacklogModelState, mut broken: Vec<verify.FailureId>) {
+        if s.tail < s.base || s.tail - s.base > s.cap {
+            broken.push(verify.FailureId.invariant("backlog", .Custom("window exceeds capacity")))
+        }
+        if s.r0 > s.tail || s.r1 > s.tail {
+            broken.push(verify.FailureId.invariant("backlog", .Custom("reader advanced past tail")))
+        }
+    }
+}
+
+test "ReplBacklogModel verifies wrap-around, cursors, and full-resync fallback" {
+    let spec = verify.spec<ReplBacklogModel, ReplBacklogModelState, u64>(ReplBacklogModel {})
+    let graph = spec.explore(verify.ExploreOptions {})
+    assert graph.is_exhausted()
+    assert graph.states_len() > 20
+    let b = ReplBacklog { active: true, max_bytes: 8, replid: "1111111111111111111111111111111111111111" }
+    backlog_append(mut b, "0123456789")
+    assert !backlog_can_partial(b, b.replid, 0)
+    assert backlog_can_partial(b, b.replid, b.tail_offset.to_i64())
+}
+
+@derive(Copy, std.Eq, std.Hash)
+priv struct ClusterElectionState {
+    last_vote_0: u64 = 0,
+    last_vote_1: u64 = 0,
+    last_vote_2: u64 = 0,
+    votes_c0: u64 = 0,
+    votes_c1: u64 = 0,
+    epoch: u64 = 1,
+    steps: u64 = 0,
+}
+
+@derive(Copy)
+priv struct ClusterElectionModel {}
+
+impl verify.Model<ClusterElectionState, u64> for ClusterElectionModel {
+    fn init(m: Self, mut out: Vec<ClusterElectionState>) {
+        out.push(ClusterElectionState {})
+    }
+
+    fn actions(m: Self, s: ClusterElectionState, mut out: Vec<u64>) {
+        if s.steps >= 4 { return }
+        for a in 0..7 { out.push(a) }
+    }
+
+    fn step(m: Self, s: ClusterElectionState, action: u64) -> Option<ClusterElectionState> {
+        let next = s
+        next.steps += 1
+        if action == 6 {
+            next.epoch += 1
+            next.votes_c0 = 0
+            next.votes_c1 = 0
+            return .Some(next)
+        }
+        let voter = action % 3
+        let cand = action / 3
+        let lv = if voter == 0 { next.last_vote_0 } else if voter == 1 { next.last_vote_1 } else { next.last_vote_2 }
+        if next.epoch <= lv { return .Some(next) }
+        if voter == 0 { next.last_vote_0 = next.epoch }
+        else if voter == 1 { next.last_vote_1 = next.epoch }
+        else { next.last_vote_2 = next.epoch }
+        if cand == 0 { next.votes_c0 += 1 } else { next.votes_c1 += 1 }
+        .Some(next)
+    }
+
+    fn check(m: Self, s: ClusterElectionState, mut broken: Vec<verify.FailureId>) {
+        let quorum: u64 = 3 / 2 + 1
+        if s.last_vote_0 > s.epoch || s.last_vote_1 > s.epoch || s.last_vote_2 > s.epoch {
+            broken.push(verify.FailureId.invariant("cluster", .Custom("vote epoch ahead of current epoch")))
+        }
+        if s.votes_c0 >= quorum && s.votes_c1 >= quorum {
+            broken.push(verify.FailureId.invariant("cluster", .Custom("dual leader elected in same epoch")))
+        }
+    }
+}
+
+test "ClusterElectionModel verifies quorum and single leader per epoch" {
+    let spec = verify.spec<ClusterElectionModel, ClusterElectionState, u64>(ClusterElectionModel {})
+    let graph = spec.explore(verify.ExploreOptions {})
+    assert graph.is_exhausted()
+    assert graph.states_len() > 20
 }

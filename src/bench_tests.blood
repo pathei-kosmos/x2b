@@ -202,3 +202,21 @@ pub fn bench_bitop_xor_16k(mut b: std.perf.Bencher) -> u64 {
     }
     std.u64.black_box(dst[0].to_u64() ^ dst[16383].to_u64())
 }
+
+pub fn bench_arset_arget(mut b: std.perf.Bencher) -> u64 {
+    let a = ArrayVal {}
+    for k in 0..256 {
+        let _ = array_set(mut a, k * 4, "seed")
+    }
+    let i: u64 = 0
+    let acc: u64 = 0
+    while b.step() {
+        let idx = (i * 7) % 1024
+        let _ = array_set(mut a, idx, "val")
+        if array_get(a, idx) is .Some(v) {
+            acc = acc ^ v.len()
+        }
+        i += 1
+    }
+    std.u64.black_box(acc)
+}

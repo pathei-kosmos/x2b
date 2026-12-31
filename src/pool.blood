@@ -1,0 +1,265 @@
+namespace x2b
+
+// PoolRef packs a BytePool allocation into one 64-bit word (Entry stays 24 bytes):
+// bit 63 == 0 (shared chunk): bits 0..20 len (21b), 21..38 off (18b), 39..62 chunk (24b).
+// bit 63 == 1 (dedicated chunk, off == 0): bits 0..30 len (31b), 31..62 chunk (32b).
+// Dedicated allocations > CHUNK_SIZE bypass shared chunks so freeing unmaps immediately.
+
+priv const CHUNK_SIZE: u64 = 262144
+priv const REF_DEDICATED_BIT: u64 = 0x8000000000000000u64
+priv const REF_LEN_MASK: u64 = 0x1fffffu64
+priv const REF_OFF_SHIFT: u64 = 21
+priv const REF_OFF_MASK: u64 = 0x3ffffu64
+priv const REF_CHUNK_SHIFT: u64 = 39
+priv const REF_CHUNK_MASK: u64 = 0xffffffu64
+priv const REF_DED_LEN_MASK: u64 = 0x7fffffffu64
+priv const REF_DED_CHUNK_SHIFT: u64 = 31
+priv const REF_DED_CHUNK_MASK: u64 = 0xffffffffu64
+priv const POOL_MAX_DED_LEN: u64 = REF_DED_LEN_MASK
+
+@derive(Copy)
+@repr(transparent)
+struct PoolRef {
+    raw: u64,
+}
+
+@inline
+fn PoolRef.empty() -> PoolRef {
+    PoolRef { raw: 0u64 }
+}
+
+@inline
+fn PoolRef.pack(chunk: u64, off: u64, len: u64) -> PoolRef {
+    if len > CHUNK_SIZE {
+        PoolRef { raw: REF_DEDICATED_BIT | ((chunk & REF_DED_CHUNK_MASK) << REF_DED_CHUNK_SHIFT) | (len & REF_DED_LEN_MASK) }
+    } else {
+        PoolRef { raw: ((chunk & REF_CHUNK_MASK) << REF_CHUNK_SHIFT) | ((off & REF_OFF_MASK) << REF_OFF_SHIFT) | (len & REF_LEN_MASK) }
+    }
+}
+
+@inline
+fn PoolRef.is_dedicated(r: PoolRef) -> bool {
+    (r.raw & REF_DEDICATED_BIT) != 0u64
+}
+
+@inline
+fn PoolRef.len(r: PoolRef) -> u64 {
+    if r.is_dedicated() {
+        r.raw & REF_DED_LEN_MASK
+    } else {
+        r.raw & REF_LEN_MASK
+    }
+}
+
+@inline
+fn PoolRef.off(r: PoolRef) -> u64 {
+    if r.is_dedicated() {
+        0u64
+    } else {
+        (r.raw >> REF_OFF_SHIFT) & REF_OFF_MASK
+    }
+}
+
+@inline
+fn PoolRef.chunk(r: PoolRef) -> u64 {
+    if r.is_dedicated() {
+        (r.raw >> REF_DED_CHUNK_SHIFT) & REF_DED_CHUNK_MASK
+    } else {
+        (r.raw >> REF_CHUNK_SHIFT) & REF_CHUNK_MASK
+    }
+}
+
+@inline
+fn PoolRef.is_empty(r: PoolRef) -> bool {
+    r.len() == 0u64
+}
+
+
+priv struct Chunk {
+    data: Vec<u8> = [],
+    live_bytes: u32 = 0u32,
+}
+
+priv struct BytePool {
+    chunks: Vec<Chunk> = [],
+    free_chunks: Vec<u32> = [],
+    active: u64 = 0,
+    has_active: bool = false,
+    live_bytes: u64 = 0,
+    used_bytes: u64 = 0,
+}
+
+@inline
+@overflow(wrap)
+priv fn ref_from_word(raw: u64) -> PoolRef {
+    PoolRef { raw }
+}
+
+
+priv fn pool_ensure_room(mut pool: BytePool, len: u64) -> u64 {
+    if pool.has_active && pool.chunks[pool.active].data.len() + len <= CHUNK_SIZE {
+        pool.active
+    } else if !pool.free_chunks.is_empty() {
+        let last = pool.free_chunks.len() - 1
+        let reused = pool.free_chunks[last].to_u64()
+        pool.free_chunks.truncate(last)
+        let data: Vec<u8> = Vec.with_capacity_u8(CHUNK_SIZE)
+        pool.chunks[reused].data = move data
+        pool.chunks[reused].live_bytes = 0u32
+        pool.active = reused
+        pool.has_active = true
+        reused
+    } else {
+        let next = pool.chunks.len()
+        let data: Vec<u8> = Vec.with_capacity_u8(CHUNK_SIZE)
+        pool.chunks.push(Chunk { data: move data, live_bytes: 0u32 })
+        pool.active = next
+        pool.has_active = true
+        next
+    }
+}
+
+priv fn pool_alloc_dedicated(mut pool: BytePool, bytes: [u8]) -> PoolRef {
+    let len = bytes.len()
+    assert len <= POOL_MAX_DED_LEN
+    let data: Vec<u8> = Vec.with_capacity_u8(len)
+    data.push_bytes(bytes)
+    let cid = if !pool.free_chunks.is_empty() {
+        let last = pool.free_chunks.len() - 1
+        let reused = pool.free_chunks[last].to_u64()
+        pool.free_chunks.truncate(last)
+        pool.chunks[reused].data = move data
+        pool.chunks[reused].live_bytes = len.to_u32()
+        reused
+    } else {
+        let next = pool.chunks.len()
+        pool.chunks.push(Chunk { data: move data, live_bytes: len.to_u32() })
+        next
+    }
+    pool.live_bytes += len
+    pool.used_bytes += len
+    PoolRef.pack(cid, 0, len)
+}
+
+priv fn pool_alloc(mut pool: BytePool, bytes: [u8]) -> PoolRef {
+    let len = bytes.len()
+    if len == 0 { return PoolRef.empty() }
+    if len > CHUNK_SIZE {
+        return pool_alloc_dedicated(mut pool, bytes)
+    }
+    let cid = pool_ensure_room(mut pool, len)
+    let off = pool.chunks[cid].data.len()
+    pool.chunks[cid].data.push_bytes(bytes)
+    pool.chunks[cid].live_bytes = (pool.chunks[cid].live_bytes.to_u64() + len).to_u32()
+    pool.live_bytes += len
+    pool.used_bytes += len
+    PoolRef.pack(cid, off, len)
+}
+
+priv fn pool_alloc_pair(mut pool: BytePool, key: [u8], value: [u8]) -> (PoolRef, PoolRef) {
+    let klen = key.len()
+    let vlen = value.len()
+    let total = klen + vlen
+    if total == 0 { return (PoolRef.empty(), PoolRef.empty()) }
+    if klen == 0 { return (PoolRef.empty(), pool_alloc(mut pool, value)) }
+    if vlen == 0 { return (pool_alloc(mut pool, key), PoolRef.empty()) }
+    if total > CHUNK_SIZE {
+        return (pool_alloc(mut pool, key), pool_alloc(mut pool, value))
+    }
+    let cid = pool_ensure_room(mut pool, total)
+    let koff = pool.chunks[cid].data.len()
+    pool.chunks[cid].data.push_bytes(key)
+    let voff = pool.chunks[cid].data.len()
+    pool.chunks[cid].data.push_bytes(value)
+    pool.chunks[cid].live_bytes = (pool.chunks[cid].live_bytes.to_u64() + total).to_u32()
+    pool.live_bytes += total
+    pool.used_bytes += total
+    (PoolRef.pack(cid, koff, klen), PoolRef.pack(cid, voff, vlen))
+}
+
+priv fn pool_free(mut pool: BytePool, r: PoolRef) {
+    let len = r.len()
+    if len == 0 { return }
+    let cid = r.chunk()
+    pool.chunks[cid].live_bytes = (pool.chunks[cid].live_bytes.to_u64() - len).to_u32()
+    pool.live_bytes -= len
+    if pool.chunks[cid].live_bytes == 0u32 {
+        pool.used_bytes -= pool.chunks[cid].data.len()
+        if pool.has_active && pool.active == cid {
+            pool.chunks[cid].data.clear()
+        } else {
+            pool.chunks[cid].data = []
+            pool.free_chunks.push(cid.to_u32())
+        }
+    }
+}
+
+@inline
+priv fn pool_set_byte(mut pool: BytePool, r: PoolRef, byte_idx: u64, val: u8) {
+    pool.chunks[r.chunk()].data[r.off() + byte_idx] = val
+}
+
+@inline
+priv fn pool_copy_into(mut pool: BytePool, r: PoolRef, offset: u64, src: [u8]) {
+    if src.len() > 0 {
+        std.Vec.copy_from_slice(mut pool.chunks[r.chunk()].data, r.off() + offset, src, 0, src.len())
+    }
+}
+
+priv fn pool_overwrite(mut pool: BytePool, old_ref: PoolRef, new_bytes: [u8]) -> PoolRef {
+    let nlen = new_bytes.len()
+    if nlen == 0 {
+        pool_free(mut pool, old_ref)
+        return PoolRef.empty()
+    }
+    let olen = old_ref.len()
+    if olen > CHUNK_SIZE && nlen <= CHUNK_SIZE {
+        let fresh = pool_alloc(mut pool, new_bytes)
+        pool_free(mut pool, old_ref)
+        return fresh
+    }
+    if olen > CHUNK_SIZE && nlen > CHUNK_SIZE && nlen * 2 < olen {
+        let fresh = pool_alloc_dedicated(mut pool, new_bytes)
+        pool_free(mut pool, old_ref)
+        return fresh
+    }
+    if olen >= nlen {
+        let cid = old_ref.chunk()
+        let off = old_ref.off()
+        std.Vec.copy_from_slice(mut pool.chunks[cid].data, off, new_bytes, 0, nlen)
+        let saved = olen - nlen
+        pool.chunks[cid].live_bytes = (pool.chunks[cid].live_bytes.to_u64() - saved).to_u32()
+        pool.live_bytes -= saved
+        PoolRef.pack(cid, off, nlen)
+    } else {
+        let fresh = pool_alloc(mut pool, new_bytes)
+        pool_free(mut pool, old_ref)
+        fresh
+    }
+}
+
+@inline
+priv fn pool_slice(pool: BytePool, r: PoolRef) -> [u8] from { pool } {
+    let len = r.len()
+    if len == 0 { return [] }
+    let cid = r.chunk()
+    let off = r.off()
+    pool.chunks[cid].data[off..off + len]
+}
+
+priv fn is_sparse_chunk(pool: BytePool, r: PoolRef) -> bool {
+    if r.is_empty() { return false }
+    let cid = r.chunk()
+    if pool.has_active && cid == pool.active { return false }
+    if pool.chunks[cid].data.len() > CHUNK_SIZE { return false }
+    pool.chunks[cid].live_bytes.to_u64() * 4 < pool.chunks[cid].data.len()
+}
+
+priv fn pool_relocate(mut pool: BytePool, mut scratch: Vec<u8>, old_ref: PoolRef) -> PoolRef {
+    scratch.clear()
+    scratch.push_bytes(pool_slice(pool, old_ref))
+    let fresh = pool_alloc(mut pool, scratch)
+    pool_free(mut pool, old_ref)
+    fresh
+}
+

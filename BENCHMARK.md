@@ -93,7 +93,7 @@ Experimental checks include `30` other Blood unit, `std.sim`, `std.sys.MemFs`, a
 
 ## Reproduce
 
-Put `blood` (`0.0.26`) on `PATH` and run the commands below against fresh disposable servers on loopback ports `6380` and `16380`. `scripts/bench.py` compiles x2b once with `blood build x2b.main --release --opt 3 --lto thin` before running measurements. Ignore the harmless `CONFIG` warning printed by `redis-benchmark`.
+Put `blood` (`0.0.28`) on `PATH` and run the commands below against fresh disposable servers on loopback ports `6380` and `16380`. `scripts/bench.py` compiles x2b once with `blood build x2b.main --release --opt 3 --lto thin` before running measurements. Ignore the harmless `CONFIG` warning printed by `redis-benchmark`.
 
 ```bash
 export PATH="$HOME/.blood/bin:$PATH"

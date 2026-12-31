@@ -1,0 +1,1591 @@
+namespace x2b
+
+// Hash commands including packed-listpack promotion, per-field TTLs, and HGETEX/HSETEX.
+
+priv fn hash_field_expiry_at(store: Store, idx: u64, field: [u8]) -> i64 {
+    let e = store.entries[idx]
+    if !(e.meta.kind() is .Hash) { return NO_EXPIRY }
+    let h = store.hashes[e.val_word]
+    if h.field_exp_count == 0 { return NO_EXPIRY }
+    let h32 = hash_key(store.sip_key, field)
+    match hash_val_find(h, field, h32) {
+        .Some((fidx, _)) => hash_val_field_expiry(h, fidx),
+        .None => NO_EXPIRY,
+    }
+}
+
+priv fn hash_live_field_check(mut store: Store, idx: u64, key: [u8], field: [u8], now_ms: i64) -> Option<u64> {
+    let e = store.entries[idx]
+    if !(e.meta.kind() is .Hash) { return .Some(idx) }
+    let hid = e.val_word
+    if store.hashes[hid].field_exp_count == 0 { return .Some(idx) }
+    let h32 = hash_key(store.sip_key, field)
+    let .Some((fidx, _)) = hash_val_find(store.hashes[hid], field, h32) else { return .Some(idx) }
+    if !hash_val_field_is_expired(store.hashes[hid], fidx, now_ms) { return .Some(idx) }
+    let prev_exp = store.hashes[hid].field_exp_count
+    let old_cost = store.hashes[hid].byte_cost
+    let _ = hash_val_del(mut store.hashes[hid], store.sip_key, field)
+    adjust_used_bytes(mut store, old_cost, store.hashes[hid].byte_cost)
+    note_hash_exp_transition(mut store, prev_exp, store.hashes[hid].field_exp_count)
+    if store.hashes[hid].fields.is_empty() {
+        let _ = remove_key(mut store, key)
+        return .None
+    }
+    .Some(idx)
+}
+
+priv fn hash_write_field(store: Store, idx: u64, field: [u8], proto: Proto, mut out: std.bytes.Bytes) {
+    let e = store.entries[idx]
+    match e.meta.kind() {
+        .HashPacked => {
+            match hash_packed_get(pool_slice(store.pool, ref_from_word(e.val_word)), field) {
+                .Some(v) => bulk(mut out, v),
+                .None => write_null(mut out, proto),
+            }
+        },
+        .Hash => {
+            match hash_val_get(store.hashes[e.val_word], store.sip_key, field) {
+                .Some(v) => bulk(mut out, v),
+                .None => write_null(mut out, proto),
+            }
+        },
+        _ => write_null(mut out, proto),
+    }
+}
+
+priv fn hash_field_vlen(store: Store, idx: u64, field: [u8]) -> Option<u64> {
+    let e = store.entries[idx]
+    match e.meta.kind() {
+        .HashPacked => {
+            match hash_packed_get(pool_slice(store.pool, ref_from_word(e.val_word)), field) {
+                .Some(v) => .Some(v.len()),
+                .None => .None,
+            }
+        },
+        .Hash => {
+            match hash_val_get(store.hashes[e.val_word], store.sip_key, field) {
+                .Some(v) => .Some(v.len()),
+                .None => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn hash_get_field_copy(store: Store, idx: u64, field: [u8]) -> Option<Vec<u8>> {
+    let e = store.entries[idx]
+    match e.meta.kind() {
+        .HashPacked => {
+            match hash_packed_get(pool_slice(store.pool, ref_from_word(e.val_word)), field) {
+                .Some(v) => .Some(v.to_vec()),
+                .None => .None,
+            }
+        },
+        .Hash => {
+            match hash_val_get(store.hashes[e.val_word], store.sip_key, field) {
+                .Some(v) => .Some(v.to_vec()),
+                .None => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn hash_len_at(store: Store, idx: u64) -> u64 {
+    let e = store.entries[idx]
+    match e.meta.kind() {
+        .HashPacked => hash_packed_count(pool_slice(store.pool, ref_from_word(e.val_word))),
+        .Hash => store.hashes[e.val_word].fields.len(),
+        _ => 0,
+    }
+}
+
+priv fn hash_can_fit_arena_at(store: Store, existing: Option<u64>, add_bytes: u64) -> bool {
+    if add_bytes > ARENA_MAX_BYTES { return false }
+    let .Some(idx) = existing else { return true }
+    let e = store.entries[idx]
+    match e.meta.kind() {
+        .Hash => hash_val_can_fit_arena(store.hashes[e.val_word], add_bytes),
+        .HashPacked => ref_from_word(e.val_word).len() <= ARENA_MAX_BYTES - add_bytes,
+        _ => false,
+    }
+}
+
+priv fn hash_write_mem_delta(
+    store: Store,
+    existing: Option<u64>,
+    key_len: u64,
+    new_fields: u64,
+    grow_bytes: u64,
+    will_promote: bool,
+    will_have_exp: bool,
+) -> u64 {
+    match existing {
+        .None => {
+            if new_fields == 0 { return 0 }
+            if will_promote || will_have_exp {
+                ENTRY_OVERHEAD + key_len + COLL_OVERHEAD + new_fields * (if will_have_exp { 28 } else { 20 }) + grow_bytes
+            } else {
+                ENTRY_OVERHEAD + key_len + 2 + new_fields * 4 + grow_bytes
+            }
+        },
+        .Some(idx) => {
+            let e = store.entries[idx]
+            if e.meta.kind() is .HashPacked {
+                let pr = pool_slice(store.pool, ref_from_word(e.val_word))
+                let old_len = pr.len()
+                let old_cnt = hash_packed_count(pr)
+                if !will_promote && !will_have_exp {
+                    return new_fields * 4 + grow_bytes
+                }
+                let old_live = old_len - 2 - old_cnt * 4
+                let after_cnt = old_cnt + new_fields
+                let after_cost = COLL_OVERHEAD + old_live + grow_bytes + after_cnt * (if will_have_exp { 28 } else { 20 })
+                if after_cost > old_len { after_cost - old_len } else { 0 }
+            } else {
+                let h = store.hashes[e.val_word]
+                let had_exp = h.field_exp_count > 0
+                let per_new: u64 = if had_exp || will_have_exp { 28 } else { 20 }
+                let exp_table: u64 = if !had_exp && will_have_exp { h.fields.len() * 8 } else { 0 }
+                exp_table + new_fields * per_new + grow_bytes
+            }
+        },
+    }
+}
+
+priv fn zset_add_mem_delta(
+    store: Store,
+    existing: Option<u64>,
+    key_len: u64,
+    new_cnt: u64,
+    new_bytes: u64,
+) -> u64 {
+    if new_cnt == 0 { return 0 }
+    let base: u64 = (if existing is .None { ENTRY_OVERHEAD + COLL_OVERHEAD + key_len } else { 0 }) + new_cnt * 24 + new_bytes
+    let cur_len: u64 = 0
+    let cur_small: u64 = 0
+    let cur_nodes: u64 = 0
+    let free_nodes: u64 = 0
+    if existing is .Some(idx) {
+        let z = store.zsets[store.entries[idx].val_word]
+        cur_len = zset_val_len(z)
+        cur_small = z.small.len()
+        cur_nodes = z.nodes.len()
+        free_nodes = z.free_nodes.len()
+    }
+    let after_len = cur_len + new_cnt
+    if cur_nodes == 0 && after_len <= ZSET_SMALL_MAX {
+        return base + new_cnt * 4
+    }
+    if cur_nodes == 0 {
+        let est_nodes = (after_len + ZSET_HALF - 1) / ZSET_HALF + after_len / (ZSET_HALF * ZSET_HALF) + 2
+        let tree_after = est_nodes * 128
+        let tree_before = cur_small * 4
+        return base + (if tree_after > tree_before { tree_after - tree_before } else { 0 })
+    }
+    let extra_nodes = (new_cnt + ZSET_HALF - 1) / ZSET_HALF + 1
+    let net_nodes = if extra_nodes > free_nodes { extra_nodes - free_nodes } else { 0 }
+    base + net_nodes * 128
+}
+
+priv fn hash_single_write_est(store: Store, existing: Option<u64>, key: [u8], field: [u8], val: [u8]) -> u64 {
+    match existing {
+        .None => {
+            let will_promote = field.len() > 65535 || val.len() > 65535 || 6 + field.len() + val.len() > HASH_PACKED_MAX_BYTES
+            hash_write_mem_delta(store, .None, key.len(), 1, field.len() + val.len(), will_promote, false)
+        },
+        .Some(idx) => {
+            let new_fields: u64 = 0
+            let grow_bytes: u64 = match hash_field_vlen(store, idx, field) {
+                .Some(old_vlen) => if val.len() > old_vlen { val.len() - old_vlen } else { 0 },
+                .None => {
+                    new_fields = 1
+                    field.len() + val.len()
+                },
+            }
+            let will_promote = false
+            if entry_kind(store, idx) is .HashPacked {
+                let pr = pool_slice(store.pool, ref_from_word(store.entries[idx].val_word))
+                will_promote = !hash_packed_can_fit(pr, field, val)
+            }
+            hash_write_mem_delta(store, existing, key.len(), new_fields, grow_bytes, will_promote, false)
+        },
+    }
+}
+
+priv fn hash_set_field_with_hash(mut store: Store, key: [u8], h32: u64, field: [u8], value: [u8], now_ms: i64) -> bool fails { WrongType, OutOfMemory } {
+    if table_find_entry(store, key, h32) is .Some(found) {
+        if entry_is_expired(store, found.entry, now_ms) {
+            remove_slot(mut store, found.entry, found.slot)
+        } else {
+            let idx = found.entry
+            let e = store.entries[idx]
+            let k = e.meta.kind()
+            if k is .HashPacked {
+                let old_ref = ref_from_word(e.val_word)
+                let old_len = old_ref.len()
+                if hash_packed_find(pool_slice(store.pool, old_ref), field) is .Some((_, vstart, old_vlen)) {
+                    if value.len() == old_vlen {
+                        pool_copy_into(mut store.pool, old_ref, vstart, value)
+                        touch_entry(mut store, idx, now_ms)
+                        note_key_mutated(mut store, key)
+                        return false
+                    }
+                }
+                if hash_packed_can_fit(pool_slice(store.pool, old_ref), field, value) {
+                    let added = hash_packed_set_into(pool_slice(store.pool, old_ref), field, value, mut store.scratch)
+                    let new_ref = pool_overwrite(mut store.pool, old_ref, store.scratch)
+                    store.entries[idx].val_word = new_ref.raw
+                    touch_entry(mut store, idx, now_ms)
+                    adjust_used_bytes(mut store, old_len, new_ref.len())
+                    note_key_mutated(mut store, key)
+                    return added
+                } else {
+                    let promoted = hash_promote_from_packed(pool_slice(store.pool, old_ref), store.sip_key)?
+                    let added = hash_val_set(mut promoted, store.sip_key, field, value)?
+                    let new_cost = promoted.byte_cost
+                    let hid = alloc_hash_slot(mut store, move promoted)
+                    pool_free(mut store.pool, old_ref)
+                    store.entries[idx].val_word = hid.to_u64()
+                    store.entries[idx].meta = store.entries[idx].meta.with_kind(.Hash, e.meta.access())
+                    touch_entry(mut store, idx, now_ms)
+                    adjust_used_bytes(mut store, old_len, new_cost)
+                    note_key_mutated(mut store, key)
+                    return added
+                }
+            } else if k is .Hash {
+                let hid = e.val_word
+                let prev_exp = store.hashes[hid].field_exp_count
+                let was_expired = false
+                if prev_exp > 0 {
+                    let fh = hash_key(store.sip_key, field)
+                    if hash_val_find(store.hashes[hid], field, fh) is .Some((fidx, _)) {
+                        was_expired = hash_val_field_is_expired(store.hashes[hid], fidx, now_ms)
+                    }
+                }
+                let old_cost = store.hashes[hid].byte_cost
+                let added = hash_val_set(mut store.hashes[hid], store.sip_key, field, value)?
+                let new_cost = store.hashes[hid].byte_cost
+                note_hash_exp_transition(mut store, prev_exp, store.hashes[hid].field_exp_count)
+                touch_entry(mut store, idx, now_ms)
+                adjust_used_bytes(mut store, old_cost, new_cost)
+                note_key_mutated(mut store, key)
+                return added || was_expired
+            } else {
+                fail WrongType {}
+            }
+        }
+    }
+    if field.len() <= 65535 && value.len() <= 65535 && 6 + field.len() + value.len() <= HASH_PACKED_MAX_BYTES {
+        let buf = std.bytes.Bytes.with_capacity(6 + field.len() + value.len())
+        buf.push_u16_le(1u16)
+        buf.push_u16_le(field.len().to_u16())
+        buf.push_u16_le(value.len().to_u16())
+        buf.push_bytes(field)
+        buf.push_bytes(value)
+        let pref = pool_alloc(mut store.pool, buf)
+        let _ = insert_raw_entry_with_hash(mut store, key, h32, .HashPacked, pref.raw, pref.len(), NO_EXPIRY, now_ms)
+    } else {
+        let h = HashVal {}
+        let _ = hash_val_set(mut h, store.sip_key, field, value)?
+        let cost = h.byte_cost
+        let hid = alloc_hash_slot(mut store, move h)
+        let _ = insert_raw_entry_with_hash(mut store, key, h32, .Hash, hid.to_u64(), cost, NO_EXPIRY, now_ms)
+    }
+    note_key_mutated(mut store, key)
+    true
+}
+
+priv fn hash_set_field(mut store: Store, key: [u8], field: [u8], value: [u8], now_ms: i64) -> bool fails { WrongType, OutOfMemory } {
+    let h32 = hash_key(store.sip_key, key)
+    hash_set_field_with_hash(mut store, key, h32, field, value, now_ms)?
+}
+
+priv fn hash_del_field_with_hash(mut store: Store, key: [u8], h32: u64, field: [u8], now_ms: i64) -> bool fails { WrongType } {
+    let .Some(found) = lookup_slot_with_hash(mut store, key, now_ms, h32) else { return false }
+    let idx = found.entry
+    let e = store.entries[idx]
+    let k = e.meta.kind()
+    if k is .HashPacked {
+        let old_ref = ref_from_word(e.val_word)
+        let old_len = old_ref.len()
+        if !hash_packed_del_into(pool_slice(store.pool, old_ref), field, mut store.scratch) { return false }
+        let new_ref = pool_overwrite(mut store.pool, old_ref, store.scratch)
+        store.entries[idx].val_word = new_ref.raw
+        adjust_used_bytes(mut store, old_len, new_ref.len())
+        if hash_packed_count(store.scratch) == 0 {
+            remove_slot_and_shrink(mut store, idx, found.slot)
+        } else {
+            note_key_mutated(mut store, key)
+        }
+        true
+    } else if k is .Hash {
+        let hid = e.val_word
+        let prev_exp = store.hashes[hid].field_exp_count
+        let was_expired = false
+        if prev_exp > 0 {
+            let fh = hash_key(store.sip_key, field)
+            if hash_val_find(store.hashes[hid], field, fh) is .Some((fidx, _)) {
+                was_expired = hash_val_field_is_expired(store.hashes[hid], fidx, now_ms)
+            }
+        }
+        let old_cost = store.hashes[hid].byte_cost
+        if !hash_val_del(mut store.hashes[hid], store.sip_key, field) { return false }
+        let new_cost = store.hashes[hid].byte_cost
+        adjust_used_bytes(mut store, old_cost, new_cost)
+        note_hash_exp_transition(mut store, prev_exp, store.hashes[hid].field_exp_count)
+        if store.hashes[hid].fields.is_empty() {
+            remove_slot_and_shrink(mut store, idx, found.slot)
+        } else {
+            if hash_val_can_demote(store.hashes[hid]) {
+                hash_val_demote_into(store.hashes[hid], mut store.scratch)
+                let pref = pool_alloc(mut store.pool, store.scratch)
+                hash_val_reset(mut store.hashes[hid])
+                store.free_hashes.push(hid.to_u32())
+                store.entries[idx].val_word = pref.raw
+                store.entries[idx].meta = store.entries[idx].meta.with_kind(.HashPacked, store.entries[idx].meta.access())
+                adjust_used_bytes(mut store, new_cost, pref.len())
+            }
+            note_key_mutated(mut store, key)
+        }
+        !was_expired
+    } else {
+        fail WrongType {}
+    }
+}
+
+priv fn hash_del_field(mut store: Store, key: [u8], field: [u8], now_ms: i64) -> bool fails { WrongType } {
+    let h32 = hash_key(store.sip_key, key)
+    hash_del_field_with_hash(mut store, key, h32, field, now_ms)?
+}
+
+@derive(Copy)
+priv struct HashExpSpec {
+    mode: u8, // 0=none, 1=set, 2=persist, 3=keepttl
+    end_ms: i64,
+}
+
+@cold
+priv fn parse_hash_exp_opt(
+    bytes: [u8],
+    spans: [Span],
+    mut pos: u64,
+    end_pos: u64,
+    now_ms: i64,
+    wall_offset_ms: i64,
+    allow_keep: bool,
+    allow_persist: bool,
+) -> HashExpSpec fails { SyntaxError, InvalidInteger, InvalidExpiry } {
+    let spec = HashExpSpec { mode: 0u8, end_ms: NO_EXPIRY }
+    if pos >= end_pos { return spec }
+    let opt = arg(bytes, spans, pos)
+    if allow_persist && eq_letters(opt, "persist") {
+        pos += 1
+        return HashExpSpec { mode: 2u8, end_ms: NO_EXPIRY }
+    }
+    if allow_keep && eq_letters(opt, "keepttl") {
+        pos += 1
+        return HashExpSpec { mode: 3u8, end_ms: NO_EXPIRY }
+    }
+    if eq_letters(opt, "ex") || eq_letters(opt, "px") {
+        if pos + 1 >= end_pos { fail SyntaxError {} }
+        let unit_ms: i64 = if eq_letters(opt, "ex") { 1000 } else { 1 }
+        let dur = integer(arg(bytes, spans, pos + 1))?
+        if dur <= 0 { fail InvalidExpiry {} }
+        let end = deadline_checked(now_ms, dur, unit_ms, wall_offset_ms)?
+        pos += 2
+        return HashExpSpec { mode: 1u8, end_ms: end }
+    }
+    if eq_letters(opt, "exat") || eq_letters(opt, "pxat") {
+        if pos + 1 >= end_pos { fail SyntaxError {} }
+        let unit_ms: i64 = if eq_letters(opt, "exat") { 1000 } else { 1 }
+        let ts = integer(arg(bytes, spans, pos + 1))?
+        if ts <= 0 { fail InvalidExpiry {} }
+        let end = abs_deadline_checked(now_ms, ts, unit_ms, wall_offset_ms)?
+        pos += 2
+        return HashExpSpec { mode: 1u8, end_ms: end }
+    }
+    spec
+}
+
+@cold
+priv fn hash_promote_at(mut store: Store, idx: u64, key: [u8], now_ms: i64) -> u64 fails { WrongType, OutOfMemory } {
+    let e = store.entries[idx]
+    let k = e.meta.kind()
+    if k is .Hash { return e.val_word }
+    if !(k is .HashPacked) { fail WrongType {} }
+    let old_ref = ref_from_word(e.val_word)
+    let old_len = old_ref.len()
+    let promoted = hash_promote_from_packed(pool_slice(store.pool, old_ref), store.sip_key)?
+    let new_cost = promoted.byte_cost
+    let hid = alloc_hash_slot(mut store, move promoted)
+    pool_free(mut store.pool, old_ref)
+    store.entries[idx].val_word = hid.to_u64()
+    store.entries[idx].meta = store.entries[idx].meta.with_kind(.Hash, e.meta.access())
+    touch_entry(mut store, idx, now_ms)
+    adjust_used_bytes(mut store, old_len, new_cost)
+    note_key_mutated(mut store, key)
+    hid.to_u64()
+}
+
+// Returns true if field existed and was updated, false if missing.
+@cold
+priv fn hash_set_field_expiry(mut store: Store, key: [u8], field: [u8], exp_ms: i64, now_ms: i64) -> bool fails { WrongType, OutOfMemory } {
+    let .Some(found) = lookup_slot(mut store, key, now_ms) else { return false }
+    let idx = found.entry
+    let k = entry_kind(store, idx)
+    if !is_hash(k) { fail WrongType {} }
+    if k is .HashPacked {
+        if exp_ms == NO_EXPIRY {
+            return hash_packed_find(pool_slice(store.pool, ref_from_word(store.entries[idx].val_word)), field) is .Some(_)
+        }
+        if hash_packed_find(pool_slice(store.pool, ref_from_word(store.entries[idx].val_word)), field) is .None {
+            return false
+        }
+        let hid = hash_promote_at(mut store, idx, key, now_ms)?
+        let h32 = hash_key(store.sip_key, field)
+        let .Some((fidx, _)) = hash_val_find(store.hashes[hid], field, h32) else { return false }
+        let old_cost = store.hashes[hid].byte_cost
+        if now_ms != NO_EXPIRY && exp_ms <= now_ms {
+            let _ = hash_val_del(mut store.hashes[hid], store.sip_key, field)
+            adjust_used_bytes(mut store, old_cost, store.hashes[hid].byte_cost)
+            if store.hashes[hid].fields.is_empty() {
+                remove_slot_and_shrink(mut store, idx, found.slot)
+            } else {
+                note_key_mutated(mut store, key)
+            }
+            return true
+        }
+        let prev_exp = store.hashes[hid].field_exp_count
+        hash_val_set_field_expiry(mut store.hashes[hid], fidx, exp_ms)
+        note_hash_exp_transition(mut store, prev_exp, store.hashes[hid].field_exp_count)
+        adjust_used_bytes(mut store, old_cost, store.hashes[hid].byte_cost)
+        note_key_mutated(mut store, key)
+        return true
+    }
+    let hid = store.entries[idx].val_word
+    let h32 = hash_key(store.sip_key, field)
+    let .Some((fidx, _)) = hash_val_find(store.hashes[hid], field, h32) else { return false }
+    let prev_exp = store.hashes[hid].field_exp_count
+    let old_cost = store.hashes[hid].byte_cost
+    if hash_val_field_is_expired(store.hashes[hid], fidx, now_ms) {
+        let _ = hash_val_del(mut store.hashes[hid], store.sip_key, field)
+        adjust_used_bytes(mut store, old_cost, store.hashes[hid].byte_cost)
+        note_hash_exp_transition(mut store, prev_exp, store.hashes[hid].field_exp_count)
+        if store.hashes[hid].fields.is_empty() {
+            remove_slot_and_shrink(mut store, idx, found.slot)
+        }
+        return false
+    }
+    if now_ms != NO_EXPIRY && exp_ms != NO_EXPIRY && exp_ms <= now_ms {
+        let _ = hash_val_del(mut store.hashes[hid], store.sip_key, field)
+        adjust_used_bytes(mut store, old_cost, store.hashes[hid].byte_cost)
+        note_hash_exp_transition(mut store, prev_exp, store.hashes[hid].field_exp_count)
+        if store.hashes[hid].fields.is_empty() {
+            remove_slot_and_shrink(mut store, idx, found.slot)
+        } else {
+            note_key_mutated(mut store, key)
+        }
+        return true
+    }
+    let cur_fexp = hash_val_field_expiry(store.hashes[hid], fidx)
+    if exp_ms == NO_EXPIRY && cur_fexp == NO_EXPIRY {
+        return false
+    }
+    hash_val_set_field_expiry(mut store.hashes[hid], fidx, exp_ms)
+    note_hash_exp_transition(mut store, prev_exp, store.hashes[hid].field_exp_count)
+    adjust_used_bytes(mut store, old_cost, store.hashes[hid].byte_cost)
+    note_key_mutated(mut store, key)
+    true
+}
+
+
+@cold
+priv fn exec_hash_cmd(
+    mut store: Store,
+    session: Session,
+    mut aof: Aof,
+    cmd: Cmd,
+    bytes: [u8],
+    spans: [Span],
+    now_ms: i64,
+    wall_offset_ms: i64,
+    limits: Limits,
+    mut out: std.bytes.Bytes,
+) fails { SyntaxError, InvalidInteger, InvalidExpiry, OutOfMemory, WrongType, std.Overflow } {
+    let count = spans.len()
+    let reply_limit = limits.reply_limit
+    let zset_max_range = reply_limit / 4 + 1
+    match cmd {
+        .Hset | .Hmset => {
+            if count < 4 || count % 2 != 0 { return wrong_arity(mut out, cmd_name(cmd)) }
+            let key = arg(bytes, spans, 1)
+            let h32 = hash_key(store.sip_key, key)
+            let existing: Option<u64> = match lookup_slot_with_hash(mut store, key, now_ms, h32) { .Some(f) => .Some(f.entry), .None => .None }
+            if existing is .Some(idx) && !is_hash(entry_kind(store, idx)) { fail WrongType {} }
+            let arena_add: u64 = 0
+            let grow_bytes: u64 = 0
+            let new_fields: u64 = 0
+            let any_oversize = false
+            let packed_cnt: u64 = 0
+            let packed_len: u64 = if existing is .None { 2 } else { 0 }
+            let is_packed = existing is .None
+            if existing is .Some(idx) && entry_kind(store, idx) is .HashPacked {
+                let pr = pool_slice(store.pool, ref_from_word(store.entries[idx].val_word))
+                packed_cnt = hash_packed_count(pr)
+                packed_len = pr.len()
+                is_packed = true
+            }
+            let nfields = (count - 2) / 2
+            let keep = batch_dedup_last(store.sip_key, bytes, spans, 2, 2, nfields)
+            for fi in 0..nfields {
+                if !keep[fi] { continue }
+                let p = 2 + fi * 2
+                let f = arg(bytes, spans, p)
+                let v = arg(bytes, spans, p + 1)
+                if f.len() > 65535 || v.len() > 65535 { any_oversize = true }
+                let old_vl: Option<u64> = match existing {
+                    .Some(idx) => hash_field_vlen(store, idx, f),
+                    .None => .None,
+                }
+                match old_vl {
+                    .Some(ov) => {
+                        if v.len() > ov {
+                            grow_bytes += v.len() - ov
+                            arena_add += v.len()
+                        }
+                    },
+                    .None => {
+                        grow_bytes += f.len() + v.len()
+                        arena_add += f.len() + v.len()
+                        new_fields += 1
+                    },
+                }
+            }
+            if !hash_can_fit_arena_at(store, existing, arena_add) { fail OutOfMemory {} }
+            if store.max_memory > 0 {
+                let will_promote = is_packed && (any_oversize || packed_cnt + new_fields > HASH_PACKED_MAX_FIELDS || packed_len + new_fields * 4 + grow_bytes > HASH_PACKED_MAX_BYTES)
+                let est = hash_write_mem_delta(store, existing, key.len(), new_fields, grow_bytes, will_promote, false)
+                if est > 0 {
+                    ensure_memory(mut store, mut aof, est, now_ms, existing is .Some(_), key)?
+                }
+            }
+            let is_new = existing is .None
+            let wrap_tx = !aof.in_tx && aof_enabled(aof) && (count > 4 || is_new)
+            if wrap_tx { aof_tx_begin(mut aof) }
+            defer if wrap_tx { aof_tx_commit(mut aof) }
+            let emitted_del = false
+            let added: i64 = 0
+            let q: u64 = 2
+            while q < count {
+                let f = arg(bytes, spans, q)
+                let v = arg(bytes, spans, q + 1)
+                if hash_set_field_with_hash(mut store, key, h32, f, v, now_ms)? {
+                    added += 1
+                }
+                if is_new && !emitted_del {
+                    aof_del(mut aof, key)
+                    emitted_del = true
+                }
+                aof_hset(mut aof, key, f, v)
+                q += 2
+            }
+            if cmd is .Hmset { out.push_str("+OK\r\n") } else { number(mut out, added) }
+        },
+        .HsetNx => {
+            if count != 4 { return wrong_arity(mut out, "hsetnx") }
+            let key = arg(bytes, spans, 1)
+            let field = arg(bytes, spans, 2)
+            let value = arg(bytes, spans, 3)
+            let existing = lookup(mut store, key, now_ms)
+            if existing is .Some(idx) {
+                if !is_hash(entry_kind(store, idx)) { fail WrongType {} }
+                existing = hash_live_field_check(mut store, idx, key, field, now_ms)
+                if existing is .Some(idx2) {
+                    if hash_field_vlen(store, idx2, field) is .Some(_) {
+                        number(mut out, 0)
+                        return
+                    }
+                }
+            }
+            if !hash_can_fit_arena_at(store, existing, field.len() + value.len()) { fail OutOfMemory {} }
+            if store.max_memory > 0 {
+                let est = hash_single_write_est(store, existing, key, field, value)
+                if est > 0 { ensure_memory(mut store, mut aof, est, now_ms, existing is .Some(_), key)? }
+            }
+            let is_new = existing is .None
+            let wrap_tx = !aof.in_tx && aof_enabled(aof) && is_new
+            if wrap_tx { aof_tx_begin(mut aof) }
+            defer if wrap_tx { aof_tx_commit(mut aof) }
+            let _ = hash_set_field(mut store, key, field, value, now_ms)?
+            if is_new { aof_del(mut aof, key) }
+            aof_hset(mut aof, key, field, value)
+            number(mut out, 1)
+        },
+        .Hget => {
+            if count != 3 { return wrong_arity(mut out, "hget") }
+            let key = arg(bytes, spans, 1)
+            let field = arg(bytes, spans, 2)
+            let h32 = hash_key(store.sip_key, key)
+            let .Some(found) = lookup_slot_with_hash(mut store, key, now_ms, h32) else {
+                store.keyspace_misses += 1
+                write_null(mut out, session.proto)
+                return
+            }
+            let idx = found.entry
+            if !is_hash(entry_kind(store, idx)) { fail WrongType {} }
+            let .Some(idx2) = hash_live_field_check(mut store, idx, key, field, now_ms) else {
+                store.keyspace_misses += 1
+                write_null(mut out, session.proto)
+                return
+            }
+            store.keyspace_hits += 1
+            hash_write_field(store, idx2, field, session.proto, mut out)
+        },
+        .Hdel => {
+            if count < 3 { return wrong_arity(mut out, "hdel") }
+            let key = arg(bytes, spans, 1)
+            let h32 = hash_key(store.sip_key, key)
+            let .Some(found) = lookup_slot_with_hash(mut store, key, now_ms, h32) else {
+                number(mut out, 0)
+                return
+            }
+            if !is_hash(entry_kind(store, found.entry)) { fail WrongType {} }
+            let wrap_tx = !aof.in_tx && aof_enabled(aof) && count > 3
+            if wrap_tx { aof_tx_begin(mut aof) }
+            defer if wrap_tx { aof_tx_commit(mut aof) }
+            let removed: i64 = 0
+            for i in 2..count {
+                let f = arg(bytes, spans, i)
+                if hash_del_field_with_hash(mut store, key, h32, f, now_ms)? {
+                    aof_hdel(mut aof, key, f)
+                    removed += 1
+                }
+            }
+            number(mut out, removed)
+        },
+        .Hexists => {
+            if count != 3 { return wrong_arity(mut out, "hexists") }
+            let key = arg(bytes, spans, 1)
+            let field = arg(bytes, spans, 2)
+            let h32 = hash_key(store.sip_key, key)
+            let .Some(found) = lookup_slot_with_hash(mut store, key, now_ms, h32) else {
+                number(mut out, 0)
+                return
+            }
+            let idx = found.entry
+            if !is_hash(entry_kind(store, idx)) { fail WrongType {} }
+            let .Some(idx2) = hash_live_field_check(mut store, idx, key, field, now_ms) else {
+                number(mut out, 0)
+                return
+            }
+            number(mut out, if hash_field_vlen(store, idx2, field) is .Some(_) { 1 } else { 0 })
+        },
+        .Hlen => {
+            if count != 2 { return wrong_arity(mut out, "hlen") }
+            let key = arg(bytes, spans, 1)
+            let .Some(idx) = lookup(mut store, key, now_ms) else {
+                number(mut out, 0)
+                return
+            }
+            if !is_hash(entry_kind(store, idx)) { fail WrongType {} }
+            number(mut out, hash_len_at(store, idx).to_i64())
+        },
+        .Hmget => {
+            if count < 3 { return wrong_arity(mut out, "hmget") }
+            let key = arg(bytes, spans, 1)
+            let h32 = hash_key(store.sip_key, key)
+            let existing: Option<u64> = match lookup_slot_with_hash(mut store, key, now_ms, h32) { .Some(f) => .Some(f.entry), .None => .None }
+            if existing is .Some(idx) && !is_hash(entry_kind(store, idx)) { fail WrongType {} }
+            let out_start = out.len()
+            out.push_str("*${count - 2}\r\n")
+            for i in 2..count {
+                if existing is .Some(idx) {
+                    hash_write_field(store, idx, arg(bytes, spans, i), session.proto, mut out)
+                } else {
+                    write_null(mut out, session.proto)
+                }
+                if check_reply_limit(mut out, out_start, reply_limit) { return }
+            }
+        },
+        .HgetAll | .Hkeys | .Hvals => {
+            if count != 2 { return wrong_arity(mut out, cmd_name(cmd)) }
+            let key = arg(bytes, spans, 1)
+            let .Some(idx) = lookup(mut store, key, now_ms) else {
+                if cmd is .HgetAll { write_map_header(mut out, 0, session.proto) } else { out.push_str("*0\r\n") }
+                return
+            }
+            if !is_hash(entry_kind(store, idx)) { fail WrongType {} }
+            let e = store.entries[idx]
+            let k = e.meta.kind()
+            let out_start = out.len()
+            let n = hash_len_at(store, idx)
+            if cmd is .HgetAll { write_map_header(mut out, n, session.proto) } else { out.push_str("*$n\r\n") }
+            if k is .HashPacked {
+                let packed = pool_slice(store.pool, ref_from_word(e.val_word))
+                let pos: u64 = 2
+                for _ in 0..n {
+                    let flen = std.bytes.load_u16_le(packed, pos).to_u64()
+                    let vlen = std.bytes.load_u16_le(packed, pos + 2).to_u64()
+                    let fstart = pos + 4
+                    let vstart = fstart + flen
+                    let next = vstart + vlen
+                    if cmd is .HgetAll { bulk(mut out, packed[fstart..vstart]); bulk(mut out, packed[vstart..next]) }
+                    else if cmd is .Hkeys { bulk(mut out, packed[fstart..vstart]) }
+                    else { bulk(mut out, packed[vstart..next]) }
+                    if check_reply_limit(mut out, out_start, reply_limit) { return }
+                    pos = next
+                }
+            } else {
+                let h = store.hashes[e.val_word]
+                for i in 0..n {
+                    let fe = h.fields[i]
+                    let fb = h.data[fe.f_off.to_u64()..fe.f_off.to_u64() + fe.f_len.to_u64()]
+                    let vb = h.data[fe.v_off.to_u64()..fe.v_off.to_u64() + fe.v_len.to_u64()]
+                    if cmd is .HgetAll { bulk(mut out, fb); bulk(mut out, vb) }
+                    else if cmd is .Hkeys { bulk(mut out, fb) }
+                    else { bulk(mut out, vb) }
+                    if check_reply_limit(mut out, out_start, reply_limit) { return }
+                }
+            }
+        },
+        .HincrBy => {
+            if count != 4 { return wrong_arity(mut out, "hincrby") }
+            let key = arg(bytes, spans, 1)
+            let field = arg(bytes, spans, 2)
+            let delta = integer(arg(bytes, spans, 3))?
+            let existing = lookup(mut store, key, now_ms)
+            if existing is .Some(idx) {
+                if !is_hash(entry_kind(store, idx)) { fail WrongType {} }
+                existing = hash_live_field_check(mut store, idx, key, field, now_ms)
+            }
+            let cur: i64 = match existing {
+                .Some(idx) => {
+                    match hash_get_field_copy(store, idx, field) {
+                        .Some(v) => try { integer(v)? } catch {
+                            InvalidInteger {} => { out.push_str("-ERR hash value is not an integer\r\n"); return },
+                        },
+                        .None => 0,
+                    }
+                },
+                .None => 0,
+            }
+            let next = cur.checked_add(delta)?
+            let fmt = "$next"
+            let arena_add = match existing {
+                .Some(idx) => match hash_field_vlen(store, idx, field) {
+                    .Some(ov) => if fmt.len() > ov { fmt.len() } else { 0 },
+                    .None => field.len() + fmt.len(),
+                },
+                .None => field.len() + fmt.len(),
+            }
+            if !hash_can_fit_arena_at(store, existing, arena_add) { fail OutOfMemory {} }
+            let saved_fexp = match existing {
+                .Some(idx) => hash_field_expiry_at(store, idx, field),
+                .None => NO_EXPIRY,
+            }
+            if store.max_memory > 0 {
+                let est = hash_single_write_est(store, existing, key, field, fmt)
+                if est > 0 { ensure_memory(mut store, mut aof, est, now_ms, existing is .Some(_), key)? }
+            }
+            let is_new = existing is .None
+            let wrap_tx = !aof.in_tx && aof_enabled(aof) && (is_new || saved_fexp != NO_EXPIRY)
+            if wrap_tx { aof_tx_begin(mut aof) }
+            defer if wrap_tx { aof_tx_commit(mut aof) }
+            let _ = hash_set_field(mut store, key, field, fmt, now_ms)?
+            if is_new { aof_del(mut aof, key) }
+            aof_hset(mut aof, key, field, fmt)
+            if saved_fexp != NO_EXPIRY {
+                let _ = hash_set_field_expiry(mut store, key, field, saved_fexp, now_ms)?
+                aof_hexpire(mut aof, key, field, wall_expiry(saved_fexp, wall_offset_ms))
+            }
+            number(mut out, next)
+        },
+        .HincrByFloat => {
+            if count != 4 { return wrong_arity(mut out, "hincrbyfloat") }
+            let key = arg(bytes, spans, 1)
+            let field = arg(bytes, spans, 2)
+            let inc = try { parse_redis_f64(arg(bytes, spans, 3))? } catch {
+                InvalidFloat {} => { out.push_str("-ERR value is not a valid float\r\n"); return },
+            }
+            if !std.f64.is_finite(inc) {
+                out.push_str("-ERR increment would produce NaN or Infinity\r\n")
+                return
+            }
+            let existing = lookup(mut store, key, now_ms)
+            if existing is .Some(idx) {
+                if !is_hash(entry_kind(store, idx)) { fail WrongType {} }
+                existing = hash_live_field_check(mut store, idx, key, field, now_ms)
+            }
+            let cur: f64 = match existing {
+                .Some(idx) => {
+                    match hash_get_field_copy(store, idx, field) {
+                        .Some(v) => try { parse_redis_f64(v)? } catch {
+                            InvalidFloat {} => { out.push_str("-ERR hash value is not a valid float\r\n"); return },
+                        },
+                        .None => 0.0,
+                    }
+                },
+                .None => 0.0,
+            }
+            let next = cur + inc
+            if !std.f64.is_finite(next) {
+                out.push_str("-ERR increment would produce NaN or Infinity\r\n")
+                return
+            }
+            let fmt = format_redis_f64(if next == 0.0 { 0.0 } else { next })
+            let arena_add = match existing {
+                .Some(idx) => match hash_field_vlen(store, idx, field) {
+                    .Some(ov) => if fmt.len() > ov { fmt.len() } else { 0 },
+                    .None => field.len() + fmt.len(),
+                },
+                .None => field.len() + fmt.len(),
+            }
+            if !hash_can_fit_arena_at(store, existing, arena_add) { fail OutOfMemory {} }
+            let saved_fexp = match existing {
+                .Some(idx) => hash_field_expiry_at(store, idx, field),
+                .None => NO_EXPIRY,
+            }
+            if store.max_memory > 0 {
+                let est = hash_single_write_est(store, existing, key, field, fmt)
+                if est > 0 { ensure_memory(mut store, mut aof, est, now_ms, existing is .Some(_), key)? }
+            }
+            let is_new = existing is .None
+            let wrap_tx = !aof.in_tx && aof_enabled(aof) && (is_new || saved_fexp != NO_EXPIRY)
+            if wrap_tx { aof_tx_begin(mut aof) }
+            defer if wrap_tx { aof_tx_commit(mut aof) }
+            let _ = hash_set_field(mut store, key, field, fmt, now_ms)?
+            if is_new { aof_del(mut aof, key) }
+            aof_hset(mut aof, key, field, fmt)
+            if saved_fexp != NO_EXPIRY {
+                let _ = hash_set_field_expiry(mut store, key, field, saved_fexp, now_ms)?
+                aof_hexpire(mut aof, key, field, wall_expiry(saved_fexp, wall_offset_ms))
+            }
+            bulk(mut out, fmt)
+        },
+        .Hscan => {
+            if count < 3 { return wrong_arity(mut out, "hscan") }
+            let .Some(cur) = parse_cursor(bytes, spans, mut out) else { return }
+            let (has_match, pat_idx, scan_count) = parse_scan_opts(bytes, spans, 3)?
+            let pat: [u8] = if has_match { arg(bytes, spans, pat_idx) } else { "" }
+            let key = arg(bytes, spans, 1)
+            let .Some(idx) = lookup(mut store, key, now_ms) else {
+                out.push_str("*2\r\n$1\r\n0\r\n*0\r\n")
+                return
+            }
+            if !is_hash(entry_kind(store, idx)) { fail WrongType {} }
+            let e = store.entries[idx]
+            let k = e.meta.kind()
+            let n = hash_len_at(store, idx)
+            let items = std.bytes.Bytes.new()
+            let emitted: u64 = 0
+            let checked: u64 = 0
+            if k is .HashPacked {
+                let packed = pool_slice(store.pool, ref_from_word(e.val_word))
+                let pos: u64 = 2
+                for i in 0..n {
+                    let flen = std.bytes.load_u16_le(packed, pos).to_u64()
+                    let vlen = std.bytes.load_u16_le(packed, pos + 2).to_u64()
+                    let fstart = pos + 4
+                    let vstart = fstart + flen
+                    let next = vstart + vlen
+                    if i >= cur && checked < scan_count {
+                        let fb = packed[fstart..vstart]
+                        if !has_match || glob_match(pat, fb) {
+                            let elen = bulk_resp_len(flen) + bulk_resp_len(vlen)
+                            if emitted > 0 && items.len() + elen + 48 > reply_limit {
+                                cur = i
+                                break
+                            }
+                            if emitted == 0 && elen + 48 > reply_limit {
+                                out.push_str("-ERR reply exceeds limit\r\n")
+                                return
+                            }
+                            bulk(mut items, fb)
+                            bulk(mut items, packed[vstart..next])
+                            emitted += 2
+                        }
+                        cur = i + 1
+                        checked += 1
+                    }
+                    pos = next
+                }
+            } else {
+                let h = store.hashes[e.val_word]
+                while cur < n && checked < scan_count {
+                    let fe = h.fields[cur]
+                    let fb = h.data[fe.f_off.to_u64()..fe.f_off.to_u64() + fe.f_len.to_u64()]
+                    if !has_match || glob_match(pat, fb) {
+                        let elen = bulk_resp_len(fe.f_len.to_u64()) + bulk_resp_len(fe.v_len.to_u64())
+                        if emitted > 0 && items.len() + elen + 48 > reply_limit { break }
+                        if emitted == 0 && elen + 48 > reply_limit {
+                            out.push_str("-ERR reply exceeds limit\r\n")
+                            return
+                        }
+                        bulk(mut items, fb)
+                        bulk(mut items, h.data[fe.v_off.to_u64()..fe.v_off.to_u64() + fe.v_len.to_u64()])
+                        emitted += 2
+                    }
+                    cur += 1
+                    checked += 1
+                }
+            }
+            write_scan_reply(if cur >= n { 0 } else { cur }, emitted, items, mut out)
+        },
+
+        // Lists
+        .Hstrlen => {
+            if count != 3 { return wrong_arity(mut out, "hstrlen") }
+            let key = arg(bytes, spans, 1)
+            let field = arg(bytes, spans, 2)
+            let .Some(idx) = lookup(mut store, key, now_ms) else {
+                number(mut out, 0)
+                return
+            }
+            if !is_hash(entry_kind(store, idx)) { fail WrongType {} }
+            let .Some(idx2) = hash_live_field_check(mut store, idx, key, field, now_ms) else {
+                number(mut out, 0)
+                return
+            }
+            match hash_field_vlen(store, idx2, field) {
+                .Some(vl) => number(mut out, vl.to_i64()),
+                .None => number(mut out, 0),
+            }
+        },
+        .HrandField => {
+            if count < 2 || count > 4 { return wrong_arity(mut out, "hrandfield") }
+            let key = arg(bytes, spans, 1)
+            let with_count = count >= 3
+            let req: i64 = if with_count { integer(arg(bytes, spans, 2))? } else { 1 }
+            let with_values = false
+            if count == 4 {
+                if eq_letters(arg(bytes, spans, 3), "withvalues") { with_values = true }
+                else { fail SyntaxError {} }
+            }
+            let .Some(idx) = lookup(mut store, key, now_ms) else {
+                if with_count { out.push_str("*0\r\n") } else { write_null(mut out, session.proto) }
+                return
+            }
+            if !is_hash(entry_kind(store, idx)) { fail WrongType {} }
+            let n = hash_len_at(store, idx)
+            if n == 0 || (with_count && req == 0) {
+                if with_count { out.push_str("*0\r\n") } else { write_null(mut out, session.proto) }
+                return
+            }
+            let e = store.entries[idx]
+            let is_packed = e.meta.kind() is .HashPacked
+            let picks: Vec<u64> = []
+            if !with_count {
+                store.evict_rng = xorshift64(store.evict_rng)
+                picks.push(store.evict_rng % n)
+            } else if req < 0 {
+                let take = abs_i64_to_u64(req)
+                for _ in 0..take {
+                    store.evict_rng = xorshift64(store.evict_rng)
+                    picks.push(store.evict_rng % n)
+                    if picks.len() > zset_max_range {
+                        out.push_str("-ERR reply exceeds limit\r\n")
+                        return
+                    }
+                }
+            } else {
+                let take = if req.to_u64() < n { req.to_u64() } else { n }
+                if take == n {
+                    for i in 0..n { picks.push(i) }
+                } else {
+                    let chosen: Map<u64, u8> = Map.new()
+                    let j = n - take
+                    while j < n {
+                        store.evict_rng = xorshift64(store.evict_rng)
+                        let t = store.evict_rng % (j + 1)
+                        let pick = if chosen.contains(t) { j } else { t }
+                        chosen.insert(pick, 1u8)
+                        picks.push(pick)
+                        j += 1
+                    }
+                }
+            }
+            let pkeys: Vec<Span> = if is_packed { Vec.with_capacity(n) } else { [] }
+            let pvals: Vec<Span> = if is_packed && with_values { Vec.with_capacity(n) } else { [] }
+            if is_packed {
+                let packed = pool_slice(store.pool, ref_from_word(e.val_word))
+                let pos: u64 = 2
+                for _ in 0..n {
+                    let fl = std.bytes.load_u16_le(packed, pos).to_u64()
+                    let vl = std.bytes.load_u16_le(packed, pos + 2).to_u64()
+                    let fs = pos + 4
+                    let vs = fs + fl
+                    let nx = vs + vl
+                    pkeys.push(Span { start: fs, end: vs })
+                    if with_values { pvals.push(Span { start: vs, end: nx }) }
+                    pos = nx
+                }
+            }
+            if !with_count {
+                let pi = picks[0]
+                if is_packed {
+                    let packed = pool_slice(store.pool, ref_from_word(e.val_word))
+                    bulk(mut out, packed[pkeys[pi].start..pkeys[pi].end])
+                } else {
+                    let h = store.hashes[e.val_word]
+                    let fe = h.fields[pi]
+                    let fo = fe.f_off.to_u64()
+                    bulk(mut out, h.data[fo..fo + fe.f_len.to_u64()])
+                }
+                return
+            }
+            let out_start = out.len()
+            if with_values && session.proto is .Resp3 {
+                out.push_str("*${picks.len()}\r\n")
+                for pi in picks {
+                    out.push_str("*2\r\n")
+                    if is_packed {
+                        let packed = pool_slice(store.pool, ref_from_word(e.val_word))
+                        bulk(mut out, packed[pkeys[pi].start..pkeys[pi].end])
+                        bulk(mut out, packed[pvals[pi].start..pvals[pi].end])
+                    } else {
+                        let h = store.hashes[e.val_word]
+                        let fe = h.fields[pi]
+                        let fo = fe.f_off.to_u64()
+                        let vo = fe.v_off.to_u64()
+                        bulk(mut out, h.data[fo..fo + fe.f_len.to_u64()])
+                        bulk(mut out, h.data[vo..vo + fe.v_len.to_u64()])
+                    }
+                    if check_reply_limit(mut out, out_start, reply_limit) { return }
+                }
+            } else {
+                out.push_str("*${if with_values { picks.len() * 2 } else { picks.len() }}\r\n")
+                for pi in picks {
+                    if is_packed {
+                        let packed = pool_slice(store.pool, ref_from_word(e.val_word))
+                        bulk(mut out, packed[pkeys[pi].start..pkeys[pi].end])
+                        if with_values { bulk(mut out, packed[pvals[pi].start..pvals[pi].end]) }
+                    } else {
+                        let h = store.hashes[e.val_word]
+                        let fe = h.fields[pi]
+                        let fo = fe.f_off.to_u64()
+                        bulk(mut out, h.data[fo..fo + fe.f_len.to_u64()])
+                        if with_values {
+                            let vo = fe.v_off.to_u64()
+                            bulk(mut out, h.data[vo..vo + fe.v_len.to_u64()])
+                        }
+                    }
+                    if check_reply_limit(mut out, out_start, reply_limit) { return }
+                }
+            }
+        },
+        .HgetDel => {
+            if count < 4 { return wrong_arity(mut out, "hgetdel") }
+            if !eq_letters(arg(bytes, spans, 2), "fields") { fail SyntaxError {} }
+            let nf_i = integer(arg(bytes, spans, 3))?
+            if nf_i <= 0 || 4 + nf_i.to_u64() != count { fail SyntaxError {} }
+            let nf = nf_i.to_u64()
+            let key = arg(bytes, spans, 1)
+            let h32 = hash_key(store.sip_key, key)
+            let existing: Option<u64> = match lookup_slot_with_hash(mut store, key, now_ms, h32) { .Some(f) => .Some(f.entry), .None => .None }
+            if existing is .Some(idx) && !is_hash(entry_kind(store, idx)) { fail WrongType {} }
+            // Pre-compute total reply size before mutating any field.
+            let est_bytes: u64 = 1 + u64_digits(nf) + 2
+            for i in 0..nf {
+                let f = arg(bytes, spans, 4 + i)
+                let dup = for di in 0..i {
+                    if std.bytes.eq(arg(bytes, spans, 4 + di), f) { break true }
+                } else { false }
+                let add: u64 = if dup {
+                    5
+                } else {
+                    match lookup(mut store, key, now_ms) {
+                        .Some(idx) => {
+                            match hash_live_field_check(mut store, idx, key, f, now_ms) {
+                                .Some(idx2) => match hash_field_vlen(store, idx2, f) {
+                                    .Some(vl) => bulk_resp_len(vl),
+                                    .None => 5,
+                                },
+                                .None => 5,
+                            }
+                        },
+                        .None => 5,
+                    }
+                }
+                if add > reply_limit || est_bytes > reply_limit - add {
+                    out.push_str("-ERR reply exceeds limit\r\n")
+                    return
+                }
+                est_bytes += add
+            }
+            let wrap_tx = !aof.in_tx && aof_enabled(aof) && nf > 1
+            if wrap_tx { aof_tx_begin(mut aof) }
+            defer if wrap_tx { aof_tx_commit(mut aof) }
+            out.push_str("*$nf\r\n")
+            for i in 0..nf {
+                let f = arg(bytes, spans, 4 + i)
+                let cur_opt = lookup(mut store, key, now_ms)
+                match cur_opt {
+                    .Some(idx) => {
+                        match hash_live_field_check(mut store, idx, key, f, now_ms) {
+                            .Some(idx2) => {
+                                hash_write_field(store, idx2, f, session.proto, mut out)
+                                if hash_del_field(mut store, key, f, now_ms)? {
+                                    aof_hdel(mut aof, key, f)
+                                }
+                            },
+                            .None => write_null(mut out, session.proto),
+                        }
+                    },
+                    .None => write_null(mut out, session.proto),
+                }
+            }
+        },
+        .HgetEx => {
+            if count < 4 { return wrong_arity(mut out, "hgetex") }
+            let key = arg(bytes, spans, 1)
+            let pos: u64 = 2
+            let exp_spec = parse_hash_exp_opt(bytes, spans, mut pos, count, now_ms, wall_offset_ms, false, true)?
+            if pos + 1 >= count || !eq_letters(arg(bytes, spans, pos), "fields") { fail SyntaxError {} }
+            let nf_i = integer(arg(bytes, spans, pos + 1))?
+            if nf_i <= 0 || pos + 2 + nf_i.to_u64() != count { fail SyntaxError {} }
+            let nf = nf_i.to_u64()
+            let fstart = pos + 2
+            let existing = lookup(mut store, key, now_ms)
+            if existing is .Some(idx) && !is_hash(entry_kind(store, idx)) { fail WrongType {} }
+            // Pre-compute total reply size before mutating any field.
+            let any_hit = false
+            let est_bytes: u64 = 1 + u64_digits(nf) + 2
+            for i in 0..nf {
+                let f = arg(bytes, spans, fstart + i)
+                let add: u64 = match lookup(mut store, key, now_ms) {
+                    .Some(idx) => {
+                        match hash_live_field_check(mut store, idx, key, f, now_ms) {
+                            .Some(idx2) => match hash_field_vlen(store, idx2, f) {
+                                .Some(vl) => { any_hit = true; bulk_resp_len(vl) },
+                                .None => 5,
+                            },
+                            .None => 5,
+                        }
+                    },
+                    .None => 5,
+                }
+                if add > reply_limit || est_bytes > reply_limit - add {
+                    out.push_str("-ERR reply exceeds limit\r\n")
+                    return
+                }
+                est_bytes += add
+            }
+            if any_hit && exp_spec.mode == 1u8 && exp_spec.end_ms > now_ms && store.max_memory > 0 {
+                let cur_ex = lookup(mut store, key, now_ms)
+                let delta = hash_write_mem_delta(store, cur_ex, key.len(), 0, 0, false, true)
+                if delta > 0 { ensure_memory(mut store, mut aof, delta, now_ms, cur_ex is .Some(_), key)? }
+            }
+            let wrap_tx = !aof.in_tx && aof_enabled(aof) && exp_spec.mode != 0u8 && nf > 1
+            if wrap_tx { aof_tx_begin(mut aof) }
+            defer if wrap_tx { aof_tx_commit(mut aof) }
+            out.push_str("*$nf\r\n")
+            if exp_spec.mode == 1u8 && exp_spec.end_ms <= now_ms {
+                for i in 0..nf {
+                    let f = arg(bytes, spans, fstart + i)
+                    match lookup(mut store, key, now_ms) {
+                        .Some(idx) => {
+                            match hash_live_field_check(mut store, idx, key, f, now_ms) {
+                                .Some(idx2) => hash_write_field(store, idx2, f, session.proto, mut out),
+                                .None => write_null(mut out, session.proto),
+                            }
+                        },
+                        .None => write_null(mut out, session.proto),
+                    }
+                }
+                for i in 0..nf {
+                    let f = arg(bytes, spans, fstart + i)
+                    if hash_del_field(mut store, key, f, now_ms)? {
+                        aof_hdel(mut aof, key, f)
+                    }
+                }
+            } else {
+                for i in 0..nf {
+                    let f = arg(bytes, spans, fstart + i)
+                    match lookup(mut store, key, now_ms) {
+                        .Some(idx) => {
+                            match hash_live_field_check(mut store, idx, key, f, now_ms) {
+                                .Some(idx2) => {
+                                    hash_write_field(store, idx2, f, session.proto, mut out)
+                                    if exp_spec.mode == 1u8 {
+                                        if hash_set_field_expiry(mut store, key, f, exp_spec.end_ms, now_ms)? {
+                                            aof_hexpire(mut aof, key, f, wall_expiry(exp_spec.end_ms, wall_offset_ms))
+                                        }
+                                    } else if exp_spec.mode == 2u8 {
+                                        if hash_set_field_expiry(mut store, key, f, NO_EXPIRY, now_ms)? {
+                                            aof_hpersist(mut aof, key, f)
+                                        }
+                                    }
+                                },
+                                .None => write_null(mut out, session.proto),
+                            }
+                        },
+                        .None => write_null(mut out, session.proto),
+                    }
+                }
+            }
+        },
+        .HsetEx => {
+            if count < 5 { return wrong_arity(mut out, "hsetex") }
+            let key = arg(bytes, spans, 1)
+            let pos: u64 = 2
+            let cond: u8 = 0u8 // 0=none, 1=FNX, 2=FXX
+            if pos < count {
+                let opt = arg(bytes, spans, pos)
+                if eq_letters(opt, "fnx") { cond = 1u8; pos += 1 }
+                else if eq_letters(opt, "fxx") { cond = 2u8; pos += 1 }
+            }
+            let exp_spec = parse_hash_exp_opt(bytes, spans, mut pos, count, now_ms, wall_offset_ms, true, false)?
+            if pos + 1 >= count || !eq_letters(arg(bytes, spans, pos), "fields") { fail SyntaxError {} }
+            let nf_i = integer(arg(bytes, spans, pos + 1))?
+            if nf_i <= 0 || pos + 2 + nf_i.to_u64() * 2 != count { fail SyntaxError {} }
+            let nf = nf_i.to_u64()
+            let fstart = pos + 2
+            let existing = lookup(mut store, key, now_ms)
+            if existing is .Some(idx) && !is_hash(entry_kind(store, idx)) { fail WrongType {} }
+            // Check FNX/FXX preconditions across all fields before mutating.
+            if cond != 0u8 {
+                for i in 0..nf {
+                    let f = arg(bytes, spans, fstart + i * 2)
+                    let exists_live = match lookup(mut store, key, now_ms) {
+                        .Some(idx) => match hash_live_field_check(mut store, idx, key, f, now_ms) {
+                            .Some(idx2) => hash_field_vlen(store, idx2, f) is .Some(_),
+                            .None => false,
+                        },
+                        .None => false,
+                    }
+                    if (cond == 1u8 && exists_live) || (cond == 2u8 && !exists_live) {
+                        number(mut out, 0)
+                        return
+                    }
+                }
+            }
+            if exp_spec.mode == 1u8 && exp_spec.end_ms <= now_ms {
+                let wrap_tx = !aof.in_tx && aof_enabled(aof) && nf > 1
+                if wrap_tx { aof_tx_begin(mut aof) }
+                defer if wrap_tx { aof_tx_commit(mut aof) }
+                for i in 0..nf {
+                    let f = arg(bytes, spans, fstart + i * 2)
+                    if hash_del_field(mut store, key, f, now_ms)? {
+                        aof_hdel(mut aof, key, f)
+                    }
+                }
+                number(mut out, 1)
+                return
+            }
+            let cur_existing = lookup(mut store, key, now_ms)
+            let add_bytes: u64 = 0
+            let grow_bytes: u64 = 0
+            let new_fields: u64 = 0
+            let any_oversize = false
+            for i in 0..nf {
+                let f = arg(bytes, spans, fstart + i * 2)
+                let v = arg(bytes, spans, fstart + i * 2 + 1)
+                if f.len() > ARENA_MAX_BYTES || v.len() > ARENA_MAX_BYTES { fail OutOfMemory {} }
+                let dup_later = for ni in (i + 1)..nf {
+                    if std.bytes.eq(arg(bytes, spans, fstart + ni * 2), f) { break true }
+                } else { false }
+                if dup_later { continue }
+                if f.len() > 65535 || v.len() > 65535 { any_oversize = true }
+                match cur_existing {
+                    .Some(idx) => match hash_field_vlen(store, idx, f) {
+                        .Some(ov) => {
+                            if cond != 1u8 && v.len() > ov {
+                                add_bytes += v.len()
+                                grow_bytes += v.len() - ov
+                            }
+                        },
+                        .None => {
+                            if cond != 2u8 {
+                                add_bytes += f.len() + v.len()
+                                grow_bytes += f.len() + v.len()
+                                new_fields += 1
+                            }
+                        },
+                    },
+                    .None => {
+                        if cond != 2u8 {
+                            add_bytes += f.len() + v.len()
+                            grow_bytes += f.len() + v.len()
+                            new_fields += 1
+                        }
+                    },
+                }
+            }
+            if !hash_can_fit_arena_at(store, cur_existing, add_bytes) { fail OutOfMemory {} }
+            if store.max_memory > 0 {
+                let will_have_exp = exp_spec.mode == 1u8 && exp_spec.end_ms > now_ms
+                let will_promote = match cur_existing {
+                    .None => any_oversize || new_fields > HASH_PACKED_MAX_FIELDS || 2 + new_fields * 4 + grow_bytes > HASH_PACKED_MAX_BYTES,
+                    .Some(idx) => {
+                        if entry_kind(store, idx) is .HashPacked {
+                            let packed = pool_slice(store.pool, ref_from_word(store.entries[idx].val_word))
+                            let pcnt = hash_packed_count(packed)
+                            let plen = packed.len()
+                            will_have_exp || any_oversize || pcnt + new_fields > HASH_PACKED_MAX_FIELDS || plen + new_fields * 4 + grow_bytes > HASH_PACKED_MAX_BYTES
+                        } else {
+                            false
+                        }
+                    },
+                }
+                let est = hash_write_mem_delta(store, cur_existing, key.len(), new_fields, grow_bytes, will_promote, will_have_exp)
+                if est > 0 {
+                    ensure_memory(mut store, mut aof, est, now_ms, cur_existing is .Some(_), key)?
+                }
+            }
+            let wrap_tx = !aof.in_tx && aof_enabled(aof)
+            if wrap_tx { aof_tx_begin(mut aof) }
+            defer if wrap_tx { aof_tx_commit(mut aof) }
+            let is_new = lookup(mut store, key, now_ms) is .None
+            if is_new { aof_del(mut aof, key) }
+            for i in 0..nf {
+                let f = arg(bytes, spans, fstart + i * 2)
+                let v = arg(bytes, spans, fstart + i * 2 + 1)
+                let saved_exp = NO_EXPIRY
+                if exp_spec.mode == 3u8 {
+                    if lookup(mut store, key, now_ms) is .Some(idx) {
+                        if hash_live_field_check(mut store, idx, key, f, now_ms) is .Some(idx2) {
+                            saved_exp = hash_field_expiry_at(store, idx2, f)
+                        }
+                    }
+                }
+                let _ = hash_set_field(mut store, key, f, v, now_ms)?
+                aof_hset(mut aof, key, f, v)
+                let target_exp = if exp_spec.mode == 1u8 { exp_spec.end_ms }
+                    else if exp_spec.mode == 3u8 { saved_exp }
+                    else { NO_EXPIRY }
+                if target_exp != NO_EXPIRY {
+                    let _ = hash_set_field_expiry(mut store, key, f, target_exp, now_ms)?
+                    aof_hexpire(mut aof, key, f, wall_expiry(target_exp, wall_offset_ms))
+                }
+            }
+            number(mut out, 1)
+        },
+        .Hexpire | .Hpexpire | .HexpireAt | .HpexpireAt => {
+            if count < 5 { return wrong_arity(mut out, cmd_name(cmd)) }
+            let key = arg(bytes, spans, 1)
+            let val = integer(arg(bytes, spans, 2))?
+            let is_abs = cmd is .HexpireAt || cmd is .HpexpireAt
+            let unit_ms: i64 = if cmd is .Hexpire || cmd is .HexpireAt { 1000 } else { 1 }
+            let pos: u64 = 3
+            let cond: u8 = 0u8
+            if pos < count && !eq_letters(arg(bytes, spans, pos), "fields") {
+                let opt = arg(bytes, spans, pos)
+                if eq_letters(opt, "nx") { cond = 1u8 }
+                else if eq_letters(opt, "xx") { cond = 2u8 }
+                else if eq_letters(opt, "gt") { cond = 3u8 }
+                else if eq_letters(opt, "lt") { cond = 4u8 }
+                else { fail SyntaxError {} }
+                pos += 1
+            }
+            if pos + 1 >= count || !eq_letters(arg(bytes, spans, pos), "fields") { fail SyntaxError {} }
+            let nf_i = integer(arg(bytes, spans, pos + 1))?
+            if nf_i <= 0 || pos + 2 + nf_i.to_u64() != count { fail SyntaxError {} }
+            let nf = nf_i.to_u64()
+            let fstart = pos + 2
+            let end = if is_abs {
+                abs_deadline_checked(now_ms, val, unit_ms, wall_offset_ms)?
+            } else {
+                deadline_checked(now_ms, val, unit_ms, wall_offset_ms)?
+            }
+            if 1 + u64_digits(nf) + 2 + nf * 5 > reply_limit {
+                out.push_str("-ERR reply exceeds limit\r\n")
+                return
+            }
+            let hex_existing = lookup(mut store, key, now_ms)
+            if hex_existing is .Some(idx) {
+                let k = entry_kind(store, idx)
+                if !is_hash(k) { fail WrongType {} }
+                if end > now_ms && store.max_memory > 0 {
+                    let will_set_exp = for i in 0..nf {
+                        let f = arg(bytes, spans, fstart + i)
+                        if hash_field_vlen(store, idx, f) is .Some(_) {
+                            let cur_exp = hash_field_expiry_at(store, idx, f)
+                            let cond_ok = if cond == 0u8 { true }
+                                else if cond == 1u8 { cur_exp == NO_EXPIRY }
+                                else if cond == 2u8 { cur_exp != NO_EXPIRY }
+                                else if cond == 3u8 { cur_exp != NO_EXPIRY && end > cur_exp }
+                                else { cur_exp == NO_EXPIRY || end < cur_exp }
+                            if cond_ok { break true }
+                        }
+                    } else { false }
+                    if will_set_exp {
+                        let est = hash_write_mem_delta(store, hex_existing, key.len(), 0, 0, false, true)
+                        if est > 0 { ensure_memory(mut store, mut aof, est, now_ms, true, key)? }
+                    }
+                }
+            }
+            let wrap_tx = !aof.in_tx && aof_enabled(aof) && nf > 1
+            if wrap_tx { aof_tx_begin(mut aof) }
+            defer if wrap_tx { aof_tx_commit(mut aof) }
+            out.push_str("*$nf\r\n")
+            for i in 0..nf {
+                let f = arg(bytes, spans, fstart + i)
+                let .Some(idx) = lookup(mut store, key, now_ms) else {
+                    number(mut out, -2)
+                    continue
+                }
+                let .Some(idx2) = hash_live_field_check(mut store, idx, key, f, now_ms) else {
+                    number(mut out, -2)
+                    continue
+                }
+                if hash_field_vlen(store, idx2, f) is .None {
+                    number(mut out, -2)
+                    continue
+                }
+                let cur_exp = hash_field_expiry_at(store, idx2, f)
+                let ok = if cond == 0u8 { true }
+                    else if cond == 1u8 { cur_exp == NO_EXPIRY }
+                    else if cond == 2u8 { cur_exp != NO_EXPIRY }
+                    else if cond == 3u8 { cur_exp != NO_EXPIRY && end > cur_exp }
+                    else { cur_exp == NO_EXPIRY || end < cur_exp }
+                if !ok {
+                    number(mut out, 0)
+                } else if end <= now_ms {
+                    let _ = hash_del_field(mut store, key, f, now_ms)?
+                    aof_hdel(mut aof, key, f)
+                    number(mut out, 2)
+                } else {
+                    let _ = hash_set_field_expiry(mut store, key, f, end, now_ms)?
+                    aof_hexpire(mut aof, key, f, wall_expiry(end, wall_offset_ms))
+                    number(mut out, 1)
+                }
+            }
+        },
+        .Httl | .Hpttl | .HexpireTime | .HpexpireTime | .Hpersist => {
+            if count < 4 { return wrong_arity(mut out, cmd_name(cmd)) }
+            let key = arg(bytes, spans, 1)
+            if !eq_letters(arg(bytes, spans, 2), "fields") { fail SyntaxError {} }
+            let nf_i = integer(arg(bytes, spans, 3))?
+            if nf_i <= 0 || 4 + nf_i.to_u64() != count { fail SyntaxError {} }
+            let nf = nf_i.to_u64()
+            if cmd is .Hpersist && 1 + u64_digits(nf) + 2 + nf * 5 > reply_limit {
+                out.push_str("-ERR reply exceeds limit\r\n")
+                return
+            }
+            if lookup(mut store, key, now_ms) is .Some(idx) && !is_hash(entry_kind(store, idx)) { fail WrongType {} }
+            let wrap_tx = !aof.in_tx && aof_enabled(aof) && (cmd is .Hpersist) && nf > 1
+            if wrap_tx { aof_tx_begin(mut aof) }
+            defer if wrap_tx { aof_tx_commit(mut aof) }
+            let out_start = out.len()
+            out.push_str("*$nf\r\n")
+            for i in 0..nf {
+                let f = arg(bytes, spans, 4 + i)
+                let .Some(idx) = lookup(mut store, key, now_ms) else {
+                    number(mut out, -2)
+                    if !(cmd is .Hpersist) && check_reply_limit(mut out, out_start, reply_limit) { return }
+                    continue
+                }
+                let .Some(idx2) = hash_live_field_check(mut store, idx, key, f, now_ms) else {
+                    number(mut out, -2)
+                    if !(cmd is .Hpersist) && check_reply_limit(mut out, out_start, reply_limit) { return }
+                    continue
+                }
+                if hash_field_vlen(store, idx2, f) is .None {
+                    number(mut out, -2)
+                    if !(cmd is .Hpersist) && check_reply_limit(mut out, out_start, reply_limit) { return }
+                    continue
+                }
+                let fexp = hash_field_expiry_at(store, idx2, f)
+                if cmd is .Hpersist {
+                    if fexp == NO_EXPIRY {
+                        number(mut out, -1)
+                    } else {
+                        let _ = hash_set_field_expiry(mut store, key, f, NO_EXPIRY, now_ms)?
+                        aof_hpersist(mut aof, key, f)
+                        number(mut out, 1)
+                    }
+                } else if fexp == NO_EXPIRY {
+                    number(mut out, -1)
+                } else if cmd is .Hpttl {
+                    number(mut out, fexp - now_ms)
+                } else if cmd is .Httl {
+                    let rem = fexp - now_ms
+                    number(mut out, rem / 1000 + (rem % 1000 + 500) / 1000)
+                } else if cmd is .HpexpireTime {
+                    number(mut out, wall_expiry(fexp, wall_offset_ms))
+                } else {
+                    let abs_ms = wall_expiry(fexp, wall_offset_ms)
+                    number(mut out, abs_ms / 1000 + (abs_ms % 1000 + 500) / 1000)
+                }
+                if !(cmd is .Hpersist) && check_reply_limit(mut out, out_start, reply_limit) { return }
+            }
+        },
+        .Himport => {
+            if count < 4 { return wrong_arity(mut out, "himport") }
+            let key = arg(bytes, spans, 1)
+            let p: u64 = 2
+            let mode_nx = false
+            let mode_xx = false
+            let end_ms: i64 = NO_EXPIRY
+            let exp_set = false
+            while p < count && !eq_letters(arg(bytes, spans, p), "fields") {
+                let opt = arg(bytes, spans, p)
+                if eq_letters(opt, "nx") { mode_nx = true; p += 1 }
+                else if eq_letters(opt, "xx") { mode_xx = true; p += 1 }
+                else if eq_letters(opt, "ex") || eq_letters(opt, "px") || eq_letters(opt, "exat") || eq_letters(opt, "pxat") {
+                    if p + 1 >= count || exp_set { fail SyntaxError {} }
+                    let v = integer(arg(bytes, spans, p + 1))?
+                    if v <= 0 { fail InvalidExpiry {} }
+                    if eq_letters(opt, "ex") { end_ms = deadline_checked(now_ms, v, 1000, wall_offset_ms)? }
+                    else if eq_letters(opt, "px") { end_ms = deadline_checked(now_ms, v, 1, wall_offset_ms)? }
+                    else if eq_letters(opt, "exat") { end_ms = abs_deadline_checked(now_ms, v, 1000, wall_offset_ms)? }
+                    else { end_ms = abs_deadline_checked(now_ms, v, 1, wall_offset_ms)? }
+                    exp_set = true
+                    p += 2
+                } else {
+                    break
+                }
+            }
+            if mode_nx && mode_xx { fail SyntaxError {} }
+            let pairs_start = p
+            let nf: u64 = 0
+            if p < count && eq_letters(arg(bytes, spans, p), "fields") {
+                if p + 1 >= count { fail SyntaxError {} }
+                let nf_i = integer(arg(bytes, spans, p + 1))?
+                if nf_i < 0 { fail InvalidInteger {} }
+                nf = nf_i.to_u64()
+                pairs_start = p + 2
+                if pairs_start + nf * 2 != count { fail SyntaxError {} }
+            } else {
+                let rem = count - pairs_start
+                if rem == 0 || (rem % 2) != 0 { fail SyntaxError {} }
+                nf = rem / 2
+            }
+            let ex_opt = lookup(mut store, key, now_ms)
+            if ex_opt is .Some(ei) && !is_hash(entry_kind(store, ei)) { fail WrongType {} }
+            if exp_set && end_ms <= now_ms {
+                number(mut out, 0)
+                return
+            }
+            let wrap = !aof.in_tx && aof_enabled(aof)
+            if wrap { aof_tx_begin(mut aof) }
+            defer if wrap { aof_tx_commit(mut aof) }
+            let is_new = ex_opt is .None
+            if is_new && nf > 0 { aof_del(mut aof, key) }
+            let added: i64 = 0
+            for i in 0..nf {
+                let f = arg(bytes, spans, pairs_start + i * 2)
+                let v = arg(bytes, spans, pairs_start + i * 2 + 1)
+                let exists_f = if lookup(mut store, key, now_ms) is .Some(ei) {
+                    if hash_live_field_check(mut store, ei, key, f, now_ms) is .Some(ei2) {
+                        hash_field_vlen(store, ei2, f) is .Some(_)
+                    } else { false }
+                } else { false }
+                if mode_nx && exists_f { continue }
+                if mode_xx && !exists_f { continue }
+                let ins = hash_set_field(mut store, key, f, v, now_ms)?
+                aof_hset(mut aof, key, f, v)
+                if exp_set {
+                    let _ = hash_set_field_expiry(mut store, key, f, end_ms, now_ms)?
+                    aof_hexpire(mut aof, key, f, wall_expiry(end_ms, wall_offset_ms))
+                }
+                if ins { added += 1 }
+            }
+            number(mut out, added)
+        },
+
+        // List commands
+        _ => out.push_str("-ERR unknown command\r\n"),
+    }
+}

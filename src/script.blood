@@ -498,9 +498,12 @@ priv fn script_handle_redis_host(
     if aof.current_db != cur_db && cmd_is_write(sub_cmd) {
         aof_select(mut aof, cur_db)
     }
+    let key_h32: u64 = 0
+    let has_key_h32 = false
     let rep = std.bytes.Bytes.new()
+    let before = store.write_seq
     try {
-        command(mut store, mut inner_sess, mut aof, mut pubsub, sub_cmd, cbuf, cspans, now_ms, wall_offset_ms, stats, mut ctrl, mut rep)?
+        command(mut store, mut inner_sess, mut aof, mut pubsub, sub_cmd, cbuf, cspans, now_ms, wall_offset_ms, stats, mut ctrl, mut key_h32, mut has_key_h32, mut rep)?
     } catch {
         SyntaxError {} => rep.push_str("-ERR syntax error\r\n"),
         InvalidExpiry {} => rep.push_str("-ERR invalid expire time in '${cmd_name(sub_cmd)}' command\r\n"),
@@ -510,7 +513,7 @@ priv fn script_handle_redis_host(
         std.Overflow {} => rep.push_str("-ERR increment or decrement would overflow\r\n"),
     }
     let ok_rep = rep.len() == 0 || rep.view_of()[0] != '-'
-    if ok_rep && cmd_is_write(sub_cmd) {
+    if store.write_seq != before {
         ctrl.dirty_changes += 1
         if ctrl.notify_flags != 0u32 && (ctrl.notify_flags & (NOTIFY_K | NOTIFY_E)) != 0u32 {
             let cat = cmd_notify_category(sub_cmd)
@@ -526,7 +529,17 @@ priv fn script_handle_redis_host(
             }
         }
         if !ctrl.blocked.waiters.is_empty() {
-            block_wake_after_cmd(mut store, mut aof, mut pubsub, mut ctrl, sub_cmd, cur_db, cbuf, cspans, now_ms)
+            if ctrl.in_lua {
+                let kis = cmd_get_key_indices(cbuf, cspans, sub_cmd)
+                for ki in kis {
+                    if ki < cspans.len() {
+                        ctrl.deferred_wake_keys.push(arg(cbuf, cspans, ki).to_vec())
+                        ctrl.deferred_wake_dbs.push(cur_db)
+                    }
+                }
+            } else {
+                block_wake_after_cmd(mut store, mut aof, mut pubsub, mut ctrl, sub_cmd, cur_db, cbuf, cspans, now_ms)
+            }
         }
     }
     if ok_rep && pubsub.tracking_active > 0 {
@@ -595,6 +608,8 @@ priv fn script_run_loop(
     mut out: std.bytes.Bytes,
     out_start: u64,
 ) {
+    ctrl.in_lua = true
+    defer { ctrl.in_lua = false }
     let state = lua_vm_run(mut vm)
     while true {
         match move state {
@@ -606,11 +621,15 @@ priv fn script_run_loop(
                         out.push_str("-ERR $message\r\n")
                     },
                 }
+                ctrl.in_lua = false
+                drain_deferred_wakes(mut store, mut aof, mut pubsub, mut ctrl, session.db, now_ms)
                 return
             },
             .Error { message } => {
                 out.truncate(out_start)
                 out.push_str("-ERR $message\r\n")
+                ctrl.in_lua = false
+                drain_deferred_wakes(mut store, mut aof, mut pubsub, mut ctrl, session.db, now_ms)
                 return
             },
             .HostCall { native_id, args } => {
@@ -754,10 +773,15 @@ priv fn script_load_library(mut reg: ScriptRegistry, sip_key: std.crypto.SipKey,
     (move lib_name, "")
 }
 
-fn scripts_restore_from_aof(mut reg: ScriptRegistry, sip_key: std.crypto.SipKey, funcs: [FuncAofEntry]) {
+fn scripts_restore_from_aof(mut reg: ScriptRegistry, sip_key: std.crypto.SipKey, funcs: [FuncAofEntry]) -> Vec<str> {
+    let errs: Vec<str> = []
     for fe in funcs {
-        let _ = script_load_library(mut reg, sip_key, fe.code, true)
+        let (_, err) = script_load_library(mut reg, sip_key, fe.code, true)
+        if !err.is_empty() {
+            errs.push(err)
+        }
     }
+    errs
 }
 
 @cold
@@ -794,12 +818,17 @@ priv fn exec_script_cmd(
                 script_chunk_clone(ctrl.scripts.cache[ci].chunk)
             } else {
                 let src = arg(bytes, spans, 1)
-                let compiled = try { lua_compile(src)? } catch {
-                    LuaError { message } => { out.push_str("-ERR Error compiling script: $message\r\n"); return },
-                }
                 let sha = sha1_hex(src)
-                script_cache_put(mut ctrl.scripts, sha, script_chunk_clone(compiled))
-                move compiled
+                match script_find_cached(ctrl.scripts, sha) {
+                    .Some(ci) => script_chunk_clone(ctrl.scripts.cache[ci].chunk),
+                    .None => {
+                        let compiled = try { lua_compile(src)? } catch {
+                            LuaError { message } => { out.push_str("-ERR Error compiling script: $message\r\n"); return },
+                        }
+                        script_cache_put(mut ctrl.scripts, sha, script_chunk_clone(compiled))
+                        move compiled
+                    },
+                }
             }
             let vm = try {
                 let v = lua_vm_new(store.sip_key)?
@@ -924,6 +953,121 @@ priv fn exec_script_cmd(
                 }
                 ctrl.scripts.libs.clear()
                 aof_func_flush(mut aof)
+                out.push_str("+OK\r\n")
+            } else if eq_letters(sub, "dump") {
+                if count != 2 { return wrong_arity(mut out, "function|dump") }
+                let dump_buf = std.bytes.Bytes.new()
+                dump_buf.push_str("X2BF")
+                dump_buf.push_u32_le(ctrl.scripts.libs.len().to_u32())
+                for lib in ctrl.scripts.libs {
+                    dump_buf.push_u32_le(lib.name.len().to_u32())
+                    dump_buf.push_bytes(lib.name)
+                    dump_buf.push_u32_le(lib.code.len().to_u32())
+                    dump_buf.push_bytes(lib.code)
+                }
+                let tbl = rdb_crc64_table()
+                let crc = rdb_crc64_update(tbl, 0u64, dump_buf)
+                dump_buf.push_u64_le(crc)
+                if dump_buf.len() > ctrl.limits.reply_limit {
+                    out.push_str("-ERR reply exceeds limit\r\n")
+                    return
+                }
+                bulk(mut out, dump_buf)
+            } else if eq_letters(sub, "restore") {
+                if count != 3 && count != 4 { return wrong_arity(mut out, "function|restore") }
+                let payload = arg(bytes, spans, 2)
+                let mode: u8 = 0u8 // 0=APPEND, 1=FLUSH, 2=REPLACE
+                if count == 4 {
+                    let m = arg(bytes, spans, 3)
+                    if eq_letters(m, "append") { mode = 0u8 }
+                    else if eq_letters(m, "flush") { mode = 1u8 }
+                    else if eq_letters(m, "replace") { mode = 2u8 }
+                    else { fail SyntaxError {} }
+                }
+                if payload.len() < 16 || !std.bytes.eq(payload[0..4], "X2BF") {
+                    out.push_str("-ERR Can't restore payload: invalid header\r\n")
+                    return
+                }
+                let body_end = payload.len() - 8
+                let want_crc = std.bytes.load_u64_le(payload, body_end)
+                let tbl = rdb_crc64_table()
+                let got_crc = rdb_crc64_update(tbl, 0u64, payload[0..body_end])
+                if got_crc != want_crc {
+                    out.push_str("-ERR Can't restore payload: checksum mismatch\r\n")
+                    return
+                }
+                let nlibs = std.bytes.load_u32_le(payload, 4).to_u64()
+                let p: u64 = 8
+                let names: Vec<Vec<u8>> = []
+                let codes: Vec<Vec<u8>> = []
+                for _ in 0..nlibs {
+                    if p + 4 > body_end { out.push_str("-ERR Can't restore payload: truncated\r\n"); return }
+                    let nlen = std.bytes.load_u32_le(payload, p).to_u64(); p += 4
+                    if p + nlen + 4 > body_end { out.push_str("-ERR Can't restore payload: truncated\r\n"); return }
+                    let nm = payload[p..p + nlen].to_vec(); p += nlen
+                    let clen = std.bytes.load_u32_le(payload, p).to_u64(); p += 4
+                    if p + clen > body_end { out.push_str("-ERR Can't restore payload: truncated\r\n"); return }
+                    let cd = payload[p..p + clen].to_vec(); p += clen
+                    names.push(move nm)
+                    codes.push(move cd)
+                }
+                if p != body_end {
+                    out.push_str("-ERR Can't restore payload: trailing data\r\n")
+                    return
+                }
+                if mode == 0u8 {
+                    for nm in names {
+                        if script_find_lib(ctrl.scripts, nm) is .Some(_) {
+                            out.push_str("-ERR Library already exists\r\n")
+                            return
+                        }
+                    }
+                }
+                // Compile all libraries into a temp registry before mutating live state.
+                let temp = ScriptRegistry {}
+                for i in 0..codes.len() {
+                    let (_, err) = script_load_library(mut temp, store.sip_key, codes[i], true)
+                    if !err.is_empty() {
+                        out.push_str("-ERR $err\r\n")
+                        return
+                    }
+                }
+                if mode != 1u8 {
+                    for lib in temp.libs {
+                        for fname in lib.func_names {
+                            if script_find_func(ctrl.scripts, fname) is .Some((li, _)) {
+                                if mode != 2u8 || script_find_lib(temp, ctrl.scripts.libs[li].name) is .None {
+                                    out.push_str("-ERR Function already exists in another library\r\n")
+                                    return
+                                }
+                            }
+                        }
+                    }
+                }
+                let wrap_tx = !aof.in_tx && aof_enabled(aof)
+                if wrap_tx { aof_tx_begin(mut aof) }
+                defer if wrap_tx { aof_tx_commit(mut aof) }
+                if mode == 1u8 {
+                    ctrl.scripts.libs.clear()
+                    aof_func_flush(mut aof)
+                }
+                for li in 0..temp.libs.len() {
+                    let lib = std.mem.replace(mut temp.libs[li], FunctionLib {
+                        name: [], code: [], chunk: LuaChunk { protos: [], root: 0u32 }, func_names: [], func_ro: [],
+                    })
+                    let nm = lib.name.clone()
+                    let cd = lib.code.clone()
+                    if mode == 2u8 {
+                        if script_find_lib(ctrl.scripts, nm) is .Some(idx) {
+                            ctrl.scripts.libs[idx] = move lib
+                        } else {
+                            ctrl.scripts.libs.push(move lib)
+                        }
+                    } else {
+                        ctrl.scripts.libs.push(move lib)
+                    }
+                    aof_func_load(mut aof, nm, cd)
+                }
                 out.push_str("+OK\r\n")
             } else {
                 out.push_str("-ERR unknown subcommand. Try FUNCTION HELP.\r\n")

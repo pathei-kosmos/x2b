@@ -1,0 +1,619 @@
+namespace x2b
+
+// Numeric sets stay in a sorted IntSet using adaptive 16/32/64-bit integer width.
+// Adding a non-integer or exceeding INTSET_MAX_ITEMS promotes to a hash-indexed SetVal.
+
+priv const INTSET_MAX_ITEMS: u64 = 512
+priv const INTSET_DEMOTE_ITEMS: u64 = 256
+
+@derive(Copy)
+struct SetEntry {
+    off: u32,
+    len: u32,
+    h32: u32,
+}
+
+struct SetVal {
+    is_intset: bool = true,
+    int_width: u8 = 2u8,
+    int_len: u64 = 0,
+    int_data: Vec<u8> = [],
+    data: Vec<u8> = [],
+    live_bytes: u64 = 0,
+    members: Vec<SetEntry> = [],
+    ctrl: Vec<u8> = [],
+    slots: Vec<u32> = [],
+    member_exp: Vec<i64> = [],
+    member_exp_count: u64 = 0,
+    min_member_exp: i64 = NO_EXPIRY,
+    byte_cost: u64 = 0,
+}
+
+@inline
+priv fn int_min_width(v: i64) -> u8 {
+    if v >= -32768 && v <= 32767 { 2u8 }
+    else if v >= -2147483648 && v <= 2147483647 { 4u8 }
+    else { 8u8 }
+}
+
+@inline
+priv fn intset_get(s: SetVal, idx: u64) -> i64 {
+    if s.int_width == 2u8 {
+        let u = std.bytes.load_u16_le(s.int_data, idx * 2).to_i64()
+        (u ^ 0x8000) - 0x8000
+    } else if s.int_width == 4u8 {
+        let u = std.bytes.load_u32_le(s.int_data, idx * 4).to_i64()
+        (u ^ 0x80000000) - 0x80000000
+    } else {
+        std.bytes.load_u64_le(s.int_data, idx * 8).to_i64()
+    }
+}
+
+@inline
+priv fn intset_put_at(mut data: Vec<u8>, idx: u64, width: u8, v: i64) {
+    let off = idx * width.to_u64()
+    if width == 2u8 {
+        vec_put_u16_le(mut data, off, (v.to_u64() & 0xffffu64).to_u16())
+    } else if width == 4u8 {
+        vec_put_u32_le(mut data, off, (v.to_u64() & 0xffffffffu64).to_u32())
+    } else {
+        vec_put_u64_le(mut data, off, v.to_u64())
+    }
+}
+
+@inline
+priv fn intset_push_raw(mut data: Vec<u8>, width: u8, v: i64) {
+    if width == 2u8 {
+        vec_push_u16_le(mut data, (v.to_u64() & 0xffffu64).to_u16())
+    } else if width == 4u8 {
+        vec_push_u32_le(mut data, (v.to_u64() & 0xffffffffu64).to_u32())
+    } else {
+        vec_push_u64_le(mut data, v.to_u64())
+    }
+}
+
+priv fn intset_upgrade(mut s: SetVal, new_width: u8) {
+    let ndata: Vec<u8> = Vec.with_capacity_u8(s.int_len * new_width.to_u64())
+    for i in 0..s.int_len {
+        intset_push_raw(mut ndata, new_width, intset_get(s, i))
+    }
+    s.int_data = move ndata
+    s.int_width = new_width
+}
+
+priv fn intset_insert_at(mut s: SetVal, pos: u64, v: i64) {
+    let w = s.int_width.to_u64()
+    let old_bytes = s.int_len * w
+    let insert_off = pos * w
+    let new_bytes = old_bytes + w
+    if w == 2u64 {
+        vec_push_u16_le(mut s.int_data, 0u16)
+    } else if w == 4u64 {
+        vec_push_u32_le(mut s.int_data, 0u32)
+    } else {
+        vec_push_u64_le(mut s.int_data, 0u64)
+    }
+    let j = old_bytes
+    while j >= insert_off + 8 {
+        j -= 8
+        vec_put_u64_le(mut s.int_data, j + w, std.bytes.load_u64_le(s.int_data, j))
+    }
+    while j > insert_off {
+        j -= 1
+        s.int_data[j + w] = s.int_data[j]
+    }
+    if new_bytes == s.int_data.len() {
+        intset_put_at(mut s.int_data, pos, s.int_width, v)
+    }
+    s.int_len += 1
+}
+
+priv fn intset_remove_at(mut s: SetVal, pos: u64) {
+    let w = s.int_width.to_u64()
+    let old_bytes = s.int_len * w
+    let rem_off = pos * w
+    let j = rem_off
+    while j + w + 8 <= old_bytes {
+        vec_put_u64_le(mut s.int_data, j, std.bytes.load_u64_le(s.int_data, j + w))
+        j += 8
+    }
+    while j + w < old_bytes {
+        s.int_data[j] = s.int_data[j + w]
+        j += 1
+    }
+    s.int_data.truncate(old_bytes - w)
+    s.int_len -= 1
+}
+
+priv fn set_val_reset(mut s: SetVal) {
+    s.is_intset = true
+    s.int_width = 2u8
+    s.int_len = 0
+    s.int_data = []
+    s.data = []
+    s.live_bytes = 0
+    s.members = []
+    s.ctrl = []
+    s.slots = []
+    s.member_exp = []
+    s.member_exp_count = 0
+    s.min_member_exp = NO_EXPIRY
+    s.byte_cost = 0
+}
+
+priv fn set_val_recompute_cost(mut s: SetVal) {
+    if s.is_intset {
+        s.byte_cost = COLL_OVERHEAD + s.int_data.len()
+    } else {
+        s.byte_cost = COLL_OVERHEAD + s.live_bytes + s.members.len() * 12 + s.member_exp.len() * 8
+    }
+}
+
+fn set_val_allocated_bytes(s: SetVal) -> u64 {
+    s.int_data.cap() + s.data.cap() + s.members.cap() * 12 + s.ctrl.cap() + s.slots.cap() * 4 + s.member_exp.cap() * 8
+}
+
+fn set_val_len(s: SetVal) -> u64 {
+    if s.is_intset { s.int_len } else { s.members.len() }
+}
+
+priv fn intset_str_bytes(s: SetVal) -> u64 {
+    let total: u64 = 0
+    for i in 0..s.int_len {
+        total += i64_decimal_len(intset_get(s, i))
+    }
+    total
+}
+
+fn set_val_can_fit_arena(s: SetVal, add_bytes: u64, promoting: bool) -> bool {
+    if add_bytes > ARENA_MAX_BYTES { return false }
+    if s.is_intset {
+        if !promoting { return true }
+        intset_str_bytes(s) <= ARENA_MAX_BYTES - add_bytes
+    } else {
+        s.live_bytes <= ARENA_MAX_BYTES - add_bytes
+    }
+}
+
+priv fn intset_bsearch(s: SetVal, target: i64) -> (bool, u64) {
+    let lo: u64 = 0
+    let hi = s.int_len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let v = intset_get(s, mid)
+        if v == target { return (true, mid) }
+        if v < target { lo = mid + 1 } else { hi = mid }
+    }
+    (false, lo)
+}
+
+@overflow(wrap)
+priv fn set_val_rehash(mut s: SetVal, new_cap: u64) {
+    let cap: u64 = if new_cap < 32 { 32 } else { new_cap }
+    let ctrl: Vec<u8> = Vec.filled(cap + 32, CTRL_EMPTY)
+    let slots: Vec<u32> = Vec.filled(cap, 0u32)
+    let mask = cap - 1
+    let empty_vec = std.simd.u8x32.splat(CTRL_EMPTY)
+    for i in 0..s.members.len() {
+        let h32 = s.members[i].h32.to_u64()
+        let tag = ctrl_tag(h32)
+        let pos = h32 & mask
+        let slot = pos
+        while true {
+            let group = std.simd.u8x32.load_slice(ctrl, pos)
+            let empties = std.simd.boolx32.bitmask(group == empty_vec)
+            if empties != 0u32 {
+                let bit = std.u32.trailing_zeros(empties).to_u64()
+                slot = (pos + bit) & mask
+                break
+            }
+            pos = (pos + 32) & mask
+        }
+        coll_set_ctrl(mut ctrl, cap, slot, tag)
+        slots[slot] = i.to_u32()
+    }
+    s.ctrl = move ctrl
+    s.slots = move slots
+}
+
+priv fn set_val_ensure_cap(mut s: SetVal) {
+    let cap = coll_table_cap(s.ctrl)
+    if cap == 0 {
+        set_val_rehash(mut s, 32)
+    } else if (s.members.len() + 1) * 4 > cap * 3 {
+        set_val_rehash(mut s, cap * 2)
+    }
+}
+
+@overflow(wrap)
+priv fn set_val_insert_slot(mut s: SetVal, idx: u64, h32: u64) {
+    let cap = coll_table_cap(s.ctrl)
+    let mask = cap - 1
+    let tag = ctrl_tag(h32)
+    let empty_vec = std.simd.u8x32.splat(CTRL_EMPTY)
+    let pos = h32 & mask
+    let slot = pos
+    while true {
+        let group = std.simd.u8x32.load_slice(s.ctrl, pos)
+        let empties = std.simd.boolx32.bitmask(group == empty_vec)
+        if empties != 0u32 {
+            let bit = std.u32.trailing_zeros(empties).to_u64()
+            slot = (pos + bit) & mask
+            break
+        }
+        pos = (pos + 32) & mask
+    }
+    coll_set_ctrl(mut s.ctrl, cap, slot, tag)
+    s.slots[slot] = idx.to_u32()
+}
+
+@overflow(wrap)
+priv fn set_val_find_bytes(s: SetVal, member: [u8], h32: u64) -> Option<(u64, u64)> {
+    let cap = coll_table_cap(s.ctrl)
+    if cap == 0 { return .None }
+    let mask = cap - 1
+    let tag = ctrl_tag(h32)
+    let tag_vec = std.simd.u8x32.splat(tag)
+    let empty_vec = std.simd.u8x32.splat(CTRL_EMPTY)
+    let pos = h32 & mask
+    let scanned: u64 = 0
+    while scanned < cap {
+        let group = std.simd.u8x32.load_slice(s.ctrl, pos)
+        let matches = std.simd.boolx32.bitmask(group == tag_vec)
+        while matches != 0u32 {
+            let bit = std.u32.trailing_zeros(matches).to_u64()
+            let slot = (pos + bit) & mask
+            let idx = s.slots[slot].to_u64()
+            let me = s.members[idx]
+            if me.h32.to_u64() == h32 && me.len.to_u64() == member.len() {
+                let off = me.off.to_u64()
+                if std.bytes.eq(s.data[off..off + me.len.to_u64()], member) {
+                    return .Some((idx, slot))
+                }
+            }
+            matches = matches & (matches - 1u32)
+        }
+        if std.simd.boolx32.bitmask(group == empty_vec) != 0u32 {
+            return .None
+        }
+        pos = (pos + 32) & mask
+        scanned += 32
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn set_val_find_slot_by_idx(s: SetVal, entry_idx: u64, h32: u64) -> u64 {
+    let cap = coll_table_cap(s.ctrl)
+    let mask = cap - 1
+    let tag = ctrl_tag(h32)
+    let target = entry_idx.to_u32()
+    let tag_vec = std.simd.u8x32.splat(tag)
+    let pos = h32 & mask
+    let scanned: u64 = 0
+    while scanned < cap {
+        let group = std.simd.u8x32.load_slice(s.ctrl, pos)
+        let matches = std.simd.boolx32.bitmask(group == tag_vec)
+        while matches != 0u32 {
+            let bit = std.u32.trailing_zeros(matches).to_u64()
+            let slot = (pos + bit) & mask
+            if s.slots[slot] == target {
+                return slot
+            }
+            matches = matches & (matches - 1u32)
+        }
+        pos = (pos + 32) & mask
+        scanned += 32
+    }
+    pos
+}
+
+@overflow(wrap)
+priv fn set_val_delete_slot(mut s: SetVal, slot: u64) {
+    let cap = coll_table_cap(s.ctrl)
+    let mask = cap - 1
+    let hole = slot
+    let scan = (hole + 1) & mask
+    while s.ctrl[scan] != CTRL_EMPTY {
+        let eidx = s.slots[scan].to_u64()
+        let home = s.members[eidx].h32.to_u64() & mask
+        let dist_scan = (scan - home) & mask
+        let dist_hole = (scan - hole) & mask
+        if dist_scan >= dist_hole {
+            coll_set_ctrl(mut s.ctrl, cap, hole, s.ctrl[scan])
+            s.slots[hole] = s.slots[scan]
+            hole = scan
+        }
+        scan = (scan + 1) & mask
+    }
+    coll_set_ctrl(mut s.ctrl, cap, hole, CTRL_EMPTY)
+}
+
+priv fn set_val_compact_now(mut s: SetVal) {
+    let ndata: Vec<u8> = Vec.with_capacity_u8(s.live_bytes)
+    for i in 0..s.members.len() {
+        let me = s.members[i]
+        let noff = ndata.len().to_u32()
+        ndata.push_bytes(s.data[me.off.to_u64()..me.off.to_u64() + me.len.to_u64()])
+        s.members[i].off = noff
+    }
+    s.data = move ndata
+}
+
+priv fn set_val_maybe_compact(mut s: SetVal) {
+    if s.data.len() <= s.live_bytes * 2 + 4096 { return }
+    set_val_compact_now(mut s)
+}
+
+priv fn set_val_ensure_arena(mut s: SetVal, add_len: u64) fails { OutOfMemory } {
+    if add_len > ARENA_MAX_BYTES { fail OutOfMemory {} }
+    if s.data.len() <= ARENA_MAX_BYTES - add_len { return }
+    set_val_compact_now(mut s)
+    if s.data.len() > ARENA_MAX_BYTES - add_len { fail OutOfMemory {} }
+}
+
+priv fn set_val_insert_bytes_raw(mut s: SetVal, sip_key: std.crypto.SipKey, member: [u8]) -> bool fails { OutOfMemory } {
+    let h32 = hash_key(sip_key, member)
+    if set_val_find_bytes(s, member, h32) is .Some(_) {
+        return false
+    }
+    set_val_ensure_arena(mut s, member.len())?
+    set_val_ensure_cap(mut s)
+    let off = s.data.len().to_u32()
+    s.data.push_bytes(member)
+    let idx = s.members.len()
+    s.members.push(SetEntry { off, len: member.len().to_u32(), h32: h32.to_u32() })
+    if !s.member_exp.is_empty() { s.member_exp.push(NO_EXPIRY) }
+    set_val_insert_slot(mut s, idx, h32)
+    s.live_bytes += member.len()
+    true
+}
+
+priv fn set_val_promote(mut s: SetVal, sip_key: std.crypto.SipKey) fails { OutOfMemory } {
+    if !s.is_intset { return }
+    let old_data = std.mem.replace(mut s.int_data, [])
+    let old_len = s.int_len
+    let old_width = s.int_width
+    s.is_intset = false
+    s.int_len = 0
+    s.int_width = 2u8
+    let fmt = std.bytes.Bytes.with_capacity(24)
+    for i in 0..old_len {
+        let v: i64 = if old_width == 2u8 {
+            let u = std.bytes.load_u16_le(old_data, i * 2)
+            if (u & 0x8000u16) != 0u16 { u.to_i64() - 65536 } else { u.to_i64() }
+        } else if old_width == 4u8 {
+            let u = std.bytes.load_u32_le(old_data, i * 4)
+            if (u & 0x80000000u32) != 0u32 { u.to_i64() - 4294967296 } else { u.to_i64() }
+        } else {
+            std.bytes.load_u64_le(old_data, i * 8).to_i64()
+        }
+        fmt.clear()
+        fmt.push_i64(v)
+        let _ = set_val_insert_bytes_raw(mut s, sip_key, fmt)?
+    }
+}
+
+priv fn set_val_maybe_demote(mut s: SetVal) {
+    if s.is_intset || s.member_exp_count > 0 || s.members.is_empty() || s.members.len() > INTSET_DEMOTE_ITEMS { return }
+    let parsed: Vec<i64> = Vec.with_capacity(s.members.len())
+    let max_w: u8 = 2u8
+    for me in s.members {
+        let off = me.off.to_u64()
+        let len = me.len.to_u64()
+        let v = try { integer(s.data[off..off + len])? } catch { InvalidInteger {} => return }
+        let w = int_min_width(v)
+        if w > max_w { max_w = w }
+        parsed.push(v)
+    }
+    for i in 1..parsed.len() {
+        let key = parsed[i]
+        let j = i
+        while j > 0 && parsed[j - 1] > key {
+            parsed[j] = parsed[j - 1]
+            j -= 1
+        }
+        parsed[j] = key
+    }
+    let ndata: Vec<u8> = Vec.with_capacity_u8(parsed.len() * max_w.to_u64())
+    for v in parsed {
+        intset_push_raw(mut ndata, max_w, v)
+    }
+    s.data = []
+    s.live_bytes = 0
+    s.members = []
+    s.ctrl = []
+    s.slots = []
+    s.is_intset = true
+    s.int_width = max_w
+    s.int_len = parsed.len()
+    s.int_data = move ndata
+}
+
+fn set_val_contains(s: SetVal, sip_key: std.crypto.SipKey, member: [u8]) -> bool {
+    if s.is_intset {
+        let parsed = try { integer(member)? } catch { InvalidInteger {} => return false }
+        let (found, _) = intset_bsearch(s, parsed)
+        found
+    } else {
+        let h32 = hash_key(sip_key, member)
+        set_val_find_bytes(s, member, h32) is .Some(_)
+    }
+}
+
+fn set_val_add(mut s: SetVal, sip_key: std.crypto.SipKey, member: [u8]) -> bool fails { OutOfMemory } {
+    if s.is_intset {
+        let parsed_ok: Option<i64> = try {
+            let v = integer(member)?
+            .Some(v)
+        } catch {
+            InvalidInteger {} => .None,
+        }
+        if parsed_ok is .Some(v) {
+            let (found, pos) = intset_bsearch(s, v)
+            if found { return false }
+            if s.int_len < INTSET_MAX_ITEMS {
+                let need_w = int_min_width(v)
+                if need_w > s.int_width {
+                    intset_upgrade(mut s, need_w)
+                }
+                intset_insert_at(mut s, pos, v)
+                set_val_recompute_cost(mut s)
+                return true
+            }
+        }
+        set_val_promote(mut s, sip_key)?
+    }
+    let added = set_val_insert_bytes_raw(mut s, sip_key, member)?
+    set_val_recompute_cost(mut s)
+    added
+}
+
+fn set_val_remove(mut s: SetVal, sip_key: std.crypto.SipKey, member: [u8]) -> bool {
+    if s.is_intset {
+        let parsed = try { integer(member)? } catch { InvalidInteger {} => return false }
+        let (found, pos) = intset_bsearch(s, parsed)
+        if !found { return false }
+        intset_remove_at(mut s, pos)
+        set_val_recompute_cost(mut s)
+        return true
+    }
+    let h32 = hash_key(sip_key, member)
+    let .Some((idx, slot)) = set_val_find_bytes(s, member, h32) else { return false }
+    let me = s.members[idx]
+    set_val_delete_slot(mut s, slot)
+    s.live_bytes -= me.len.to_u64()
+    let last = s.members.len() - 1
+    let had_exp = idx < s.member_exp.len() && s.member_exp[idx] != NO_EXPIRY
+    let removed_exp = if idx < s.member_exp.len() { s.member_exp[idx] } else { NO_EXPIRY }
+    if idx != last {
+        let moved = s.members[last]
+        s.members[idx] = moved
+        if !s.member_exp.is_empty() { s.member_exp[idx] = s.member_exp[last] }
+        let mslot = set_val_find_slot_by_idx(s, last, moved.h32.to_u64())
+        s.slots[mslot] = idx.to_u32()
+    }
+    s.members.truncate(last)
+    if !s.member_exp.is_empty() {
+        s.member_exp.truncate(last)
+        if had_exp && s.member_exp_count > 0 { s.member_exp_count -= 1 }
+        if s.member_exp_count == 0 {
+            s.member_exp.clear()
+            s.min_member_exp = NO_EXPIRY
+        } else if removed_exp == s.min_member_exp {
+            set_val_recompute_min_exp(mut s)
+        }
+    }
+    set_val_maybe_demote(mut s)
+    if !s.is_intset {
+        set_val_maybe_compact(mut s)
+    }
+    set_val_recompute_cost(mut s)
+    true
+}
+
+@inline
+fn set_val_member_expiry(s: SetVal, idx: u64) -> i64 {
+    if s.member_exp_count == 0 || idx >= s.member_exp.len() { NO_EXPIRY } else { s.member_exp[idx] }
+}
+
+@inline
+fn set_val_member_is_expired(s: SetVal, idx: u64, now_ms: i64) -> bool {
+    if now_ms == NO_EXPIRY || s.member_exp_count == 0 { return false }
+    if s.min_member_exp != NO_EXPIRY && now_ms < s.min_member_exp { return false }
+    let e = set_val_member_expiry(s, idx)
+    e != NO_EXPIRY && now_ms >= e
+}
+
+priv fn set_val_recompute_min_exp(mut s: SetVal) {
+    let mn = NO_EXPIRY
+    for e in s.member_exp {
+        if e != NO_EXPIRY && (mn == NO_EXPIRY || e < mn) { mn = e }
+    }
+    s.min_member_exp = mn
+}
+
+fn set_val_set_member_expiry(mut s: SetVal, idx: u64, exp_ms: i64) {
+    if s.is_intset { return }
+    if exp_ms == NO_EXPIRY {
+        if s.member_exp.is_empty() || idx >= s.member_exp.len() { return }
+        let old = s.member_exp[idx]
+        if old == NO_EXPIRY { return }
+        s.member_exp[idx] = NO_EXPIRY
+        if s.member_exp_count > 0 { s.member_exp_count -= 1 }
+        if s.member_exp_count == 0 {
+            s.member_exp.clear()
+            s.min_member_exp = NO_EXPIRY
+        } else if old == s.min_member_exp {
+            set_val_recompute_min_exp(mut s)
+        }
+        set_val_recompute_cost(mut s)
+        return
+    }
+    if s.member_exp.is_empty() {
+        s.member_exp = Vec.filled(s.members.len(), NO_EXPIRY)
+    }
+    let old = s.member_exp[idx]
+    s.member_exp[idx] = exp_ms
+    if old == NO_EXPIRY { s.member_exp_count += 1 }
+    if s.min_member_exp == NO_EXPIRY || exp_ms < s.min_member_exp {
+        s.min_member_exp = exp_ms
+    } else if old == s.min_member_exp && exp_ms > old {
+        set_val_recompute_min_exp(mut s)
+    }
+    set_val_recompute_cost(mut s)
+}
+
+fn set_val_purge_expired(mut s: SetVal, now_ms: i64) -> u64 {
+    if now_ms == NO_EXPIRY || s.is_intset || s.member_exp_count == 0 { return 0 }
+    if s.min_member_exp != NO_EXPIRY && now_ms < s.min_member_exp { return 0 }
+    let removed: u64 = 0
+    let i: u64 = 0
+    while i < s.members.len() {
+        if set_val_member_is_expired(s, i, now_ms) {
+            let me = s.members[i]
+            let slot = set_val_find_slot_by_idx(s, i, me.h32.to_u64())
+            set_val_delete_slot(mut s, slot)
+            s.live_bytes -= me.len.to_u64()
+            let last = s.members.len() - 1
+            if i != last {
+                let moved = s.members[last]
+                s.members[i] = moved
+                s.member_exp[i] = s.member_exp[last]
+                let mslot = set_val_find_slot_by_idx(s, last, moved.h32.to_u64())
+                s.slots[mslot] = i.to_u32()
+            }
+            s.members.truncate(last)
+            s.member_exp.truncate(last)
+            if s.member_exp_count > 0 { s.member_exp_count -= 1 }
+            removed += 1
+        } else {
+            i += 1
+        }
+    }
+    if removed > 0 {
+        if s.member_exp_count == 0 {
+            s.member_exp.clear()
+            s.min_member_exp = NO_EXPIRY
+        } else {
+            set_val_recompute_min_exp(mut s)
+        }
+        set_val_maybe_compact(mut s)
+        set_val_recompute_cost(mut s)
+    }
+    removed
+}
+
+fn set_val_member_at(s: SetVal, idx: u64, mut buf: std.bytes.Bytes) -> [u8] from { s, buf } {
+    if s.is_intset {
+        buf.clear()
+        buf.push_i64(intset_get(s, idx))
+        buf
+    } else {
+        let me = s.members[idx]
+        let off = me.off.to_u64()
+        s.data[off..off + me.len.to_u64()]
+    }
+}
+
+// Sorted set (SIMD u8x32 SwissTable + small sorted Vec + true B+ tree with ZChild.count)
