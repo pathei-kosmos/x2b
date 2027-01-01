@@ -63,6 +63,57 @@ priv fn set_rem_member(mut store: Store, key: [u8], member: [u8], now_ms: i64) -
     set_rem_member_with_hash(mut store, key, h32, member, now_ms)?
 }
 
+// Size the final encoding before the first write. A wider integer changes every slot.
+priv fn set_write_growth(
+    store: Store,
+    existing: Option<u64>,
+    key: [u8],
+    bytes: [u8],
+    members: [Span],
+    nx: bool,
+    xx: bool,
+    ttl: bool,
+) -> Option<u64> fails { OutOfMemory } {
+    let sid: Option<u64> = match existing { .Some(idx) => .Some(store.entries[idx].val_word), .None => .None }
+    let n = members.len()
+    let keep: Vec<bool> = if n > 1 { batch_dedup_last(store.sip_key, bytes, members, 0, 1, n) } else { [] }
+    let width: u8 = match sid { .Some(id) => store.sets[id].int_width, .None => 2u8 }
+    let packed = !ttl && match sid { .Some(id) => store.sets[id].is_intset, .None => true }
+    let added: u64 = 0
+    let size: u64 = 0
+    let apply = false
+    for i in 0..n {
+        if n > 1 && !keep[i] { continue }
+        let m = arg(bytes, members, i)
+        if sid is .Some(id) && set_val_contains(store.sets[id], store.sip_key, m) {
+            if ttl && !nx { apply = true }
+            continue
+        }
+        if xx { continue }
+        added += 1
+        size += m.len()
+        if packed {
+            let w = try { int_min_width(integer(m)?) } catch { InvalidInteger {} => 0u8 }
+            if w == 0u8 { packed = false }
+            if w > width { width = w }
+        }
+    }
+    if added == 0 && !apply { return .None }
+    let total = added + match sid { .Some(id) => set_val_len(store.sets[id]), .None => 0 }
+    packed = packed && total <= INTSET_MAX_ITEMS
+    if sid is .Some(id) {
+        let s = store.sets[id]
+        if !set_val_can_fit_arena(s, size, s.is_intset && !packed) { fail OutOfMemory {} }
+        if packed { return .Some(total * width.to_u64() - s.int_data.len()) }
+        let payload = if s.is_intset { intset_str_bytes(s) } else { s.live_bytes }
+        let stride: u64 = if ttl || !s.member_exp.is_empty() { 20 } else { 12 }
+        return .Some(COLL_OVERHEAD + payload + size + total * stride - s.byte_cost)
+    }
+    if size > ARENA_MAX_BYTES { fail OutOfMemory {} }
+    let cost = if packed { added * width.to_u64() } else { size + added * (if ttl { 20 } else { 12 }) }
+    .Some(ENTRY_OVERHEAD + key.len() + COLL_OVERHEAD + cost)
+}
+
 @cold
 priv fn exec_set_cmd(
     mut store: Store,
@@ -86,62 +137,19 @@ priv fn exec_set_cmd(
             let h32 = hash_key(store.sip_key, key)
             let existing: Option<u64> = match lookup_slot_with_hash(mut store, key, now_ms, h32) { .Some(f) => .Some(f.entry), .None => .None }
             if existing is .Some(idx) && !(entry_kind(store, idx) is .Set) { fail WrongType {} }
-            let new_cnt: u64 = 0
-            let new_bytes: u64 = 0
-            let all_int = true
-            for i in 2..count {
-                let m = arg(bytes, spans, i)
-                let dup_arg = for j in 2..i {
-                    if std.bytes.eq(arg(bytes, spans, j), m) { break true }
-                } else { false }
-                if dup_arg { continue }
-                let already = match existing {
-                    .Some(idx) => set_val_contains(store.sets[store.entries[idx].val_word], store.sip_key, m),
-                    .None => false,
-                }
-                if already { continue }
-                new_cnt += 1
-                new_bytes += m.len()
-                if all_int {
-                    let ok_i = try { let _ = integer(m)?; true } catch { InvalidInteger {} => false }
-                    if !ok_i { all_int = false }
-                }
-            }
-            let promoting = false
-            match existing {
+            let live = match existing {
                 .Some(idx) => {
                     let s = store.sets[store.entries[idx].val_word]
-                    promoting = s.is_intset && (!all_int || s.int_len + new_cnt >= INTSET_MAX_ITEMS)
-                    if !set_val_can_fit_arena(s, new_bytes, promoting) { fail OutOfMemory {} }
+                    if s.is_intset { s.int_len * 20 } else { s.live_bytes }
                 },
-                .None => {
-                    if new_bytes > ARENA_MAX_BYTES { fail OutOfMemory {} }
-                },
+                .None => 0,
             }
-            if store.max_memory > 0 && new_cnt > 0 {
-                let est: u64 = match existing {
-                    .None => {
-                        if all_int && new_cnt < INTSET_MAX_ITEMS {
-                            ENTRY_OVERHEAD + COLL_OVERHEAD + key.len() + 8 * new_cnt
-                        } else {
-                            ENTRY_OVERHEAD + COLL_OVERHEAD + key.len() + new_bytes + 12 * new_cnt
-                        }
-                    },
-                    .Some(idx) => {
-                        let s = store.sets[store.entries[idx].val_word]
-                        if s.is_intset {
-                            if !promoting {
-                                8 * new_cnt
-                            } else {
-                                let target = COLL_OVERHEAD + intset_str_bytes(s) + s.int_len * 12 + new_bytes + new_cnt * 12
-                                if target > s.byte_cost { target - s.byte_cost } else { 0 }
-                            }
-                        } else {
-                            new_bytes + 12 * new_cnt
-                        }
-                    },
+            if store.max_memory > 0 || bytes.len() > ARENA_MAX_BYTES - live {
+                let .Some(growth) = set_write_growth(store, existing, key, bytes, spans[2..count], false, false, false)? else {
+                    number(mut out, 0)
+                    return
                 }
-                if est > 0 { ensure_memory(mut store, mut aof, est, now_ms, existing is .Some(_), key)? }
+                ensure_memory(mut store, mut aof, growth, now_ms, existing is .Some(_), key)?
             }
             let is_new = existing is .None
             let wrap_tx = !aof.in_tx && aof_enabled(aof) && (count > 3 || is_new)
@@ -276,22 +284,11 @@ priv fn exec_set_cmd(
                     return
                 }
                 let picks: Vec<u64> = Vec.with_capacity(take)
-                if take == n {
-                    for i in 0..n { picks.push(i) }
-                } else {
-                    let chosen: Map<u64, u8> = Map.new()
-                    let j = n - take
-                    while j < n {
-                        store.evict_rng = xorshift64(store.evict_rng)
-                        let t = store.evict_rng % (j + 1)
-                        let pick = if chosen.contains(t) { j } else { t }
-                        chosen.insert(pick, 1u8)
-                        picks.push(pick)
-                        j += 1
-                    }
-                }
+                let chosen: Set<u64> = Set.new()
                 let total: u64 = 1 + u64_digits(take) + 2
-                for pi in picks {
+                for i in 0..take {
+                    let pi = sample_index(mut store.evict_rng, mut chosen, n, take, false, i)
+                    picks.push(pi)
                     let m = set_val_member_at(store.sets[sid], pi, mut tmp)
                     total += bulk_resp_len(m.len())
                     if total > reply_limit {
@@ -332,38 +329,16 @@ priv fn exec_set_cmd(
             }
             let tmp = std.bytes.Bytes.with_capacity(24)
             let out_start = out.len()
-            if !with_count {
-                store.evict_rng = xorshift64(store.evict_rng)
-                bulk(mut out, set_val_member_at(store.sets[sid], store.evict_rng % n, mut tmp))
-            } else if req < 0 {
-                let take = abs_i64_to_u64(req)
-                out.push_str("*$take\r\n")
-                for _ in 0..take {
-                    store.evict_rng = xorshift64(store.evict_rng)
-                    bulk(mut out, set_val_member_at(store.sets[sid], store.evict_rng % n, mut tmp))
-                    if check_reply_limit(mut out, out_start, reply_limit) { return }
-                }
-            } else {
-                let take = if req.to_u64() < n { req.to_u64() } else { n }
-                out.push_str("*$take\r\n")
-                if take == n {
-                    for i in 0..n {
-                        bulk(mut out, set_val_member_at(store.sets[sid], i, mut tmp))
-                        if check_reply_limit(mut out, out_start, reply_limit) { return }
-                    }
-                } else {
-                    let chosen: Map<u64, u8> = Map.new()
-                    let j = n - take
-                    while j < n {
-                        store.evict_rng = xorshift64(store.evict_rng)
-                        let t = store.evict_rng % (j + 1)
-                        let pick = if chosen.contains(t) { j } else { t }
-                        chosen.insert(pick, 1u8)
-                        bulk(mut out, set_val_member_at(store.sets[sid], pick, mut tmp))
-                        if check_reply_limit(mut out, out_start, reply_limit) { return }
-                        j += 1
-                    }
-                }
+            let .Some(take) = sample_size(n, req, reply_limit) else {
+                out.push_str("-ERR reply exceeds limit\r\n")
+                return
+            }
+            let chosen: Set<u64> = Set.new()
+            if with_count { out.push_str("*$take\r\n") }
+            for i in 0..take {
+                let pi = sample_index(mut store.evict_rng, mut chosen, n, take, req < 0, i)
+                bulk(mut out, set_val_member_at(store.sets[sid], pi, mut tmp))
+                if check_reply_limit(mut out, out_start, reply_limit) { return }
             }
         },
         .Sunion | .Sinter | .Sdiff => {
@@ -494,65 +469,39 @@ priv fn exec_set_cmd(
             write_scan_reply(if cur >= n { 0 } else { cur }, emitted, items, mut out)
         },
 
-        // Sorted sets
         .Smove => {
             if count != 4 { return wrong_arity(mut out, "smove") }
             let src = arg(bytes, spans, 1)
             let dst = arg(bytes, spans, 2)
             let member = arg(bytes, spans, 3)
-            let dst_opt = lookup(mut store, dst, now_ms)
+            let .Some(sidx) = lookup(mut store, src, now_ms) else {
+                number(mut out, 0)
+                return
+            }
+            if !(entry_kind(store, sidx) is .Set) { fail WrongType {} }
+            // An expired destination can move the source entry.
+            let sid = store.entries[sidx].val_word
+            let same = std.bytes.eq(src, dst)
+            let dst_opt: Option<u64> = if same { .Some(sidx) } else { lookup(mut store, dst, now_ms) }
             if dst_opt is .Some(didx) && !(entry_kind(store, didx) is .Set) { fail WrongType {} }
-            let src_opt = lookup(mut store, src, now_ms)
-            if src_opt is .Some(sidx) && !(entry_kind(store, sidx) is .Set) { fail WrongType {} }
-            let .Some(sidx) = src_opt else {
+            let .Some(mi) = set_val_index(store.sets[sid], store.sip_key, member) else {
                 number(mut out, 0)
                 return
             }
-            if !set_val_contains(store.sets[store.entries[sidx].val_word], store.sip_key, member) {
-                number(mut out, 0)
-                return
-            }
-            if std.bytes.eq(src, dst) {
+            if same {
                 number(mut out, 1)
                 return
             }
-            // Re-lookup dst in case dst == src (handled above) or defensive clarity.
-            let src_mexp = NO_EXPIRY
-            if !(store.sets[store.entries[sidx].val_word].is_intset) {
-                if set_val_find_bytes(store.sets[store.entries[sidx].val_word], member, hash_key(store.sip_key, member)) is .Some((smi, _)) {
-                    src_mexp = set_val_member_expiry(store.sets[store.entries[sidx].val_word], smi)
-                }
-            }
-            dst_opt = lookup(mut store, dst, now_ms)
-            let dst_has = match dst_opt {
-                .Some(didx) => set_val_contains(store.sets[store.entries[didx].val_word], store.sip_key, member),
-                .None => false,
-            }
-            if !dst_has {
-                let promo_bytes: u64 = 0
-                if dst_opt is .Some(didx) {
-                    let ds = store.sets[store.entries[didx].val_word]
-                    let parsed_ok = try {
-                        let _ = integer(member)?
-                        true
-                    } catch { InvalidInteger {} => false }
-                    let promoting = ds.is_intset && (!parsed_ok || ds.int_len >= INTSET_MAX_ITEMS || src_mexp != NO_EXPIRY)
-                    if !set_val_can_fit_arena(ds, member.len(), promoting) {
-                        fail OutOfMemory {}
-                    }
-                    if promoting {
-                        promo_bytes = intset_str_bytes(ds) + ds.int_len * 12
-                    }
-                } else if member.len() > ARENA_MAX_BYTES {
-                    fail OutOfMemory {}
-                }
+            let src_mexp = set_val_member_expiry(store.sets[sid], mi)
+            let growth = set_write_growth(store, dst_opt, dst, bytes, spans[3..4], true, false, src_mexp != NO_EXPIRY)?
+            let dst_has = growth is .None
+            if growth is .Some(est) {
                 if store.max_memory > 0 {
-                    let est = member.len() + 12 + promo_bytes + (if src_mexp != NO_EXPIRY { 8 } else { 0 }) + (if dst_opt is .None { ENTRY_OVERHEAD + COLL_OVERHEAD + dst.len() } else { 0 })
                     let prot: [Span; 4] = [spans[0], spans[1], spans[0], spans[2]]
                     ensure_memory_except_spans(mut store, mut aof, est, now_ms, bytes, prot)?
                 }
             }
-            let dst_is_new = lookup(mut store, dst, now_ms) is .None
+            let dst_is_new = dst_opt is .None
             let wrap_tx = !aof.in_tx && aof_enabled(aof)
             if wrap_tx { aof_tx_begin(mut aof) }
             defer if wrap_tx { aof_tx_commit(mut aof) }
@@ -788,11 +737,7 @@ priv fn exec_set_cmd(
                     let is_abs = eq_letters(opt, "exat") || eq_letters(opt, "pxat")
                     let unit_ms: i64 = if eq_letters(opt, "ex") || eq_letters(opt, "exat") { 1000 } else { 1 }
                     end_ms = if is_abs {
-                        let abs_ms = if unit_ms == 1000 {
-                            if raw > std.i64.MAX / 1000 { fail InvalidExpiry {} }
-                            raw * 1000
-                        } else { raw }
-                        mono_from_abs(now_ms, now_ms + wall_offset_ms, abs_ms) ?? (now_ms - 1)
+                        abs_deadline_checked(now_ms, raw, unit_ms, wall_offset_ms)?
                     } else {
                         deadline_checked(now_ms, raw, unit_ms, wall_offset_ms)?
                     }
@@ -839,37 +784,15 @@ priv fn exec_set_cmd(
             }
             let existing = lookup(mut store, key, now_ms)
             if existing is .Some(ei) && !(entry_kind(store, ei) is .Set) { fail WrongType {} }
-            let add_bytes: u64 = 0
             let will_apply_exp = exp_set && !keep_ttl
-            let will_mutate_any = false
-            for mi in 0..mcnt {
-                let mb = arg(bytes, spans, mstart + mi)
-                let exists = match existing {
-                    .Some(ei) => set_val_contains(store.sets[store.entries[ei].val_word], store.sip_key, mb),
-                    .None => false,
-                }
-                if mnx && exists { continue }
-                if mxx && !exists { continue }
-                will_mutate_any = true
-                add_bytes += mb.len() + (if will_apply_exp { 20 } else { 12 })
+            let .Some(growth) = set_write_growth(store, existing, key, bytes, spans[mstart..count], mnx, mxx, will_apply_exp)? else {
+                number(mut out, 0)
+                return
             }
-            if will_apply_exp && will_mutate_any {
-                if existing is .Some(ei) && store.sets[store.entries[ei].val_word].is_intset {
-                    let s = store.sets[store.entries[ei].val_word]
-                    add_bytes += intset_str_bytes(s) + s.int_len * 12
-                }
-            }
-            if store.max_memory > 0 && will_mutate_any {
-                let ovh: u64 = if existing is .None { ENTRY_OVERHEAD + key.len() + COLL_OVERHEAD } else { 0 }
-                ensure_memory(mut store, mut aof, ovh + add_bytes, now_ms, existing is .Some(_), key)?
-            }
-            if !will_mutate_any && existing is .None {
-                number(mut out, 0); return
+            if store.max_memory > 0 {
+                ensure_memory(mut store, mut aof, growth, now_ms, existing is .Some(_), key)?
             }
             let is_new = existing is .None
-            if !will_mutate_any {
-                number(mut out, 0); return
-            }
             let (_, sid) = set_get_or_create(mut store, key, now_ms)?
             let prev_exp = store.sets[sid].member_exp_count
             let old_cost = store.sets[sid].byte_cost
@@ -916,13 +839,11 @@ priv fn exec_set_cmd(
             let unit_ms: i64 = if cmd is .Sexpire || cmd is .SexpireAt { 1000 } else { 1 }
             let raw = integer(arg(bytes, spans, 2))?
             let end_ms = if is_abs {
-                let abs_ms = if unit_ms == 1000 {
-                    if raw > std.i64.MAX / 1000 || raw < std.i64.MIN / 1000 { fail InvalidExpiry {} }
-                    raw * 1000
-                } else { raw }
-                mono_from_abs(now_ms, now_ms + wall_offset_ms, abs_ms) ?? (now_ms - 1)
+                abs_deadline_checked(now_ms, raw, unit_ms, wall_offset_ms)?
+            } else if raw <= 0 {
+                now_ms
             } else {
-                if raw <= 0 { now_ms - 1 } else { deadline_checked(now_ms, raw, unit_ms, wall_offset_ms)? }
+                deadline_checked(now_ms, raw, unit_ms, wall_offset_ms)?
             }
             let flag_nx = false
             let flag_xx = false
@@ -949,6 +870,10 @@ priv fn exec_set_cmd(
             }
             let mstart = p + 1
             let mcnt = nmem.to_u64()
+            if 3 + u64_digits(mcnt) + mcnt * 5 > reply_limit {
+                out.push_str("-ERR reply exceeds limit\r\n")
+                return
+            }
             let existing = lookup(mut store, key, now_ms)
             if existing is .None {
                 out.push_str("*$mcnt\r\n")
@@ -960,113 +885,33 @@ priv fn exec_set_cmd(
             let sid = store.entries[ei].val_word
             let prev_exp = store.sets[sid].member_exp_count
             let old_cost = store.sets[sid].byte_cost
-            if end_ms > now_ms && store.sets[sid].is_intset {
-                let need_promo = for mi in 0..mcnt {
-                    let mb = arg(bytes, spans, mstart + mi)
-                    if set_val_contains(store.sets[sid], store.sip_key, mb) {
-                        let allow = if flag_nx { true }
-                            else if flag_xx { false }
-                            else if flag_gt { false }
-                            else if flag_lt { true }
-                            else { true }
-                        if allow { break true }
-                    }
+            // The first TTL needs a slot for every member.
+            let promote = store.sets[sid].is_intset
+            let needs_slots = store.sets[sid].member_exp.is_empty() && (promote || store.max_memory > 0)
+            if needs_slots && end_ms > now_ms && !flag_xx && !flag_gt {
+                let found = for mi in 0..mcnt {
+                    if set_val_contains(store.sets[sid], store.sip_key, arg(bytes, spans, mstart + mi)) { break true }
                 } else { false }
-                if need_promo {
+                if found {
                     if store.max_memory > 0 {
-                        let est_promo = store.sets[sid].int_len * 32
-                        ensure_memory(mut store, mut aof, est_promo, now_ms, true, key)?
-                        let .Some(ei2) = lookup(mut store, key, now_ms) else {
-                            out.push_str("*$mcnt\r\n")
-                            for _ in 0..mcnt { number(mut out, -2) }
-                            return
-                        }
-                        if !(entry_kind(store, ei2) is .Set) { fail WrongType {} }
-                        sid = store.entries[ei2].val_word
-                        prev_exp = store.sets[sid].member_exp_count
-                        old_cost = store.sets[sid].byte_cost
+                        let s = store.sets[sid]
+                        let growth = if promote {
+                            intset_str_bytes(s) + s.int_len * 20 - s.int_data.len()
+                        } else { s.members.len() * 8 }
+                        ensure_memory(mut store, mut aof, growth, now_ms, true, key)?
                     }
-                    if store.sets[sid].is_intset {
-                        set_val_promote(mut store.sets[sid], store.sip_key)?
-                        if store.sets[sid].member_exp.is_empty() && store.max_memory > 0 {
-                            let need_e = store.sets[sid].members.len() * 8
-                            ensure_memory(mut store, mut aof, need_e, now_ms, true, key)?
-                            let .Some(ei3) = lookup(mut store, key, now_ms) else {
-                                out.push_str("*$mcnt\r\n")
-                                for _ in 0..mcnt { number(mut out, -2) }
-                                return
-                            }
-                            if !(entry_kind(store, ei3) is .Set) { fail WrongType {} }
-                            sid = store.entries[ei3].val_word
-                        }
-                    }
-                }
-            } else if end_ms > now_ms && store.sets[sid].member_exp.is_empty() && store.max_memory > 0 {
-                let will_set = for mi in 0..mcnt {
-                    let mb = arg(bytes, spans, mstart + mi)
-                    if set_val_find_bytes(store.sets[sid], mb, hash_key(store.sip_key, mb)) is .Some(_) {
-                        let allow = if flag_nx { true }
-                            else if flag_xx { false }
-                            else if flag_gt { false }
-                            else if flag_lt { true }
-                            else { true }
-                        if allow { break true }
-                    }
-                } else { false }
-                if will_set {
-                    let need_e = store.sets[sid].members.len() * 8
-                    ensure_memory(mut store, mut aof, need_e, now_ms, true, key)?
-                    let .Some(ei2) = lookup(mut store, key, now_ms) else {
-                        out.push_str("*$mcnt\r\n")
-                        for _ in 0..mcnt { number(mut out, -2) }
-                        return
-                    }
-                    if !(entry_kind(store, ei2) is .Set) { fail WrongType {} }
-                    sid = store.entries[ei2].val_word
-                    prev_exp = store.sets[sid].member_exp_count
-                    old_cost = store.sets[sid].byte_cost
+                    if promote { set_val_promote(mut store.sets[sid], store.sip_key)? }
                 }
             }
             let wrap = !aof.in_tx && aof_enabled(aof)
             if wrap { aof_tx_begin(mut aof) }
             defer if wrap { aof_tx_commit(mut aof) }
-            let out_start = out.len()
             out.push_str("*$mcnt\r\n")
             let mutated = false
             for mi in 0..mcnt {
                 let mb = arg(bytes, spans, mstart + mi)
-                if !set_val_contains(store.sets[sid], store.sip_key, mb) {
+                let .Some(midx) = set_val_index(store.sets[sid], store.sip_key, mb) else {
                     number(mut out, -2)
-                    if check_reply_limit(mut out, out_start, reply_limit) { break }
-                    continue
-                }
-                if end_ms <= now_ms {
-                    let cur_e = if store.sets[sid].is_intset { NO_EXPIRY } else {
-                        match set_val_find_bytes(store.sets[sid], mb, hash_key(store.sip_key, mb)) {
-                            .Some((idx_m, _)) => set_val_member_expiry(store.sets[sid], idx_m),
-                            .None => NO_EXPIRY,
-                        }
-                    }
-                    let allow = if flag_nx { cur_e == NO_EXPIRY }
-                        else if flag_xx { cur_e != NO_EXPIRY }
-                        else if flag_gt { cur_e != NO_EXPIRY && end_ms > cur_e }
-                        else if flag_lt { cur_e == NO_EXPIRY || end_ms < cur_e }
-                        else { true }
-                    if allow {
-                        if set_val_remove(mut store.sets[sid], store.sip_key, mb) {
-                            aof_srem(mut aof, key, mb)
-                            mutated = true
-                        }
-                        number(mut out, 2)
-                    } else {
-                        number(mut out, 0)
-                    }
-                    if check_reply_limit(mut out, out_start, reply_limit) { break }
-                    continue
-                }
-                let .Some((midx, _)) = set_val_find_bytes(store.sets[sid], mb, hash_key(store.sip_key, mb)) else {
-                    number(mut out, -2)
-                    if check_reply_limit(mut out, out_start, reply_limit) { break }
                     continue
                 }
                 let cur_e = set_val_member_expiry(store.sets[sid], midx)
@@ -1075,7 +920,12 @@ priv fn exec_set_cmd(
                     else if flag_gt { cur_e != NO_EXPIRY && end_ms > cur_e }
                     else if flag_lt { cur_e == NO_EXPIRY || end_ms < cur_e }
                     else { true }
-                if ok {
+                if ok && end_ms <= now_ms {
+                    let _ = set_val_remove(mut store.sets[sid], store.sip_key, mb)
+                    aof_srem(mut aof, key, mb)
+                    mutated = true
+                    number(mut out, 2)
+                } else if ok {
                     set_val_set_member_expiry(mut store.sets[sid], midx, end_ms)
                     aof_sexpire(mut aof, key, mb, wall_expiry(end_ms, wall_offset_ms))
                     mutated = true
@@ -1083,7 +933,6 @@ priv fn exec_set_cmd(
                 } else {
                     number(mut out, 0)
                 }
-                if check_reply_limit(mut out, out_start, reply_limit) { break }
             }
             if mutated {
                 adjust_used_bytes(mut store, old_cost, store.sets[sid].byte_cost)
@@ -1102,6 +951,10 @@ priv fn exec_set_cmd(
                 out.push_str("-ERR nummembers must match the number of members provided\r\n"); return
             }
             let mcnt = nmem.to_u64()
+            if 3 + u64_digits(mcnt) + mcnt * 5 > reply_limit {
+                out.push_str("-ERR reply exceeds limit\r\n")
+                return
+            }
             let existing = lookup(mut store, key, now_ms)
             if existing is .None {
                 out.push_str("*$mcnt\r\n")
@@ -1122,17 +975,7 @@ priv fn exec_set_cmd(
             let mutated = false
             for mi in 0..mcnt {
                 let mb = arg(bytes, spans, 4 + mi)
-                if !set_val_contains(store.sets[sid], store.sip_key, mb) {
-                    number(mut out, -2)
-                    if check_reply_limit(mut out, out_start, reply_limit) { break }
-                    continue
-                }
-                if store.sets[sid].is_intset {
-                    number(mut out, -1)
-                    if check_reply_limit(mut out, out_start, reply_limit) { break }
-                    continue
-                }
-                let .Some((midx, _)) = set_val_find_bytes(store.sets[sid], mb, hash_key(store.sip_key, mb)) else {
+                let .Some(midx) = set_val_index(store.sets[sid], store.sip_key, mb) else {
                     number(mut out, -2)
                     if check_reply_limit(mut out, out_start, reply_limit) { break }
                     continue
@@ -1152,7 +995,7 @@ priv fn exec_set_cmd(
                 } else if cmd is .Spttl {
                     number(mut out, if me > now_ms { me - now_ms } else { 0 })
                 } else if cmd is .Sttl {
-                    number(mut out, if me > now_ms { (me - now_ms + 999) / 1000 } else { 0 })
+                    number(mut out, if me > now_ms { (me - now_ms - 1) / 1000 + 1 } else { 0 })
                 } else if cmd is .SpexpireTime {
                     number(mut out, me + wall_offset_ms)
                 } else {

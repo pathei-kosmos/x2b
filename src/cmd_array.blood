@@ -25,14 +25,13 @@ priv fn array_chunk_present(a: ArrayVal, base: u64) -> bool {
 priv fn array_est_write_delta(arrays: [ArrayVal], aid_opt: Option<u32>, idxs: [u64], lens: [u64]) -> u64 {
     let add: u64 = 0
     let sub: u64 = 0
-    let new_chunks: Map<u64, bool> = Map.new()
+    let new_chunks: Set<u64> = Set.new()
     for i in 0..idxs.len() {
         let idx = idxs[i]
         let vlen = lens[i]
         let base = (idx >> ARRAY_CHUNK_SHIFT) << ARRAY_CHUNK_SHIFT
         let have_chunk = match aid_opt { .Some(aid) => array_chunk_present(arrays[aid.to_u64()], base), .None => false }
-        if !have_chunk && !new_chunks.contains(base) {
-            new_chunks.insert(base, true)
+        if !have_chunk && new_chunks.insert(base) {
             add += 32
         }
         match aid_opt {
@@ -48,21 +47,37 @@ priv fn array_est_write_delta(arrays: [ArrayVal], aid_opt: Option<u32>, idxs: [u
     if add > sub { add - sub } else { 0 }
 }
 
-priv fn ensure_array_for_write(mut store: Store, mut aof: Aof, key: [u8], now_ms: i64, add_bytes: u64) -> (u32, bool) fails { WrongType, OutOfMemory } {
-    let existing = lookup(mut store, key, now_ms)
-    if existing is .Some(idx) {
-        if !(entry_kind(store, idx) is .Array) { fail WrongType {} }
+// A shifted chunk spans at most two chunks. Its first and last bits identify both.
+priv fn array_insert_growth(arrays: [ArrayVal], existing: Option<u32>, idx: u64, n: u64, payload: u64) -> u64 {
+    let first = idx >> ARRAY_CHUNK_SHIFT
+    let last = (idx + n - 1) >> ARRAY_CHUNK_SHIFT
+    let chunks = last - first + 1
+    let .Some(aid) = existing else { return payload + chunks * 32 }
+    let a = arrays[aid.to_u64()]
+    let (_, start) = array_find_chunk(a, first << ARRAY_CHUNK_SHIFT)
+    for ci in start..a.chunks.len() {
+        let c = a.chunks[ci]
+        let mask = c.mask
+        if c.base < idx { mask = mask & (std.u64.MAX << (idx - c.base)) }
+        if mask == 0 { continue }
+        let lo = (c.base + n + std.u64.trailing_zeros(mask)) >> ARRAY_CHUNK_SHIFT
+        let hi = (c.base + n + 63 - std.u64.leading_zeros(mask)) >> ARRAY_CHUNK_SHIFT
+        if lo > last { chunks += 1 }
+        if hi > lo { chunks += 1 }
+        last = hi
+    }
+    let before = (a.chunks.len() - start) * 32
+    let after = payload + chunks * 32
+    if after > before { after - before } else { 0 }
+}
+
+priv fn ensure_array_for_write(mut store: Store, mut aof: Aof, key: [u8], now_ms: i64, existing: Option<u32>, add_bytes: u64) -> (u32, bool) fails { OutOfMemory } {
+    if existing is .Some(aid) {
+        // Eviction can move the entry but the protected array keeps its slot.
         if store.max_memory > 0 && add_bytes > 0 {
             ensure_memory(mut store, mut aof, add_bytes, now_ms, true, key)?
-            let .Some(idx2) = lookup(mut store, key, now_ms) else {
-                let aid = alloc_array_slot(mut store, ArrayVal {})
-                let _ = insert_raw_entry(mut store, key, .Array, aid.to_u64(), 0, NO_EXPIRY, now_ms)
-                return (aid, true)
-            }
-            if !(entry_kind(store, idx2) is .Array) { fail WrongType {} }
-            return (store.entries[idx2].val_word.to_u32(), false)
         }
-        return (store.entries[idx].val_word.to_u32(), false)
+        return (aid, false)
     }
     if store.max_memory > 0 {
         ensure_memory(mut store, mut aof, ENTRY_OVERHEAD + key.len() + COLL_OVERHEAD + add_bytes, now_ms, false, key)?
@@ -102,17 +117,23 @@ priv fn exec_array_cmd(
             if start_idx > max_idx || nvals > max_idx - start_idx + 1 {
                 fail InvalidInteger {}
             }
-            let idxs: Vec<u64> = Vec.with_capacity(nvals)
-            let vlens: Vec<u64> = Vec.with_capacity(nvals)
-            for i in 3..count {
-                let vlen = arg(bytes, spans, i).len()
-                if vlen > ARENA_MAX_BYTES { fail OutOfMemory {} }
-                idxs.push(start_idx + (i - 3))
-                vlens.push(vlen)
+            if bytes.len() > ARENA_MAX_BYTES {
+                for i in 3..count {
+                    if arg(bytes, spans, i).len() > ARENA_MAX_BYTES { fail OutOfMemory {} }
+                }
             }
             let ex_aid = lookup_array_ro(mut store, key, now_ms)?
-            let add_bytes = array_est_write_delta(store.arrays, ex_aid, idxs, vlens)
-            let (aid, is_new) = ensure_array_for_write(mut store, mut aof, key, now_ms, add_bytes)?
+            let add_bytes: u64 = 0
+            if store.max_memory > 0 {
+                let idxs: Vec<u64> = Vec.with_capacity(nvals)
+                let vlens: Vec<u64> = Vec.with_capacity(nvals)
+                for i in 3..count {
+                    idxs.push(start_idx + (i - 3))
+                    vlens.push(arg(bytes, spans, i).len())
+                }
+                add_bytes = array_est_write_delta(store.arrays, ex_aid, idxs, vlens)
+            }
+            let (aid, is_new) = ensure_array_for_write(mut store, mut aof, key, now_ms, ex_aid, add_bytes)?
             let wrap = !aof.in_tx && aof_enabled(aof) && (is_new || count > 4)
             if wrap { aof_tx_begin(mut aof) }
             defer if wrap { aof_tx_commit(mut aof) }
@@ -155,7 +176,6 @@ priv fn exec_array_cmd(
             let max_idx = std.i64.MAX.to_u64() - 1
             let npairs = (count - 2) / 2
             let idxs: Vec<u64> = Vec.with_capacity(npairs)
-            let raw_lens: Vec<u64> = Vec.with_capacity(npairs)
             let p: u64 = 2
             while p < count {
                 let ix = array_parse_u64(arg(bytes, spans, p))?
@@ -163,29 +183,24 @@ priv fn exec_array_cmd(
                 let vlen = arg(bytes, spans, p + 1).len()
                 if vlen > ARENA_MAX_BYTES { fail OutOfMemory {} }
                 idxs.push(ix)
-                raw_lens.push(vlen)
                 p += 2
             }
-            let u_idxs: Vec<u64> = []
-            let u_lens: Vec<u64> = []
-            if npairs >= 32 {
-                let last_pos: Map<u64, u64> = Map.new()
-                for pi in 0..npairs { last_pos.insert(idxs[pi], pi) }
-                for pi in 0..npairs {
-                    let is_last = try { last_pos.get(idxs[pi])? == pi } catch { std.NotFound {} => false }
-                    if is_last { u_idxs.push(idxs[pi]); u_lens.push(raw_lens[pi]) }
-                }
-            } else {
-                for pi in 0..npairs {
-                    let dup_later = for pj in (pi + 1)..npairs {
-                        if idxs[pj] == idxs[pi] { break true }
-                    } else { false }
-                    if !dup_later { u_idxs.push(idxs[pi]); u_lens.push(raw_lens[pi]) }
-                }
-            }
             let ex_aid = lookup_array_ro(mut store, key, now_ms)?
-            let add_bytes = array_est_write_delta(store.arrays, ex_aid, u_idxs, u_lens)
-            let (aid, is_new) = ensure_array_for_write(mut store, mut aof, key, now_ms, add_bytes)?
+            let add_bytes: u64 = 0
+            if store.max_memory > 0 {
+                let u_idxs: Vec<u64> = []
+                let u_lens: Vec<u64> = []
+                let seen: Set<u64> = Set.new()
+                for i in 0..npairs {
+                    let pi = npairs - 1 - i
+                    let idx = idxs[pi]
+                    if !seen.insert(idx) { continue }
+                    u_idxs.push(idx)
+                    u_lens.push(arg(bytes, spans, 3 + pi * 2).len())
+                }
+                add_bytes = array_est_write_delta(store.arrays, ex_aid, u_idxs, u_lens)
+            }
+            let (aid, is_new) = ensure_array_for_write(mut store, mut aof, key, now_ms, ex_aid, add_bytes)?
             let wrap = !aof.in_tx && aof_enabled(aof)
             if wrap { aof_tx_begin(mut aof) }
             defer if wrap { aof_tx_commit(mut aof) }
@@ -334,7 +349,11 @@ priv fn exec_array_cmd(
             let idx = array_parse_u64(arg(bytes, spans, 2))?
             let max_idx = std.i64.MAX.to_u64() - 1
             if idx > max_idx || (count - 3) > max_idx - idx + 1 { fail InvalidInteger {} }
-            let vals: Vec<Vec<u8>> = []
+            let ex_aid = lookup_array_ro(mut store, key, now_ms)?
+            if ex_aid is .Some(aid) && store.arrays[aid.to_u64()].length > std.i64.MAX.to_u64() - (count - 3) {
+                fail InvalidInteger {}
+            }
+            let vals: Vec<Vec<u8>> = Vec.with_capacity(count - 3)
             let add_bytes: u64 = 0
             for i in 3..count {
                 let v = arg(bytes, spans, i)
@@ -342,7 +361,10 @@ priv fn exec_array_cmd(
                 add_bytes += 8 + v.len()
                 vals.push(v.to_vec())
             }
-            let (aid, is_new) = ensure_array_for_write(mut store, mut aof, key, now_ms, add_bytes)?
+            if store.max_memory > 0 {
+                add_bytes = array_insert_growth(store.arrays, ex_aid, idx, vals.len(), add_bytes)
+            }
+            let (aid, is_new) = ensure_array_for_write(mut store, mut aof, key, now_ms, ex_aid, add_bytes)?
             let wrap = !aof.in_tx && aof_enabled(aof) && is_new
             if wrap { aof_tx_begin(mut aof) }
             defer if wrap { aof_tx_commit(mut aof) }
@@ -350,7 +372,7 @@ priv fn exec_array_cmd(
             let old_cost = store.arrays[aid.to_u64()].byte_cost
             array_insert(mut store.arrays[aid.to_u64()], idx, vals)
             adjust_used_bytes(mut store, old_cost, store.arrays[aid.to_u64()].byte_cost)
-            aof_arinsert(mut aof, key, idx, vals)
+            aof_array_batch(mut aof, TAG_ARINSERT, key, idx, vals)
             note_key_mutated(mut store, key)
             number(mut out, store.arrays[aid.to_u64()].length.to_i64())
         },
@@ -516,43 +538,29 @@ priv fn exec_array_cmd(
             if maxlen == 0 || maxlen > std.i64.MAX.to_u64() {
                 out.push_str("-ERR maxlen must be positive\r\n"); return
             }
-            let vals: Vec<Vec<u8>> = []
             let ex_aid = lookup_array_ro(mut store, key, now_ms)?
-            let cur_start = match ex_aid {
-                .Some(aid) => if store.arrays[aid.to_u64()].cursor < 0 { 0 } else { store.arrays[aid.to_u64()].cursor.to_u64() % maxlen },
-                .None => 0,
-            }
-            let r_idxs: Vec<u64> = []
-            let r_lens: Vec<u64> = []
-            let sim_c = cur_start
+            let nr = count - 3
+            let vals: Vec<Vec<u8>> = Vec.with_capacity(nr)
             for i in 3..count {
                 let v = arg(bytes, spans, i)
                 if v.len() > ARENA_MAX_BYTES { fail OutOfMemory {} }
                 vals.push(v.to_vec())
-                r_idxs.push(sim_c)
-                r_lens.push(v.len())
-                sim_c = (sim_c + 1) % maxlen
             }
-            let u_idxs: Vec<u64> = []
-            let u_lens: Vec<u64> = []
-            let nr = r_idxs.len()
-            if nr >= 32 {
-                let last_pos: Map<u64, u64> = Map.new()
-                for ri in 0..nr { last_pos.insert(r_idxs[ri], ri) }
-                for ri in 0..nr {
-                    let is_last = try { last_pos.get(r_idxs[ri])? == ri } catch { std.NotFound {} => false }
-                    if is_last { u_idxs.push(r_idxs[ri]); u_lens.push(r_lens[ri]) }
+            let add_bytes: u64 = 0
+            if store.max_memory > 0 {
+                let cursor = match ex_aid { .Some(aid) => store.arrays[aid.to_u64()].cursor, .None => 0 }
+                let start: u64 = if cursor < 0 { 0 } else { cursor.to_u64() % maxlen }
+                // Only the last lap survives.
+                let skip = if nr > maxlen { nr - maxlen } else { 0 }
+                let idxs: Vec<u64> = Vec.with_capacity(nr - skip)
+                let lens: Vec<u64> = Vec.with_capacity(nr - skip)
+                for i in skip..nr {
+                    idxs.push((start + i) % maxlen)
+                    lens.push(vals[i].len())
                 }
-            } else {
-                for ri in 0..nr {
-                    let dup_later = for rj in (ri + 1)..nr {
-                        if r_idxs[rj] == r_idxs[ri] { break true }
-                    } else { false }
-                    if !dup_later { u_idxs.push(r_idxs[ri]); u_lens.push(r_lens[ri]) }
-                }
+                add_bytes = array_est_write_delta(store.arrays, ex_aid, idxs, lens)
             }
-            let add_bytes = array_est_write_delta(store.arrays, ex_aid, u_idxs, u_lens)
-            let (aid, is_new) = ensure_array_for_write(mut store, mut aof, key, now_ms, add_bytes)?
+            let (aid, is_new) = ensure_array_for_write(mut store, mut aof, key, now_ms, ex_aid, add_bytes)?
             let wrap = !aof.in_tx && aof_enabled(aof) && is_new
             if wrap { aof_tx_begin(mut aof) }
             defer if wrap { aof_tx_commit(mut aof) }
@@ -560,7 +568,7 @@ priv fn exec_array_cmd(
             let old_cost = store.arrays[aid.to_u64()].byte_cost
             let next_c = array_ring_push(mut store.arrays[aid.to_u64()], maxlen, vals)
             adjust_used_bytes(mut store, old_cost, store.arrays[aid.to_u64()].byte_cost)
-            aof_arring(mut aof, key, maxlen, vals)
+            aof_array_batch(mut aof, TAG_ARRING, key, maxlen, vals)
             note_key_mutated(mut store, key)
             number(mut out, next_c.to_i64())
         },

@@ -907,7 +907,7 @@ test "TAG_CLEAR resets replay db to 0 and TAG_FUNC_LOAD replays inside TAG_TX" {
     assert std.bytes.eq(funcs[0].name, "mylib")
 }
 
-test "Wave A and B5-tail: RESTORE delta/IDLETIME, DUMP limit, VSETATTR reuse, BACKUP, bulk 512M, TLS reload" {
+test "RESTORE delta/IDLETIME, DUMP limit, VSETATTR reuse, BACKUP, bulk 512M, TLS reload" {
     provide { std.sys.MemFs() } {
         let store = Store {}
         let ctrl = ServerControl { rdb_dir: "bk_root", backup_dirname: "backups" }

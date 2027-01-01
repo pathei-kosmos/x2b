@@ -181,7 +181,7 @@ priv fn repl_wake_waiters(
             } else {
                 reply.push_str(":${acked}\r\n")
             }
-            reg.wake_replies.push(RawPush { target: w.client_id, payload: reply.view_of().to_vec() })
+            reg.wake_replies.push(RawPush { target: w.client_id, payload: std.bytes.Bytes.into_vec(move reply) })
             reg.unblocked_ids.push(w.client_id)
         } else {
             if keep != i { r.waiters[keep] = w }
@@ -571,31 +571,37 @@ priv fn repl_tick_master_streams(mut ctrl: ServerControl, store: Store, aof: Aof
             }
         }
     }
-    let chunk_buf = std.bytes.Bytes.new()
     for i in 0..ctrl.repl.replicas.len() {
         let cid = ctrl.repl.replicas[i].client_id
         if ctrl.repl.replicas[i].state == REPL_STATE_SENDING_RDB && ctrl.repl.replicas[i].rdb_len > 0 {
+            let fd = try { std.sys.Fs.open(ctrl.repl.replicas[i].rdb_path, .Read)? } catch {
+                std.sys.IoError { .. } => {
+                    ctrl.kill_ids.push(cid)
+                    continue
+                }
+            }
+            defer std.sys.Fs.close_quiet(move fd)
             for _ in 0..REPL_CHUNKS_PER_TICK {
                 if ctrl.repl.replicas[i].rdb_off >= ctrl.repl.replicas[i].rdb_len { break }
                 let off = ctrl.repl.replicas[i].rdb_off
                 let rem = ctrl.repl.replicas[i].rdb_len - off
                 let want = if rem < REPL_STREAM_CHUNK { rem } else { REPL_STREAM_CHUNK }
-                chunk_buf.clear()
+                let chunk_buf = std.bytes.Bytes.with_capacity(want)
                 let read_ok = try {
-                    let fd = std.sys.Fs.open(ctrl.repl.replicas[i].rdb_path, .Read)?
-                    defer std.sys.Fs.close_quiet(move fd)
                     let _ = std.sys.Fs.read_at(fd, off, want, mut chunk_buf)?
                     true
                 } catch { std.sys.IoError { .. } => false }
                 if read_ok && !chunk_buf.is_empty() {
-                    ctrl.repl.repl_pushes.push(RawPush { target: cid, payload: chunk_buf.view_of().to_vec() })
                     ctrl.repl.replicas[i].rdb_off += chunk_buf.len()
+                    ctrl.repl.repl_pushes.push(RawPush { target: cid, payload: std.bytes.Bytes.into_vec(move chunk_buf) })
                     if ctrl.repl.replicas[i].rdb_off >= ctrl.repl.replicas[i].rdb_len {
                         ctrl.repl.replicas[i].rdb_path = ""
                         ctrl.repl.replicas[i].state = REPL_STATE_ONLINE
                         break
                     }
                 } else {
+                    // A truncated snapshot cannot satisfy the advertised bulk length.
+                    ctrl.kill_ids.push(cid)
                     break
                 }
             }
@@ -605,10 +611,10 @@ priv fn repl_tick_master_streams(mut ctrl: ServerControl, store: Store, aof: Aof
                 // Replica fell off the backlog, disconnect so it reconnects with full resync.
                 ctrl.kill_ids.push(cid)
             } else if off < ctrl.repl.backlog.tail_offset {
-                chunk_buf.clear()
+                let chunk_buf = std.bytes.Bytes.new()
                 let got = backlog_read_from(ctrl.repl.backlog, off, REPL_STREAM_CHUNK * REPL_CHUNKS_PER_TICK, mut chunk_buf)
                 if got > 0 {
-                    ctrl.repl.repl_pushes.push(RawPush { target: cid, payload: chunk_buf.view_of().to_vec() })
+                    ctrl.repl.repl_pushes.push(RawPush { target: cid, payload: std.bytes.Bytes.into_vec(move chunk_buf) })
                     ctrl.repl.replicas[i].stream_off += got
                 }
             }

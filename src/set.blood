@@ -430,15 +430,20 @@ priv fn set_val_maybe_demote(mut s: SetVal) {
     s.int_data = move ndata
 }
 
-fn set_val_contains(s: SetVal, sip_key: std.crypto.SipKey, member: [u8]) -> bool {
+fn set_val_index(s: SetVal, sip_key: std.crypto.SipKey, member: [u8]) -> Option<u64> {
     if s.is_intset {
-        let parsed = try { integer(member)? } catch { InvalidInteger {} => return false }
-        let (found, _) = intset_bsearch(s, parsed)
-        found
+        let parsed = try { integer(member)? } catch { InvalidInteger {} => return .None }
+        let (found, idx) = intset_bsearch(s, parsed)
+        if found { .Some(idx) } else { .None }
     } else {
-        let h32 = hash_key(sip_key, member)
-        set_val_find_bytes(s, member, h32) is .Some(_)
+        let .Some((idx, _)) = set_val_find_bytes(s, member, hash_key(sip_key, member)) else { return .None }
+        .Some(idx)
     }
+}
+
+@inline
+fn set_val_contains(s: SetVal, sip_key: std.crypto.SipKey, member: [u8]) -> bool {
+    set_val_index(s, sip_key, member) is .Some(_)
 }
 
 fn set_val_add(mut s: SetVal, sip_key: std.crypto.SipKey, member: [u8]) -> bool fails { OutOfMemory } {

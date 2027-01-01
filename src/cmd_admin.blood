@@ -1376,7 +1376,7 @@ priv fn tracking_format_push(proto: Proto, key: [u8]) -> Vec<u8> {
         buf.push_str("*2\r\n$10\r\ninvalidate\r\n*1\r\n")
     }
     bulk(mut buf, key)
-    buf.view_of().to_vec()
+    std.bytes.Bytes.into_vec(move buf)
 }
 
 priv fn tracking_format_flush_push(proto: Proto) -> Vec<u8> {
@@ -1386,7 +1386,7 @@ priv fn tracking_format_flush_push(proto: Proto) -> Vec<u8> {
     } else {
         buf.push_str("*2\r\n$10\r\ninvalidate\r\n$-1\r\n")
     }
-    buf.view_of().to_vec()
+    std.bytes.Bytes.into_vec(move buf)
 }
 
 @cold
@@ -1619,7 +1619,7 @@ priv fn exec_client_admin(
                 } else {
                     write_block_null(mut wake, wproto)
                 }
-                ctrl.blocked.wake_replies.push(RawPush { target: target_id, payload: wake.view_of().to_vec() })
+                ctrl.blocked.wake_replies.push(RawPush { target: target_id, payload: std.bytes.Bytes.into_vec(move wake) })
                 ctrl.blocked.unblocked_ids.push(target_id)
                 block_remove_client(mut ctrl.blocked, target_id)
                 number(mut out, 1)
@@ -1970,11 +1970,11 @@ priv fn exec_move_cmd(
         .List => {
             let src_l = store.lists[se.val_word]
             let nl = ListVal {}
+            let cursor = ListCursor {}
             for li in 0..list_val_len(src_l) {
-                if list_val_get(src_l, li) is .Some(elem) {
-                    list_val_push_back(mut nl, elem)?
-                    aof_rpush(mut aof, key, elem)
-                }
+                let elem = list_val_next(src_l, mut cursor, li, false)
+                list_val_push_back(mut nl, elem)?
+                aof_rpush(mut aof, key, elem)
             }
             let cost = nl.byte_cost
             let lid_dst = alloc_list_slot(mut ctrl.extra_dbs[dslot], move nl)

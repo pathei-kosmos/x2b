@@ -1,7 +1,6 @@
 namespace x2b
 
-// Small lists stay inline in a packed BytePool record (<= 32 items and <= 2 KiB).
-// Larger lists promote to ListVal: doubly linked chunked blocks with compact head/tail offsets.
+// Small lists use one packed BytePool record. Larger lists use indexed blocks.
 
 const LIST_PACKED_MAX_ITEMS: u64 = 32
 const LIST_PACKED_MAX_BYTES: u64 = 2048
@@ -368,7 +367,7 @@ fn list_val_push_front(mut l: ListVal, elem: [u8]) fails { OutOfMemory } {
         list_write_rec_at(mut data, start, elem)
         // Reserve front slack so subsequent front block allocations are O(1).
         let old_len = l.blocks.len()
-        let slack: u64 = if old_len < 4 { 4 } else if old_len < 32 { old_len } else { 32 }
+        let slack: u64 = if old_len < 8 { 4 } else { old_len / 2 }
         let nblocks: Vec<ListBlock> = Vec.with_capacity(old_len + slack)
         for _ in 0..slack - 1 {
             nblocks.push(ListBlock {})
@@ -461,57 +460,78 @@ fn list_val_pop_back(mut l: ListVal) -> Option<Vec<u8>> {
     .Some(move out)
 }
 
-fn list_val_get(l: ListVal, idx: u64) -> Option<[u8]> from { l } {
-    if idx >= l.count { return .None }
+@derive(Copy)
+priv struct ListCursor {
+    block: u64 = std.u64.MAX,
+    pos: u64 = 0,
+}
+
+// Locate a record boundary from the nearer end of the block.
+priv fn list_seek(l: ListVal, idx: u64, reverse: bool) -> ListCursor {
     let (bi, local) = list_find_block(l, idx)
-    let pos = l.blocks[bi].start.to_u64()
-    for i in 0..l.blocks[bi].n.to_u64() {
-        let (pstart, plen, next) = list_decode_fwd(l.blocks[bi].data, pos)
-        if i == local {
-            return .Some(l.blocks[bi].data[pstart..pstart + plen])
+    let b = l.blocks[bi]
+    let left = if reverse { local + 1 } else { local }
+    let right = b.n.to_u64() - left
+    let pos = b.start.to_u64()
+    if left <= right {
+        for _ in 0..left {
+            let (_, _, next) = list_decode_fwd(b.data, pos)
+            pos = next
         }
-        pos = next
+    } else {
+        pos = b.data.len()
+        for _ in 0..right {
+            let (_, _, prev) = list_decode_bwd(b.data, pos)
+            pos = prev
+        }
     }
-    .None
+    ListCursor { block: bi, pos }
+}
+
+// Seek once per range. The caller advances idx by one in the chosen direction.
+@inline
+priv fn list_val_next(l: ListVal, mut cursor: ListCursor, idx: u64, reverse: bool) -> [u8] from { l } {
+    if cursor.block == std.u64.MAX {
+        cursor = list_seek(l, idx, reverse)
+    } else if reverse {
+        if cursor.pos == l.blocks[cursor.block].start.to_u64() {
+            cursor.block -= 1
+            cursor.pos = l.blocks[cursor.block].data.len()
+        }
+    } else if cursor.pos == l.blocks[cursor.block].data.len() {
+        cursor.block += 1
+        cursor.pos = l.blocks[cursor.block].start.to_u64()
+    }
+    let data = l.blocks[cursor.block].data
+    let (start, len, next) = if reverse { list_decode_bwd(data, cursor.pos) } else { list_decode_fwd(data, cursor.pos) }
+    cursor.pos = next
+    l.blocks[cursor.block].data[start..start + len]
+}
+
+priv fn list_replace_record(mut b: ListBlock, start: u64, end: u64, elem: [u8]) {
+    let head = b.start.to_u64()
+    let size = b.data.len() - head - (end - start) + list_rec_size(elem.len())
+    let data: Vec<u8> = Vec.with_capacity_u8(size)
+    data.push_bytes(b.data[head..start])
+    list_push_rec_back(mut data, elem)
+    data.push_bytes(b.data[end..b.data.len()])
+    b.data = move data
+    b.start = 0u32
 }
 
 fn list_val_set(mut l: ListVal, idx: u64, elem: [u8]) -> bool fails { OutOfMemory } {
     if idx >= l.count { return false }
-    let (bi, local) = list_find_block(l, idx)
-    let pos = l.blocks[bi].start.to_u64()
-    let n = l.blocks[bi].n.to_u64()
-    for i in 0..n {
-        let (pstart, plen, next) = list_decode_fwd(l.blocks[bi].data, pos)
-        if i == local {
-            if elem.len() == plen {
-                if plen > 0 {
-                    std.Vec.copy_from_slice(mut l.blocks[bi].data, pstart, elem, 0, plen)
-                }
-                return true
-            }
-            if elem.len() > plen && !list_val_can_fit_arena(l, elem.len() - plen) {
-                fail OutOfMemory {}
-            }
-            let ndata: Vec<u8> = Vec.with_capacity_u8((l.blocks[bi].data.len() - l.blocks[bi].start.to_u64()) + list_rec_size(elem.len()))
-            let rpos = l.blocks[bi].start.to_u64()
-            for j in 0..n {
-                let (ps, pl, nx) = list_decode_fwd(l.blocks[bi].data, rpos)
-                if j == local {
-                    list_push_rec_back(mut ndata, elem)
-                } else {
-                    list_push_rec_back(mut ndata, l.blocks[bi].data[ps..ps + pl])
-                }
-                rpos = nx
-            }
-            l.blocks[bi].data = move ndata
-            l.blocks[bi].start = 0u32
-            l.live_bytes = l.live_bytes - plen + elem.len()
-            list_val_recompute_cost(mut l)
-            return true
-        }
-        pos = next
+    let c = list_seek(l, idx, false)
+    let (start, len, end) = list_decode_fwd(l.blocks[c.block].data, c.pos)
+    if elem.len() == len {
+        if len > 0 { std.Vec.copy_from_slice(mut l.blocks[c.block].data, start, elem, 0, len) }
+        return true
     }
-    false
+    if elem.len() > len && !list_val_can_fit_arena(l, elem.len() - len) { fail OutOfMemory {} }
+    list_replace_record(mut l.blocks[c.block], c.pos, end, elem)
+    l.live_bytes = l.live_bytes - len + elem.len()
+    list_val_recompute_cost(mut l)
+    true
 }
 
 fn list_val_trim(mut l: ListVal, start: u64, stop_excl: u64) {
@@ -521,133 +541,100 @@ fn list_val_trim(mut l: ListVal, start: u64, stop_excl: u64) {
         list_val_reset(mut l)
         return
     }
-    // Drop whole front blocks first.
-    let drop_front = start
-    while drop_front > 0 && l.head < l.blocks.len() {
-        let bn = l.blocks[l.head].n.to_u64()
-        if drop_front >= bn {
-            let pos = l.blocks[l.head].start.to_u64()
-            for _ in 0..bn {
-                let (_, plen, next) = list_decode_fwd(l.blocks[l.head].data, pos)
-                l.live_bytes -= plen
-                pos = next
+    // Skip records in place and update each block once.
+    let front = start
+    let back = l.count - start - keep
+    while front > 0 || back > 0 {
+        let left = front > 0
+        let bi = if left { l.head } else { l.blocks.len() - 1 }
+        let n = l.blocks[bi].n.to_u64()
+        let remaining = if left { front } else { back }
+        let take = if remaining < n { remaining } else { n }
+        let pos = if left { l.blocks[bi].start.to_u64() } else { l.blocks[bi].data.len() }
+        for _ in 0..take {
+            let (_, len, next) = if left { list_decode_fwd(l.blocks[bi].data, pos) } else { list_decode_bwd(l.blocks[bi].data, pos) }
+            l.live_bytes -= len
+            pos = next
+        }
+        if left { front -= take } else { back -= take }
+        if take == n {
+            if left {
+                l.blocks[bi].data = []
+                l.head += 1
+            } else {
+                l.blocks.truncate(bi)
             }
-            l.blocks[l.head].data = []
-            l.head += 1
-            l.count -= bn
-            drop_front -= bn
         } else {
-            let _ = list_val_pop_front(mut l)
-            drop_front -= 1
+            l.blocks[bi].n -= take.to_u32()
+            if left {
+                l.blocks[bi].start = pos.to_u32()
+                l.blocks[bi].first += take.to_i64()
+            } else {
+                l.blocks[bi].data.truncate(pos)
+            }
         }
     }
+    l.count = keep
     list_compact_head(mut l)
-    let drop_back = if l.count > keep { l.count - keep } else { 0 }
-    while drop_back > 0 && l.blocks.len() > l.head {
-        let bi = l.blocks.len() - 1
-        let bn = l.blocks[bi].n.to_u64()
-        if drop_back >= bn {
-            let pos = l.blocks[bi].start.to_u64()
-            for _ in 0..bn {
-                let (_, plen, next) = list_decode_fwd(l.blocks[bi].data, pos)
-                l.live_bytes -= plen
-                pos = next
-            }
-            l.blocks.truncate(l.blocks.len() - 1)
-            l.count -= bn
-            drop_back -= bn
-        } else {
-            let _ = list_val_pop_back(mut l)
-            drop_back -= 1
-        }
-    }
     list_val_recompute_cost(mut l)
 }
 
 fn list_val_rem(mut l: ListVal, count: i64, target: [u8]) -> u64 {
-    let removed: u64 = 0
-    let tlen = target.len()
-    let total = l.count
-    if total == 0 { return 0 }
-    if count >= 0 {
-        let limit: u64 = if count == 0 { total } else { count.to_u64() }
-        let nblocks: Vec<ListBlock> = []
-        let next_first: i64 = 0
-        for bi in l.head..l.blocks.len() {
-            let blk = std.mem.replace(mut l.blocks[bi], ListBlock {})
-            let bn = blk.n.to_u64()
-            let ndata: Vec<u8> = Vec.with_capacity_u8(blk.data.len() - blk.start.to_u64())
-            let kept_n: u64 = 0
-            let pos = blk.start.to_u64()
-            for _ in 0..bn {
-                let (ps, pl, nx) = list_decode_fwd(blk.data, pos)
-                if removed < limit && pl == tlen && std.bytes.eq(blk.data[ps..ps + pl], target) {
-                    l.live_bytes -= pl
-                    removed += 1
-                } else {
-                    list_push_rec_back(mut ndata, blk.data[ps..ps + pl])
-                    kept_n += 1
-                }
-                pos = nx
-            }
-            if kept_n > 0 {
-                nblocks.push(ListBlock { data: move ndata, start: 0u32, n: kept_n.to_u32(), first: next_first })
-                next_first += kept_n.to_i64()
+    if l.count == 0 { return 0 }
+    let limit = if count == 0 { l.count } else { abs_i64_to_u64(count) }
+    let first = l.head
+    let offset: u64 = 0
+    // Find the first match to remove from the tail, then compact forward.
+    if count < 0 {
+        let cursor = ListCursor {}
+        let remaining = limit
+        let i = l.count
+        while i > 0 {
+            i -= 1
+            if std.bytes.eq(list_val_next(l, mut cursor, i, true), target) {
+                first = cursor.block
+                offset = cursor.pos
+                remaining -= 1
+                if remaining == 0 { break }
             }
         }
-        l.blocks = move nblocks
-        l.head = 0
-        l.count -= removed
-    } else {
-        let limit: u64 = abs_i64_to_u64(count)
-        let active = l.blocks.len() - l.head
-        let rev_blocks: Vec<ListBlock> = Vec.with_capacity(active)
-        let bi = l.blocks.len()
-        while bi > l.head {
-            bi -= 1
-            let blk = std.mem.replace(mut l.blocks[bi], ListBlock {})
-            let bn = blk.n.to_u64()
-            let kept_rev: Vec<u64> = Vec.with_capacity(bn)
-            let end = blk.data.len()
-            for _ in 0..bn {
-                let (ps, pl, rec_start) = list_decode_bwd(blk.data, end)
-                if removed < limit && pl == tlen && std.bytes.eq(blk.data[ps..ps + pl], target) {
-                    l.live_bytes -= pl
-                    removed += 1
-                } else {
-                    kept_rev.push((ps << 32) | pl)
-                }
-                end = rec_start
-            }
-            let kn = kept_rev.len()
-            if kn > 0 {
-                let ndata: Vec<u8> = Vec.with_capacity_u8(blk.data.len() - blk.start.to_u64())
-                let j = kn
-                while j > 0 {
-                    j -= 1
-                    let w = kept_rev[j]
-                    let ps = w >> 32
-                    let pl = w & 0xffffffffu64
-                    list_push_rec_back(mut ndata, blk.data[ps..ps + pl])
-                }
-                rev_blocks.push(ListBlock { data: move ndata, start: 0u32, n: kn.to_u32(), first: 0 })
-            }
-        }
-        let nblocks: Vec<ListBlock> = Vec.with_capacity(rev_blocks.len())
-        let next_first: i64 = 0
-        let k = rev_blocks.len()
-        while k > 0 {
-            k -= 1
-            let blk = std.mem.replace(mut rev_blocks[k], ListBlock {})
-            let bn = blk.n.to_i64()
-            blk.first = next_first
-            next_first += bn
-            nblocks.push(move blk)
-        }
-        l.blocks = move nblocks
-        l.head = 0
-        l.count -= removed
+        if remaining == limit { return 0 }
     }
+    let removed: u64 = 0
+    let write = first
+    let next_first = l.blocks[first].first
+    for bi in first..l.blocks.len() {
+        let b = std.mem.replace(mut l.blocks[bi], ListBlock {})
+        let start = b.start.to_u64()
+        let pos = if bi == first && count < 0 { offset } else { start }
+        let keep = start
+        let data: Vec<u8> = []
+        while pos < b.data.len() && removed < limit {
+            let (ps, len, next) = list_decode_fwd(b.data, pos)
+            if len == target.len() && std.bytes.eq(b.data[ps..ps + len], target) {
+                if keep == start { data = Vec.with_capacity_u8(b.data.len() - start - (next - pos)) }
+                data.push_bytes(b.data[keep..pos])
+                keep = next
+                removed += 1
+                b.n -= 1u32
+            }
+            pos = next
+        }
+        if b.n == 0u32 { continue }
+        if keep != start {
+            data.push_bytes(b.data[keep..b.data.len()])
+            b.data = move data
+            b.start = 0u32
+        }
+        b.first = next_first
+        next_first += b.n.to_i64()
+        l.blocks[write] = move b
+        write += 1
+    }
+    if removed == 0 { return 0 }
+    l.blocks.truncate(write)
+    l.count -= removed
+    l.live_bytes -= removed * target.len()
     list_val_recompute_cost(mut l)
     removed
 }
@@ -657,29 +644,11 @@ priv fn list_val_insert(mut l: ListVal, pivot: [u8], elem: [u8], before: bool) -
     for bi in l.head..l.blocks.len() {
         let pos = l.blocks[bi].start.to_u64()
         let bn = l.blocks[bi].n.to_u64()
-        for local in 0..bn {
+        for _ in 0..bn {
             let (ps, pl, nx) = list_decode_fwd(l.blocks[bi].data, pos)
             if pl == pivot.len() && std.bytes.eq(l.blocks[bi].data[ps..ps + pl], pivot) {
-                let ndata: Vec<u8> = Vec.with_capacity_u8((l.blocks[bi].data.len() - l.blocks[bi].start.to_u64()) + list_rec_size(elem.len()))
-                let rpos = l.blocks[bi].start.to_u64()
-                for j in 0..bn {
-                    let (rps, rpl, rnx) = list_decode_fwd(l.blocks[bi].data, rpos)
-                    let cur = l.blocks[bi].data[rps..rps + rpl]
-                    if j == local {
-                        if before {
-                            list_push_rec_back(mut ndata, elem)
-                            list_push_rec_back(mut ndata, cur)
-                        } else {
-                            list_push_rec_back(mut ndata, cur)
-                            list_push_rec_back(mut ndata, elem)
-                        }
-                    } else {
-                        list_push_rec_back(mut ndata, cur)
-                    }
-                    rpos = rnx
-                }
-                l.blocks[bi].data = move ndata
-                l.blocks[bi].start = 0u32
+                let at = if before { pos } else { nx }
+                list_replace_record(mut l.blocks[bi], at, at, elem)
                 l.blocks[bi].n = (bn + 1).to_u32()
                 for k in bi + 1..l.blocks.len() {
                     l.blocks[k].first += 1
@@ -688,21 +657,14 @@ priv fn list_val_insert(mut l: ListVal, pivot: [u8], elem: [u8], before: bool) -
                 if l.blocks[bi].data.len() > LIST_BLOCK_TARGET * 2 && new_n > 1 {
                     let left_n = new_n / 2
                     let right_n = new_n - left_n
-                    let left_data: Vec<u8> = Vec.with_capacity_u8(l.blocks[bi].data.len() / 2 + 16)
-                    let right_data: Vec<u8> = Vec.with_capacity_u8(l.blocks[bi].data.len() / 2 + 16)
-                    let spos: u64 = 0
-                    for si in 0..new_n {
-                        let (sps, spl, snx) = list_decode_fwd(l.blocks[bi].data, spos)
-                        let sitem = l.blocks[bi].data[sps..sps + spl]
-                        if si < left_n {
-                            list_push_rec_back(mut left_data, sitem)
-                        } else {
-                            list_push_rec_back(mut right_data, sitem)
-                        }
-                        spos = snx
+                    let split: u64 = 0
+                    for _ in 0..left_n {
+                        let (_, _, next) = list_decode_fwd(l.blocks[bi].data, split)
+                        split = next
                     }
+                    let right_data = l.blocks[bi].data[split..l.blocks[bi].data.len()].to_vec()
                     let right_first = l.blocks[bi].first + left_n.to_i64()
-                    l.blocks[bi].data = move left_data
+                    l.blocks[bi].data.truncate(split)
                     l.blocks[bi].n = left_n.to_u32()
                     let new_len = l.blocks.len()
                     l.blocks.push(ListBlock { data: [], start: 0u32, n: 0u32, first: 0 })
@@ -808,5 +770,3 @@ priv fn list_demote_into(l: ListVal, mut out: Vec<u8>) {
         }
     }
 }
-
-// Compact set (adaptive IntSet i16/i32/i64 and SIMD u8x32 SwissTable byte set)

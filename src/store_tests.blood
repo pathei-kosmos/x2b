@@ -136,10 +136,12 @@ test "indexed expiry heap tracks insert, update, persist, remove, swap-remove, n
     assert pttl(mut store, "cnt", 2) == 398
     set(mut store, "sr", "hello", 450, 2)
     let .Some(sr_idx) = lookup(mut store, "sr", 2) else { assert false }
+    let range_seq = store.write_seq
     let _ = setrange_value(mut store, sr_idx, 1, "a", 3)
     assert pttl(mut store, "sr", 3) == 447
     let .Some(ap_idx) = lookup(mut store, "sr", 3) else { assert false }
-    let _ = append_value(mut store, ap_idx, "!", 4)
+    let _ = setrange_value(mut store, ap_idx, entry_value_len(store, ap_idx), "!", 4)
+    assert store.write_seq == range_seq + 2
     assert pttl(mut store, "sr", 4) == 446
 
     // Persist removes from heap and purge_expired drains all due entries.

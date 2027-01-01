@@ -451,38 +451,10 @@ fn exec_geo_cmd(
                 number(mut out, 0)
                 return
             }
-            let add_bytes: u64 = 0
-            let new_count: u64 = 0
-            for i in 0..entries_n {
-                let member = arg(bytes, spans, pos + i * 3 + 2)
-                let dup_arg = for di in 0..i {
-                    if std.bytes.eq(arg(bytes, spans, pos + di * 3 + 2), member) {
-                        break true
-                    }
-                } else { false }
-                let exists_m = match existing {
-                    .Some(idx) => zset_val_score(store.zsets[store.entries[idx].val_word], store.sip_key, member) is .Some(_),
-                    .None => false,
-                }
-                if !flags.xx && !dup_arg && !exists_m {
-                    add_bytes += member.len()
-                    new_count += 1
-                }
-            }
-            if existing is .Some(idx) {
-                if !zset_val_can_fit_arena(store.zsets[store.entries[idx].val_word], add_bytes) {
-                    fail OutOfMemory {}
-                }
-            } else if add_bytes > ARENA_MAX_BYTES {
-                fail OutOfMemory {}
+            if !flags.xx {
+                reserve_zset_members(mut store, mut aof, existing, key, bytes, spans[pos..count], 3, now_ms)?
             }
             let is_new = existing is .None
-            if store.max_memory > 0 && new_count > 0 {
-                let est = zset_add_mem_delta(store, existing, key.len(), new_count, add_bytes)
-                if est > 0 {
-                    ensure_memory(mut store, mut aof, est, now_ms, !is_new, key)?
-                }
-            }
             let wrap_tx = !aof.in_tx && aof_enabled(aof) && (entries_n > 1 || is_new)
             if wrap_tx { aof_tx_begin(mut aof) }
             defer if wrap_tx { aof_tx_commit(mut aof) }

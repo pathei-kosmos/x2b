@@ -1037,7 +1037,7 @@ priv fn exec_string_cmd(
                     }
                     live_idx = relooked
                 }
-                let new_len = append_value(mut store, live_idx, suffix, now_ms)
+                let new_len = setrange_value(mut store, live_idx, old_len, suffix, now_ms)
                 if aof_enabled(aof) {
                     aof_put(mut aof, key, entry_bytes_val(store, live_idx), wall_expiry(entry_expiry(store, live_idx), wall_offset_ms))
                 }
@@ -1543,11 +1543,7 @@ priv fn exec_string_cmd(
                     let is_abs = eq_letters(opt, "exat") || eq_letters(opt, "pxat")
                     let unit_ms: i64 = if eq_letters(opt, "ex") || eq_letters(opt, "exat") { 1000 } else { 1 }
                     end_ms = if is_abs {
-                        let abs_ms = if unit_ms == 1000 {
-                            if raw > std.i64.MAX / 1000 { fail InvalidExpiry {} }
-                            raw * 1000
-                        } else { raw }
-                        mono_from_abs(now_ms, now_ms + wall_offset_ms, abs_ms) ?? (now_ms - 1)
+                        abs_deadline_checked(now_ms, raw, unit_ms, wall_offset_ms)?
                     } else {
                         deadline_checked(now_ms, raw, unit_ms, wall_offset_ms)?
                     }

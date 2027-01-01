@@ -289,14 +289,13 @@ priv fn cbus_handle_frame(
     .None
 }
 
-priv fn cbus_encode_publish(channel: [u8], payload: [u8], sharded: bool) -> Vec<u8> {
+priv fn cbus_encode_publish(channel: [u8], payload: [u8]) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(8 + channel.len() + payload.len())
     out.push_u32_le(channel.len().to_u32())
     out.push_u32_le(payload.len().to_u32())
     out.push_bytes(channel)
     out.push_bytes(payload)
-    let _ = sharded
-    out.view_of().to_vec()
+    std.bytes.Bytes.into_vec(move out)
 }
 
 priv fn cluster_bus_listen(host: str, bus_port: u16) -> i32 needs { std.sys.Net } {
@@ -477,7 +476,7 @@ priv fn cluster_bus_tick(
             let my = c.nodes[c.myself.to_u64()]
             for pm in pubs {
                 let mt = if pm.sharded { CBUS_PUBLISH_SHARD } else { CBUS_PUBLISH }
-                let pl = cbus_encode_publish(pm.channel, pm.payload, pm.sharded)
+                let pl = cbus_encode_publish(pm.channel, pm.payload)
                 let frame = cbus_encode_frame(mt, my.id, c.current_epoch, my.config_epoch, my.flags, my.port, pl)
                 cbus_broadcast(mut bus, mut c, frame)
             }
@@ -739,7 +738,7 @@ test "cluster bus frame round-trip, CRC, unknown sender rejection, single VOTE_A
     let id1: [u8] = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     let id2: [u8] = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
     let id3: [u8] = "cccccccccccccccccccccccccccccccccccccccc"
-    let pl = cbus_encode_publish("news", "hello", false)
+    let pl = cbus_encode_publish("news", "hello")
     let wire = cbus_encode_frame(CBUS_PUBLISH, id1, 3, 2, CF_MASTER, 7000u16, pl)
     match cbus_decode_frame(wire) {
         .Ok { frame, consumed } => {

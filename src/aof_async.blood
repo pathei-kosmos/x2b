@@ -40,7 +40,6 @@ priv linear struct BgWorkerArgs {
 struct RdbStreamState {
     active: bool = false,
     db_idx: u8 = 0u8,
-    wrote_header: bool = false,
     wrote_db_header: bool = false,
     saved_at_sec: i64 = 0,
     w: RdbStreamWriter = RdbStreamWriter { crc_table: [] },
@@ -340,41 +339,54 @@ priv fn finalize_compact_ready(mut aof: Aof, tmp_path: str, written: u64, now_ms
     }
 }
 
+priv fn reset_scan(mut s: Store) {
+    s.scan_active = false
+    s.scan_rdb = false
+    s.scan_cursor = 0
+    s.scan_revisit.clear()
+    s.scan_emitted.clear()
+    s.scan_cow_buf.clear()
+}
+
 priv fn bg_reset_scans(mut store: Store, mut extra_dbs: Vec<Store>) {
-    store.scan_active = false
-    store.scan_rdb = false
-    store.scan_cursor = 0
-    store.scan_revisit.clear()
-    store.scan_emitted.clear()
-    store.scan_cow_buf.clear()
-    for i in 0..extra_dbs.len() {
-        extra_dbs[i].scan_active = false
-        extra_dbs[i].scan_rdb = false
-        extra_dbs[i].scan_cursor = 0
-        extra_dbs[i].scan_revisit.clear()
-        extra_dbs[i].scan_emitted.clear()
-        extra_dbs[i].scan_cow_buf.clear()
-    }
+    reset_scan(mut store)
+    for i in 0..extra_dbs.len() { reset_scan(mut extra_dbs[i]) }
+}
+
+priv fn start_scan(mut s: Store, rdb: bool, mono_ms: i64, wall_ms: i64) {
+    reset_scan(mut s)
+    s.scan_active = true
+    s.scan_rdb = rdb
+    s.scan_mono_now_ms = mono_ms
+    s.scan_wall_now_ms = wall_ms
+}
+
+priv fn start_scans(mut store: Store, mut extra_dbs: Vec<Store>, rdb: bool, mono_ms: i64, wall_ms: i64) {
+    start_scan(mut store, rdb, mono_ms, wall_ms)
+    for i in 0..extra_dbs.len() { start_scan(mut extra_dbs[i], rdb, mono_ms, wall_ms) }
+}
+
+priv fn compact_select(mut cs: CompactStream, db: u8) {
+    if cs.selected_db == db { return }
+    encode_select(mut cs.chunk_buf, db)
+    cs.selected_db = db
 }
 
 priv fn compact_stream_drain_cow(mut cs: CompactStream, mut s: Store, db_num: u8) {
     if s.scan_cow_buf.is_empty() { return }
-    if db_num > 0u8 {
-        encode_select(mut cs.chunk_buf, db_num)
-        cs.wrote_extra = true
-        cs.wrote_db_header = false
-    } else if cs.wrote_extra {
-        encode_select(mut cs.chunk_buf, 0u8)
-        cs.wrote_db_header = false
-    }
+    compact_select(mut cs, db_num)
     cs.chunk_buf.push_bytes(s.scan_cow_buf)
     s.scan_cow_buf.clear()
 }
 
+priv fn take_chunk(mut buf: std.bytes.Bytes) -> Vec<u8> {
+    let chunk = std.mem.replace(mut buf, std.bytes.Bytes.new())
+    std.bytes.Bytes.into_vec(move chunk)
+}
+
 priv fn compact_stream_flush(mut bg: AsyncAof, mut cs: CompactStream) -> bool {
     if cs.chunk_buf.is_empty() { return true }
-    let data = cs.chunk_buf.view_of().to_vec()
-    cs.chunk_buf.clear()
+    let data = take_chunk(mut cs.chunk_buf)
     match std.sync.Sink.try_send(bg.tx, .CompactChunk { bytes: move data }) {
         .Ok(()) => true,
         .Err(_) => false,
@@ -409,14 +421,7 @@ priv fn compact_stream_step_store(
         if entry_is_expired(s, idx, mono_now_ms) { continue }
         if hash_all_fields_expired(s, idx, mono_now_ms) { continue }
         if set_all_members_expired(s, idx, mono_now_ms) { continue }
-        if db_num > 0u8 && !cs.wrote_db_header {
-            encode_select(mut cs.chunk_buf, db_num)
-            cs.wrote_db_header = true
-            cs.wrote_extra = true
-        } else if db_num == 0u8 && cs.wrote_extra && !cs.wrote_db_header {
-            encode_select(mut cs.chunk_buf, 0u8)
-            cs.wrote_db_header = true
-        }
+        compact_select(mut cs, db_num)
         encode_compacted_entry(mut cs.chunk_buf, s, idx, mono_now_ms, wall_now_ms)
         if cs.chunk_buf.len() >= COMPACT_CHUNK_BYTES {
             return (false, used)
@@ -430,10 +435,9 @@ priv fn compact_stream_tick(
     mut aof: Aof,
     mut store: Store,
     mut ctrl: ServerControl,
-    now_ms: i64,
-    wall_offset_ms: i64,
 ) {
-    let wall_now_ms = now_ms + wall_offset_ms
+    let now_ms = store.scan_mono_now_ms
+    let wall_now_ms = store.scan_wall_now_ms
     if !aof.rewriting {
         // Rewrite was aborted (for example rewrite_buf cap exceeded).
         let _ = std.sync.Sink.try_send(bg.tx, .CompactAbort)
@@ -456,73 +460,44 @@ priv fn compact_stream_tick(
     let rem = COMPACT_SLICE_ENTRIES
     while rem > 0 {
         let d = aof.compact_stream.db_idx
-        if d == 0u8 {
-            let (done, used) = compact_stream_step_store(mut aof.compact_stream, mut store, 0u8, now_ms, wall_now_ms, rem)
-            rem = if used < rem { rem - used } else { 0 }
-            if aof.compact_stream.chunk_buf.len() >= COMPACT_CHUNK_BYTES {
-                if !compact_stream_flush(mut bg, mut aof.compact_stream) {
-                    let _ = std.sync.Sink.try_send(bg.tx, .CompactAbort)
-                    aof.compact_stream.active = false
-                    aof.rewriting = false
-                    aof.bg_compact_inflight = false
-                    bg_reset_scans(mut store, mut ctrl.extra_dbs)
-                    return
-                }
+        if d.to_u64() > ctrl.extra_dbs.len() {
+            compact_select(mut aof.compact_stream, 0u8)
+            let flushed = compact_stream_flush(mut bg, mut aof.compact_stream)
+            aof.compact_stream.active = false
+            bg_reset_scans(mut store, mut ctrl.extra_dbs)
+            if !flushed || !(std.sync.Sink.try_send(bg.tx, .CompactEnd) is .Ok(())) {
+                let _ = std.sync.Sink.try_send(bg.tx, .CompactAbort)
+                aof.rewriting = false
+                aof.bg_compact_inflight = false
             }
-            if done {
-                aof.compact_stream.db_idx = 1u8
-                aof.compact_stream.wrote_db_header = false
-            } else {
-                break
-            }
+            return
+        }
+        let (done, used) = if d == 0u8 {
+            compact_stream_step_store(mut aof.compact_stream, mut store, d, now_ms, wall_now_ms, rem)
         } else {
-            let slot = (d - 1u8).to_u64()
-            if slot >= ctrl.extra_dbs.len() {
-                compact_stream_drain_cow(mut aof.compact_stream, mut store, 0u8)
-                for di in 0..ctrl.extra_dbs.len() {
-                    compact_stream_drain_cow(mut aof.compact_stream, mut ctrl.extra_dbs[di], (di + 1).to_u8())
-                }
-                if aof.compact_stream.wrote_extra {
-                    encode_select(mut aof.compact_stream.chunk_buf, 0u8)
-                }
-                let flushed = compact_stream_flush(mut bg, mut aof.compact_stream)
+            compact_stream_step_store(mut aof.compact_stream, mut ctrl.extra_dbs[d.to_u64() - 1], d, now_ms, wall_now_ms, rem)
+        }
+        rem = if used < rem { rem - used } else { 0 }
+        if aof.compact_stream.chunk_buf.len() >= COMPACT_CHUNK_BYTES {
+            if !compact_stream_flush(mut bg, mut aof.compact_stream) {
+                let _ = std.sync.Sink.try_send(bg.tx, .CompactAbort)
                 aof.compact_stream.active = false
+                aof.rewriting = false
+                aof.bg_compact_inflight = false
                 bg_reset_scans(mut store, mut ctrl.extra_dbs)
-                if !flushed || !(std.sync.Sink.try_send(bg.tx, .CompactEnd) is .Ok(())) {
-                    let _ = std.sync.Sink.try_send(bg.tx, .CompactAbort)
-                    aof.rewriting = false
-                    aof.bg_compact_inflight = false
-                }
                 return
             }
-            let (done, used) = compact_stream_step_store(mut aof.compact_stream, mut ctrl.extra_dbs[slot], d, now_ms, wall_now_ms, rem)
-            rem = if used < rem { rem - used } else { 0 }
-            if aof.compact_stream.chunk_buf.len() >= COMPACT_CHUNK_BYTES {
-                if !compact_stream_flush(mut bg, mut aof.compact_stream) {
-                    let _ = std.sync.Sink.try_send(bg.tx, .CompactAbort)
-                    aof.compact_stream.active = false
-                    aof.rewriting = false
-                    aof.bg_compact_inflight = false
-                    bg_reset_scans(mut store, mut ctrl.extra_dbs)
-                    return
-                }
-            }
-            if done {
-                aof.compact_stream.db_idx = d + 1u8
-                aof.compact_stream.wrote_db_header = false
-            } else {
-                break
-            }
         }
+        if !done { break }
+        aof.compact_stream.db_idx = d + 1u8
     }
 }
 
 priv fn bg_send_rdb_slice_or_abort(mut bg: AsyncAof, mut store: Store, mut extra_dbs: Vec<Store>) -> bool {
     if bg.rdb_stream.w.buf.is_empty() { return true }
     bg.rdb_stream.w.crc = rdb_crc64_update(bg.rdb_stream.w.crc_table, bg.rdb_stream.w.crc, bg.rdb_stream.w.buf)
-    let chunk = bg.rdb_stream.w.buf.view_of().to_vec()
     bg.rdb_stream.w.written += bg.rdb_stream.w.buf.len()
-    bg.rdb_stream.w.buf.clear()
+    let chunk = take_chunk(mut bg.rdb_stream.w.buf)
     match std.sync.Sink.try_send(bg.tx, .RdbChunk { bytes: move chunk }) {
         .Ok(()) => true,
         .Err(_) => {
@@ -600,15 +575,9 @@ priv fn rdb_stream_tick(
     mut bg: AsyncAof,
     mut store: Store,
     mut ctrl: ServerControl,
-    now_ms: i64,
-    wall_offset_ms: i64,
 ) {
-    let wall_now_ms = now_ms + wall_offset_ms
-    if !bg.rdb_stream.wrote_header {
-        bg.rdb_stream.w = rdb_sw_new()
-        rdb_sw_write_header(mut bg.rdb_stream.w, ctrl.scripts.libs)
-        bg.rdb_stream.wrote_header = true
-    }
+    let now_ms = store.scan_mono_now_ms
+    let wall_now_ms = store.scan_wall_now_ms
     rdb_drain_snapshot(mut bg.rdb_stream, mut store, 0u8)
     for i in 0..ctrl.extra_dbs.len() {
         rdb_drain_snapshot(mut bg.rdb_stream, mut ctrl.extra_dbs[i], (i + 1).to_u8())
@@ -616,55 +585,37 @@ priv fn rdb_stream_tick(
     let rem = COMPACT_SLICE_ENTRIES
     while rem > 0 {
         let d = bg.rdb_stream.db_idx
-        if d == 0u8 {
-            let (done, used) = rdb_stream_step_store(mut bg.rdb_stream, mut store, 0u8, now_ms, wall_now_ms, rem)
-            rem = if used < rem { rem - used } else { 0 }
-            if bg.rdb_stream.w.buf.len() >= RDB_CHUNK_BYTES {
-                if !bg_send_rdb_slice_or_abort(mut bg, mut store, mut ctrl.extra_dbs) {
-                    ctrl.bgsave_inflight = false
-                    return
-                }
-            }
-            if done {
-                bg.rdb_stream.db_idx = 1u8
-                bg.rdb_stream.wrote_db_header = false
-            } else {
-                break
-            }
-        } else {
-            let slot = (d - 1u8).to_u64()
-            if slot >= ctrl.extra_dbs.len() {
-                if !bg_send_rdb_slice_or_abort(mut bg, mut store, mut ctrl.extra_dbs) {
-                    ctrl.bgsave_inflight = false
-                    return
-                }
-                rdb_sw_write_eof(mut bg.rdb_stream.w)
-                let tail = bg.rdb_stream.w.buf.view_of().to_vec()
-                bg.rdb_stream.w.buf.clear()
-                let saved_at_sec = bg.rdb_stream.saved_at_sec
-                bg.rdb_stream.active = false
-                bg_reset_scans(mut store, mut ctrl.extra_dbs)
-                if !(std.sync.Sink.try_send(bg.tx, .RdbChunk { bytes: move tail }) is .Ok(())) || !(std.sync.Sink.try_send(bg.tx, .RdbEnd { saved_at_sec }) is .Ok(())) {
-                    let _ = std.sync.Sink.try_send(bg.tx, .RdbAbort)
-                    ctrl.bgsave_inflight = false
-                }
+        if d.to_u64() > ctrl.extra_dbs.len() {
+            if !bg_send_rdb_slice_or_abort(mut bg, mut store, mut ctrl.extra_dbs) {
+                ctrl.bgsave_inflight = false
                 return
             }
-            let (done, used) = rdb_stream_step_store(mut bg.rdb_stream, mut ctrl.extra_dbs[slot], d, now_ms, wall_now_ms, rem)
-            rem = if used < rem { rem - used } else { 0 }
-            if bg.rdb_stream.w.buf.len() >= RDB_CHUNK_BYTES {
-                if !bg_send_rdb_slice_or_abort(mut bg, mut store, mut ctrl.extra_dbs) {
-                    ctrl.bgsave_inflight = false
-                    return
-                }
+            rdb_sw_write_eof(mut bg.rdb_stream.w)
+            let tail = take_chunk(mut bg.rdb_stream.w.buf)
+            let saved_at_sec = bg.rdb_stream.saved_at_sec
+            bg.rdb_stream.active = false
+            bg_reset_scans(mut store, mut ctrl.extra_dbs)
+            if !(std.sync.Sink.try_send(bg.tx, .RdbChunk { bytes: move tail }) is .Ok(())) || !(std.sync.Sink.try_send(bg.tx, .RdbEnd { saved_at_sec }) is .Ok(())) {
+                let _ = std.sync.Sink.try_send(bg.tx, .RdbAbort)
+                ctrl.bgsave_inflight = false
             }
-            if done {
-                bg.rdb_stream.db_idx = d + 1u8
-                bg.rdb_stream.wrote_db_header = false
-            } else {
-                break
+            return
+        }
+        let (done, used) = if d == 0u8 {
+            rdb_stream_step_store(mut bg.rdb_stream, mut store, d, now_ms, wall_now_ms, rem)
+        } else {
+            rdb_stream_step_store(mut bg.rdb_stream, mut ctrl.extra_dbs[d.to_u64() - 1], d, now_ms, wall_now_ms, rem)
+        }
+        rem = if used < rem { rem - used } else { 0 }
+        if bg.rdb_stream.w.buf.len() >= RDB_CHUNK_BYTES {
+            if !bg_send_rdb_slice_or_abort(mut bg, mut store, mut ctrl.extra_dbs) {
+                ctrl.bgsave_inflight = false
+                return
             }
         }
+        if !done { break }
+        bg.rdb_stream.db_idx = d + 1u8
+        bg.rdb_stream.wrote_db_header = false
     }
 }
 
@@ -771,7 +722,7 @@ fn async_aof_tick(
         rdb_sync_save_now(mut ctrl, store, now_ms, wall_offset_ms)
     }
     if bg.rdb_stream.active {
-        rdb_stream_tick(mut bg, mut store, mut ctrl, now_ms, wall_offset_ms)
+        rdb_stream_tick(mut bg, mut store, mut ctrl)
     }
     if (ctrl.bgsave_requested || rdb_rules_due(ctrl, now_sec)) && !ctrl.bgsave_inflight && !aof.compact_stream.active {
         ctrl.bgsave_requested = false
@@ -782,25 +733,9 @@ fn async_aof_tick(
         ctrl.bgsave_inflight = true
         if std.sync.Sink.try_send(bg.tx, .RdbBegin { path: path.clone(), seq }) is .Ok(()) {
             bg.rdb_stream = RdbStreamState { active: true, saved_at_sec: now_sec, w: rdb_sw_new() }
-            store.scan_active = true
-            store.scan_rdb = true
-            store.scan_cursor = 0
-            store.scan_revisit.clear()
-            store.scan_emitted.clear()
-            store.scan_cow_buf.clear()
-            store.scan_mono_now_ms = now_ms
-            store.scan_wall_now_ms = now_ms + wall_offset_ms
-            for di in 0..ctrl.extra_dbs.len() {
-                ctrl.extra_dbs[di].scan_active = true
-                ctrl.extra_dbs[di].scan_rdb = true
-                ctrl.extra_dbs[di].scan_cursor = 0
-                ctrl.extra_dbs[di].scan_revisit.clear()
-                ctrl.extra_dbs[di].scan_emitted.clear()
-                ctrl.extra_dbs[di].scan_cow_buf.clear()
-                ctrl.extra_dbs[di].scan_mono_now_ms = now_ms
-                ctrl.extra_dbs[di].scan_wall_now_ms = now_ms + wall_offset_ms
-            }
-            rdb_stream_tick(mut bg, mut store, mut ctrl, now_ms, wall_offset_ms)
+            rdb_sw_write_header(mut bg.rdb_stream.w, ctrl.scripts.libs)
+            start_scans(mut store, mut ctrl.extra_dbs, true, now_ms, now_ms + wall_offset_ms)
+            rdb_stream_tick(mut bg, mut store, mut ctrl)
         } else {
             ctrl.bgsave_inflight = false
             rdb_sync_save_now(mut ctrl, store, now_ms, wall_offset_ms)
@@ -808,7 +743,7 @@ fn async_aof_tick(
     }
     if !aof_enabled(aof) { return }
     if aof.compact_stream.active {
-        compact_stream_tick(mut bg, mut aof, mut store, mut ctrl, now_ms, wall_offset_ms)
+        compact_stream_tick(mut bg, mut aof, mut store, mut ctrl)
     }
     let growth_target = if aof.base_bytes > std.u64.MAX / 2 { std.u64.MAX } else { aof.base_bytes * 2 }
     let auto_due = now_ms >= aof.compact_retry_at_ms && aof.auto_compact_min_bytes > 0 && aof.file_bytes >= aof.auto_compact_min_bytes && aof.file_bytes >= growth_target
@@ -825,23 +760,8 @@ fn async_aof_tick(
                 aof.rewrite_start_db = aof.current_db
                 aof.bg_compact_inflight = true
                 aof.compact_stream = CompactStream { active: true }
-                store.scan_active = true
-                store.scan_cursor = 0
-                store.scan_revisit.clear()
-                store.scan_emitted.clear()
-                store.scan_cow_buf.clear()
-                store.scan_mono_now_ms = now_ms
-                store.scan_wall_now_ms = now_ms + wall_offset_ms
-                for di in 0..ctrl.extra_dbs.len() {
-                    ctrl.extra_dbs[di].scan_active = true
-                    ctrl.extra_dbs[di].scan_cursor = 0
-                    ctrl.extra_dbs[di].scan_revisit.clear()
-                    ctrl.extra_dbs[di].scan_emitted.clear()
-                    ctrl.extra_dbs[di].scan_cow_buf.clear()
-                    ctrl.extra_dbs[di].scan_mono_now_ms = now_ms
-                    ctrl.extra_dbs[di].scan_wall_now_ms = now_ms + wall_offset_ms
-                }
-                compact_stream_tick(mut bg, mut aof, mut store, mut ctrl, now_ms, wall_offset_ms)
+                start_scans(mut store, mut ctrl.extra_dbs, false, now_ms, now_ms + wall_offset_ms)
+                compact_stream_tick(mut bg, mut aof, mut store, mut ctrl)
             },
             .Err(_) => {
                 aof_compact_dbs(mut aof, mut store, ctrl.extra_dbs, now_ms, now_ms + wall_offset_ms)?

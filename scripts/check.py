@@ -177,57 +177,57 @@ def check_x2b(sock, reader):
     assert time_rep.startswith(b"*2\r\n"), time_rep
     sock.sendall(frame(b"TYPE", b"missing_type"))
     assert reply(reader) == b"+none\r\n"
-    sock.sendall(frame(b"SET", b"w1b:a", b"HelloWorld"))
+    sock.sendall(frame(b"SET", b"basic:a", b"HelloWorld"))
     assert reply(reader) == b"+OK\r\n"
-    sock.sendall(frame(b"TYPE", b"w1b:a"))
+    sock.sendall(frame(b"TYPE", b"basic:a"))
     assert reply(reader) == b"+string\r\n"
-    sock.sendall(frame(b"KEYS", b"w1b:*"))
-    assert b"w1b:a" in reply(reader)
-    sock.sendall(frame(b"GETRANGE", b"w1b:a", b"0", b"4"))
+    sock.sendall(frame(b"KEYS", b"basic:*"))
+    assert b"basic:a" in reply(reader)
+    sock.sendall(frame(b"GETRANGE", b"basic:a", b"0", b"4"))
     assert reply(reader) == b"$5\r\nHello\r\n"
-    sock.sendall(frame(b"SETRANGE", b"w1b:a", b"5", b"X2B"))
+    sock.sendall(frame(b"SETRANGE", b"basic:a", b"5", b"X2B"))
     assert reply(reader) == b":10\r\n"
-    sock.sendall(frame(b"RENAME", b"w1b:a", b"w1b:b"))
+    sock.sendall(frame(b"RENAME", b"basic:a", b"basic:b"))
     assert reply(reader) == b"+OK\r\n"
-    sock.sendall(frame(b"RENAMENX", b"w1b:b", b"w1b:b"))
+    sock.sendall(frame(b"RENAMENX", b"basic:b", b"basic:b"))
     assert reply(reader) == b":0\r\n"
-    sock.sendall(frame(b"GET", b"w1b:b"))
+    sock.sendall(frame(b"GET", b"basic:b"))
     assert reply(reader) == b"$10\r\nHelloX2Bld\r\n"
-    sock.sendall(frame(b"INCRBYFLOAT", b"w1b:f", b"0.1"))
+    sock.sendall(frame(b"INCRBYFLOAT", b"basic:f", b"0.1"))
     assert reply(reader) == b"$3\r\n0.1\r\n"
-    sock.sendall(frame(b"INCRBYFLOAT", b"w1b:f", b"0.2"))
+    sock.sendall(frame(b"INCRBYFLOAT", b"basic:f", b"0.2"))
     assert reply(reader) == b"$3\r\n0.3\r\n"
-    sock.sendall(frame(b"DEL", b"w1b:b", b"w1b:f"))
+    sock.sendall(frame(b"DEL", b"basic:b", b"basic:f"))
     assert reply(reader) == b":2\r\n"
 
     # MULTI / EXEC / DISCARD / WATCH
     sock.sendall(frame(b"MULTI"))
     assert reply(reader) == b"+OK\r\n"
-    sock.sendall(frame(b"SET", b"w1b:tx", b"1"))
+    sock.sendall(frame(b"SET", b"basic:tx", b"1"))
     assert reply(reader) == b"+QUEUED\r\n"
-    sock.sendall(frame(b"INCR", b"w1b:tx"))
+    sock.sendall(frame(b"INCR", b"basic:tx"))
     assert reply(reader) == b"+QUEUED\r\n"
     sock.sendall(frame(b"EXEC"))
     assert reply(reader) == b"*2\r\n+OK\r\n:2\r\n"
     sock.sendall(frame(b"MULTI"))
     assert reply(reader) == b"+OK\r\n"
-    sock.sendall(frame(b"SET", b"w1b:tx", b"99"))
+    sock.sendall(frame(b"SET", b"basic:tx", b"99"))
     assert reply(reader) == b"+QUEUED\r\n"
     sock.sendall(frame(b"DISCARD"))
     assert reply(reader) == b"+OK\r\n"
-    sock.sendall(frame(b"WATCH", b"w1b:tx"))
+    sock.sendall(frame(b"WATCH", b"basic:tx"))
     assert reply(reader) == b"+OK\r\n"
     with socket.create_connection(sock.getpeername(), timeout=3) as other:
-        other.sendall(frame(b"SET", b"w1b:tx", b"50"))
+        other.sendall(frame(b"SET", b"basic:tx", b"50"))
         with other.makefile("rb") as os_r:
             assert reply(os_r) == b"+OK\r\n"
     sock.sendall(frame(b"MULTI"))
     assert reply(reader) == b"+OK\r\n"
-    sock.sendall(frame(b"SET", b"w1b:tx", b"60"))
+    sock.sendall(frame(b"SET", b"basic:tx", b"60"))
     assert reply(reader) == b"+QUEUED\r\n"
     sock.sendall(frame(b"EXEC"))
     assert reply(reader) == b"*-1\r\n"
-    sock.sendall(frame(b"DEL", b"w1b:tx"))
+    sock.sendall(frame(b"DEL", b"basic:tx"))
     assert reply(reader) == b":1\r\n"
 
     # QUIT closes connection after flushing +OK
@@ -238,33 +238,33 @@ def check_x2b(sock, reader):
             assert qr.read(16) == b""
 
     # Collections: Hash, List, Set, ZSet, WRONGTYPE, and RESP3
-    sock.sendall(frame(b"HSET", b"w2:h", b"a", b"1", b"b", b"2"))
+    sock.sendall(frame(b"HSET", b"types:h", b"a", b"1", b"b", b"2"))
     assert reply(reader) == b":2\r\n"
-    sock.sendall(frame(b"GET", b"w2:h"))
+    sock.sendall(frame(b"GET", b"types:h"))
     assert reply(reader).startswith(b"-WRONGTYPE")
-    sock.sendall(frame(b"RPUSH", b"w2:l", b"x", b"y"))
+    sock.sendall(frame(b"RPUSH", b"types:l", b"x", b"y"))
     assert reply(reader) == b":2\r\n"
-    sock.sendall(frame(b"LMOVE", b"w2:l", b"w2:l", b"RIGHT", b"LEFT"))
+    sock.sendall(frame(b"LMOVE", b"types:l", b"types:l", b"RIGHT", b"LEFT"))
     assert reply(reader) == b"$1\r\ny\r\n"
-    sock.sendall(frame(b"SADD", b"w2:s", b"10", b"20"))
+    sock.sendall(frame(b"SADD", b"types:s", b"10", b"20"))
     assert reply(reader) == b":2\r\n"
-    sock.sendall(frame(b"ZADD", b"w2:z", b"1.5", b"a", b"2.5", b"b"))
+    sock.sendall(frame(b"ZADD", b"types:z", b"1.5", b"a", b"2.5", b"b"))
     assert reply(reader) == b":2\r\n"
     sock.sendall(frame(b"HELLO", b"3"))
     assert reader.readline() == b"%7\r\n"
     _ = [read_item() for _ in range(14)]
-    sock.sendall(frame(b"HGETALL", b"w2:h"))
+    sock.sendall(frame(b"HGETALL", b"types:h"))
     assert reader.readline() == b"%2\r\n"
     _ = [read_item() for _ in range(4)]
-    sock.sendall(frame(b"SMEMBERS", b"w2:s"))
+    sock.sendall(frame(b"SMEMBERS", b"types:s"))
     assert reader.readline() == b"~2\r\n"
     _ = [read_item() for _ in range(2)]
-    sock.sendall(frame(b"ZSCORE", b"w2:z", b"b"))
+    sock.sendall(frame(b"ZSCORE", b"types:z", b"b"))
     assert reply(reader) == b",2.5\r\n"
     sock.sendall(frame(b"HELLO", b"2"))
     assert reader.readline() == b"*14\r\n"
     _ = [read_item() for _ in range(14)]
-    sock.sendall(frame(b"DEL", b"w2:h", b"w2:l", b"w2:s", b"w2:z"))
+    sock.sendall(frame(b"DEL", b"types:h", b"types:l", b"types:s", b"types:z"))
     assert reply(reader) == b":4\r\n"
 
     sock.sendall(frame(b"SET", b"ovf", b"1", b"PX", b"9223372036854775000"))
@@ -363,21 +363,21 @@ def check_x2b(sock, reader):
     assert b"# Persistence" in info_persistence and b"# Clients" not in info_persistence
 
     # Live SIMD bitmap checks
-    sock.sendall(frame(b"SET", b"bm:w3", b"\xff" * 4096))
+    sock.sendall(frame(b"SET", b"bm:full", b"\xff" * 4096))
     assert reply(reader) == b"+OK\r\n"
-    sock.sendall(frame(b"BITCOUNT", b"bm:w3"))
+    sock.sendall(frame(b"BITCOUNT", b"bm:full"))
     assert reply(reader) == b":32768\r\n"
     sock.sendall(frame(b"SETBIT", b"bm:s", b"15", b"1"))
     assert reply(reader) == b":0\r\n"
     sock.sendall(frame(b"GETBIT", b"bm:s", b"15"))
     assert reply(reader) == b":1\r\n"
-    sock.sendall(frame(b"BITPOS", b"bm:w3", b"0"))
+    sock.sendall(frame(b"BITPOS", b"bm:full", b"0"))
     assert reply(reader) == b":32768\r\n"
-    sock.sendall(frame(b"BITOP", b"XOR", b"bm:x", b"bm:w3", b"bm:w3"))
+    sock.sendall(frame(b"BITOP", b"XOR", b"bm:x", b"bm:full", b"bm:full"))
     assert reply(reader) == b":4096\r\n"
     sock.sendall(frame(b"BITCOUNT", b"bm:x"))
     assert reply(reader) == b":0\r\n"
-    sock.sendall(frame(b"DEL", b"bm:w3", b"bm:s", b"bm:x"))
+    sock.sendall(frame(b"DEL", b"bm:full", b"bm:s", b"bm:x"))
     assert reply(reader) == b":3\r\n"
 
     # Edge-case compatibility checks
@@ -903,7 +903,7 @@ def check_auth():
             _wait_for_pid_exit(srv_pid)
 
 
-def check_wave3_and_limits():
+def check_expiry_and_limits():
     def run_cmds(is_redis):
         with server(is_redis) as (sock, reader, _):
             out = []
@@ -1256,7 +1256,7 @@ if __name__ == "__main__":
     check_memory()
     check_pubsub()
     check_auth()
-    check_wave3_and_limits()
+    check_expiry_and_limits()
     check_async_aof()
     check_v090_features()
     check_replication_and_migrate()

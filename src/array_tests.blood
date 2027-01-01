@@ -225,6 +225,7 @@ test "audit fixes cover arrays, sets, zsets, lists, increx, and restore" {
         let is_id = match lookup(mut store, "is", 100) { .Some(ii) => store.entries[ii].val_word, .None => 0 }
         assert store.sets[is_id].is_intset
         assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["SADDEX", "is", "EX", "60", "MXX", "MEMBERS", "1", "999"])? == ":0\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["SEXPIRE", "is", "60", "XX", "MEMBERS", "2", "1", "999"])? == "*2\r\n:0\r\n:-2\r\n"
         assert store.sets[is_id].is_intset
         assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["SADDEX", "es", "PX", "5000", "MEMBERS", "1", "tm"])? == ":1\r\n"
         assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["SEXPIRE", "es", "0", "GT", "MEMBERS", "1", "tm"])? == "*1\r\n:0\r\n"
@@ -255,6 +256,7 @@ test "audit fixes cover arrays, sets, zsets, lists, increx, and restore" {
         assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["RPUSH", "l1", "long_elem_1111", "long_elem_2222"])? == ":2\r\n"
         ctrl.limits.reply_limit = 20
         assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["LMOVEM", "l1", "l2", "LEFT", "RIGHT", "COUNT", "2"])? == "-ERR reply exceeds limit\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["BLMPOP", "0", "1", "l1", "LEFT", "COUNT", "2"])? == "-ERR reply exceeds limit\r\n"
         ctrl.limits = saved_lim
         assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["LLEN", "l1"])? == ":2\r\n"
         assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["LLEN", "l2"])? == ":0\r\n"

@@ -470,7 +470,7 @@ priv fn exec_cluster_cmd(
                 b.push_str(" ${n.addr}:${n.port}@${n.bus_port} ${cluster_node_flags_str(n.flags)} ")
                 b.push_bytes(ctrl.cluster.nodes[mi.to_u64()].id)
                 b.push_str(" ${n.ping_sent_ms} ${n.pong_recv_ms} ${n.config_epoch} connected")
-                lines.push(b.view_of().to_vec())
+                lines.push(std.bytes.Bytes.into_vec(move b))
             }
         }
         out.push_str("*${lines.len()}\r\n")

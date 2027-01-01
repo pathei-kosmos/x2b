@@ -115,11 +115,11 @@ priv fn copy_key_cmd(
             let lid_src = se.val_word
             let nl = ListVal {}
             let src_l = store.lists[lid_src]
+            let cursor = ListCursor {}
             for li in 0..list_val_len(src_l) {
-                if list_val_get(src_l, li) is .Some(elem) {
-                    list_val_push_back(mut nl, elem)?
-                    aof_rpush(mut aof, dst, elem)
-                }
+                let elem = list_val_next(src_l, mut cursor, li, false)
+                list_val_push_back(mut nl, elem)?
+                aof_rpush(mut aof, dst, elem)
             }
             let cost = nl.byte_cost
             let lid_dst = alloc_list_slot(mut store, move nl)

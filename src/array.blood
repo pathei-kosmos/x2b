@@ -363,10 +363,11 @@ priv fn array_insert(mut a: ArrayVal, idx: u64, vals: [Vec<u8>]) {
     let max_idx = std.i64.MAX.to_u64() - 1
     let shift = vals.len()
     if idx > max_idx || shift > max_idx - idx + 1 { return }
-    let prefix_end: u64 = 0
-    while prefix_end < a.chunks.len() && a.chunks[prefix_end].base + 63 < idx {
-        prefix_end += 1
+    if idx >= a.length {
+        for k in 0..shift { let _ = array_set(mut a, idx + k, vals[k]) }
+        return
     }
+    let (_, prefix_end) = array_find_chunk(a, (idx >> ARRAY_CHUNK_SHIFT) << ARRAY_CHUNK_SHIFT)
     let tail_items: Vec<(u64, Vec<u8>)> = []
     for ci in prefix_end..a.chunks.len() {
         let c = a.chunks[ci]
@@ -468,8 +469,10 @@ priv fn array_last_items(a: ArrayVal, limit: u64) -> Vec<(u64, Vec<u8>)> {
 priv fn array_ring_push(mut a: ArrayVal, maxlen: u64, vals: [Vec<u8>]) -> u64 {
     if maxlen == 0 { return 0 }
     let cur = if a.cursor < 0 { 0 } else { a.cursor.to_u64() % maxlen }
-    for v in vals {
-        let _ = array_set(mut a, cur, v)
+    let skip = if vals.len() > maxlen { vals.len() - maxlen } else { 0 }
+    if skip > 0 { cur = (cur + skip) % maxlen }
+    for i in skip..vals.len() {
+        let _ = array_set(mut a, cur, vals[i])
         cur = (cur + 1) % maxlen
     }
     a.cursor = cur.to_i64()

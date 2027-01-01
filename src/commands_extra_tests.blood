@@ -65,7 +65,9 @@ test "pre-auth limits, idle --timeout, EXPIRE flags, COPY, RANDOMKEY, TOUCH, and
     assert run_command(mut store, 0, ["GET", "ek2"]) == "$1\r\nv\r\n"
     assert run_command(mut store, 0, ["TOUCH", "ek", "ek2", "missing"]) == ":2\r\n"
     assert run_command(mut store, 0, ["RANDOMKEY"]).starts_with("$")
+    let seq = store.write_seq
     assert run_command(mut store, 0, ["FLUSHDB", "ASYNC"]) == "+OK\r\n"
+    assert store.write_seq == seq + 1
     assert run_command(mut store, 0, ["RANDOMKEY"]) == "$-1\r\n"
 }
 
@@ -439,9 +441,9 @@ test "regression: SMOVE expired dst, HINCRBY eviction, expired hash consistency,
         assert run_command(mut ws, 100, ["HSETEX", "wh", "PX", "10", "FIELDS", "1", "f", "v"]) == ":1\r\n"
         assert run_command(mut ws, 100, ["HSETEX", "wh", "PX", "5000", "FIELDS", "1", "live", "v2"]) == ":1\r\n"
         let out = std.bytes.Bytes.new()
-        let w1: Vec<Vec<str>> = [["WATCH", "wh"], ["MULTI"], ["SET", "w_done", "1"], ["EXEC"]]
-        for wi in 0..w1.len() {
-            let cmd_parts = w1[wi]
+        let watch_update: Vec<Vec<str>> = [["WATCH", "wh"], ["MULTI"], ["SET", "w_done", "1"], ["EXEC"]]
+        for wi in 0..watch_update.len() {
+            let cmd_parts = watch_update[wi]
             let b = std.bytes.Bytes.new()
             let sp: Vec<Span> = []
             for p in cmd_parts { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
@@ -453,9 +455,9 @@ test "regression: SMOVE expired dst, HINCRBY eviction, expired hash consistency,
 
         // Full expiry also aborts WATCH.
         assert run_command(mut ws, 200, ["HSETEX", "wh2", "PX", "10", "FIELDS", "1", "only", "v"]) == ":1\r\n"
-        let w2: Vec<Vec<str>> = [["WATCH", "wh2"], ["MULTI"], ["SET", "w_done2", "1"], ["EXEC"]]
-        for wi in 0..w2.len() {
-            let cmd_parts = w2[wi]
+        let watch_delete: Vec<Vec<str>> = [["WATCH", "wh2"], ["MULTI"], ["SET", "w_done2", "1"], ["EXEC"]]
+        for wi in 0..watch_delete.len() {
+            let cmd_parts = watch_delete[wi]
             let b = std.bytes.Bytes.new()
             let sp: Vec<Span> = []
             for p in cmd_parts { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
@@ -684,7 +686,8 @@ test "Bitmaps: BITFIELD, BITFIELD_RO, and BITOP DIFF/DIFF1/ANDOR/ONE SIMD" {
             defer aof_close(move aof)
             assert exec_with_aof(mut store, mut aof, 0, 1000, ["BITFIELD", "bf", "SET", "u8", "#0", "250", "INCRBY", "u8", "#0", "10"]) == "*2\r\n:0\r\n:4\r\n"
             assert exec_with_aof(mut store, mut aof, 0, 1000, ["BITFIELD", "bf", "OVERFLOW", "SAT", "INCRBY", "u8", "0", "300"]) == "*1\r\n:255\r\n"
-            assert exec_with_aof(mut store, mut aof, 0, 1000, ["BITFIELD", "bf", "OVERFLOW", "FAIL", "INCRBY", "u8", "0", "1"]) == "*1\r\n$-1\r\n"
+            assert exec_with_aof(mut store, mut aof, 0, 1000, ["BITFIELD", "bf", "OVERFLOW", "FAIL", "INCRBY", "u8", "0", "1", "INCRBY", "u8", "8", "256"]) == "*2\r\n$-1\r\n$-1\r\n"
+            assert exec_with_aof(mut store, mut aof, 0, 1000, ["STRLEN", "bf"]) == ":2\r\n"
             assert exec_with_aof(mut store, mut aof, 0, 1000, ["BITFIELD", "bf", "SET", "i8", "#1", "120", "OVERFLOW", "SAT", "INCRBY", "i8", "#1", "20"]) == "*2\r\n:0\r\n:127\r\n"
             assert exec_with_aof(mut store, mut aof, 0, 1000, ["BITFIELD", "bf", "GET", "u64", "0"]).starts_with("-ERR Invalid bitfield type")
             assert exec_with_aof(mut store, mut aof, 0, 1000, ["BITFIELD_RO", "bf", "GET", "u8", "0", "GET", "i8", "8"]) == "*2\r\n:255\r\n:127\r\n"
@@ -1476,7 +1479,7 @@ test "Streams: COPY, MOVE, AOF replay and compaction with groups and PEL" {
             for p in ["XGROUP", "CREATE", "s1", "cg", "0"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
             execute(mut store, mut s, mut aof, mut pubsub, b, sp, 20, 1000, ServerStats {}, mut ctrl, mut out)
             b.clear(); sp.clear(); out.clear()
-            for p in ["XREADGROUP", "GROUP", "cg", "w1", "STREAMS", "s1", ">"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            for p in ["XREADGROUP", "GROUP", "cg", "consumer", "STREAMS", "s1", ">"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
             execute(mut store, mut s, mut aof, mut pubsub, b, sp, 30, 1000, ServerStats {}, mut ctrl, mut out)
             b.clear(); sp.clear(); out.clear()
             for p in ["COPY", "s1", "s_copy"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
@@ -2421,7 +2424,7 @@ test "regression: blocking wake budget, LMOVEM order, XDEL/XACK atomicity, array
     }
 }
 
-test "Wave C: IDMP, XDELEX, XACKDEL, XREADGROUP CLAIM, Vector FILTER and HNSW RDB round-trip" {
+test "IDMP, XDELEX, XACKDEL, XREADGROUP CLAIM, Vector FILTER and HNSW RDB round-trip" {
     provide { std.sys.MemFs() } {
         let store = Store {}
         let s = Session { id: 1 }

@@ -324,12 +324,10 @@ priv fn rdb_write_value(mut buf: std.bytes.Bytes, store: Store, idx: u64, mono_n
             let l = store.lists[e.val_word]
             let n = list_val_len(l)
             rdb_write_len(mut buf, n)
+            let cursor = ListCursor {}
             for li in 0..n {
-                if list_val_get(l, li) is .Some(elem) {
-                    rdb_write_str(mut buf, elem)
-                } else {
-                    rdb_write_str(mut buf, "")
-                }
+                let elem = list_val_next(l, mut cursor, li, false)
+                rdb_write_str(mut buf, elem)
             }
             true
         },
@@ -2155,7 +2153,7 @@ priv fn rdb_dump_key_with_limit(store: Store, idx: u64, mono_now_ms: i64, wall_n
     buf.push_u16_le(RDB_VERSION)
     let crc = rdb_crc64_with_table(table, buf)
     buf.push_u64_le(crc)
-    .Some(buf.view_of().to_vec())
+    .Some(std.bytes.Bytes.into_vec(move buf))
 }
 
 @cold

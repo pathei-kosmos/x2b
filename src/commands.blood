@@ -108,17 +108,9 @@ priv fn lazy_free_tick(mut ctrl: ServerControl) {
     }
 }
 
-priv fn store_detach_async(mut store: Store, mut ctrl: ServerControl) {
-    if store.entries.is_empty() {
-        clear(mut store)
-        return
-    }
-    let sip = store.sip_key
-    let mm = store.max_memory
-    let ev = store.eviction
-    let next_epoch = store.flush_epoch + 1
-    let old = std.mem.replace(mut store, Store { sip_key: sip, max_memory: mm, eviction: ev, flush_epoch: next_epoch })
-    ctrl.lazy_free.push(.StoreDrop(move old))
+priv fn flush_store(mut store: Store, async_free: bool, mut queue: Vec<LazyFreeItem>) {
+    let old = flush_data(mut store)
+    if async_free && !old.entries.is_empty() { queue.push(.StoreDrop(move old)) }
 }
 
 @derive(Copy)
@@ -2203,60 +2195,28 @@ priv fn cold_command(
                     fail SyntaxError {}
                 }
             }
-            if cmd is .FlushAll {
-                if is_async {
-                    store_detach_async(mut store, mut ctrl)
-                    for i in 0..ctrl.extra_dbs.len() {
-                        if ctrl.extra_dbs[i].entries.is_empty() {
-                            clear(mut ctrl.extra_dbs[i])
-                        } else {
-                            let sip = ctrl.extra_dbs[i].sip_key
-                            let mm = ctrl.extra_dbs[i].max_memory
-                            let ev = ctrl.extra_dbs[i].eviction
-                            let ep = ctrl.extra_dbs[i].flush_epoch + 1
-                            let old = std.mem.replace(mut ctrl.extra_dbs[i], Store { sip_key: sip, max_memory: mm, eviction: ev, flush_epoch: ep })
-                            ctrl.lazy_free.push(.StoreDrop(move old))
-                        }
-                    }
-                } else {
-                    clear(mut store)
-                    for i in 0..ctrl.extra_dbs.len() {
-                        clear(mut ctrl.extra_dbs[i])
-                    }
-                }
-                if aof.compact_stream.active || aof.rewriting {
-                    aof.gen += 1
-                    if !aof.compact_stream.active { aof.bg_compact_inflight = false }
-                    aof.rewriting = false
-                    aof.rewrite_buf.clear()
-                }
+            if aof.compact_stream.active || aof.rewriting {
+                aof.gen += 1
+                if !aof.compact_stream.active { aof.bg_compact_inflight = false }
+                aof.rewriting = false
+                aof.rewrite_buf.clear()
+            }
+            if cmd is .FlushAll || (session.db == 0u8 && ctrl.extra_dbs.is_empty()) {
                 aof_clear(mut aof)
                 aof.current_db = 0u8
-            } else if session.db == 0u8 && ctrl.extra_dbs.is_empty() {
-                if aof.compact_stream.active || aof.rewriting {
-                    aof.gen += 1
-                    if !aof.compact_stream.active { aof.bg_compact_inflight = false }
-                    aof.rewriting = false
-                    aof.rewrite_buf.clear()
+            } else if aof_enabled(aof) {
+                let wrap_tx = !aof.in_tx
+                if wrap_tx { aof_tx_begin(mut aof) }
+                for i in 0..store_len(store) {
+                    aof_del(mut aof, entry_key(store, i))
                 }
-                if is_async { store_detach_async(mut store, mut ctrl) } else { clear(mut store) }
-                aof_clear(mut aof)
-            } else {
-                if aof.compact_stream.active || aof.rewriting {
-                    aof.gen += 1
-                    if !aof.compact_stream.active { aof.bg_compact_inflight = false }
-                    aof.rewriting = false
-                    aof.rewrite_buf.clear()
+                if wrap_tx { aof_tx_commit(mut aof) }
+            }
+            flush_store(mut store, is_async, mut ctrl.lazy_free)
+            if cmd is .FlushAll {
+                for i in 0..ctrl.extra_dbs.len() {
+                    flush_store(mut ctrl.extra_dbs[i], is_async, mut ctrl.lazy_free)
                 }
-                if aof_enabled(aof) {
-                    let wrap_tx = !aof.in_tx
-                    if wrap_tx { aof_tx_begin(mut aof) }
-                    defer if wrap_tx { aof_tx_commit(mut aof) }
-                    for i in 0..store_len(store) {
-                        aof_del(mut aof, entry_key(store, i))
-                    }
-                }
-                if is_async { store_detach_async(mut store, mut ctrl) } else { clear(mut store) }
             }
             out.push_str("+OK\r\n")
         },
@@ -2699,6 +2659,26 @@ priv fn is_hash(k: ValueKind) -> bool {
     k is .Hash || k is .HashPacked
 }
 
+
+@inline
+priv fn sample_size(n: u64, count: i64, reply_limit: u64) -> Option<u64> {
+    let take = if count < 0 { abs_i64_to_u64(count) } else if count.to_u64() < n { count.to_u64() } else { n }
+    // Even an empty bulk string takes six bytes.
+    if take > reply_limit / 6 { .None } else { .Some(take) }
+}
+
+@inline
+priv fn sample_index(mut rng: u64, mut chosen: Set<u64>, n: u64, take: u64, repeat: bool, i: u64) -> u64 {
+    if !repeat && take == n { return i }
+    rng = xorshift64(rng)
+    if repeat || take == 1 { return rng % n }
+    // Floyd's algorithm samples distinct indices without shuffling the collection.
+    let j = n - take + i
+    let t = rng % (j + 1)
+    if chosen.insert(t) { return t }
+    let _ = chosen.insert(j)
+    j
+}
 
 @inline
 priv fn check_reply_limit(mut out: std.bytes.Bytes, out_start: u64, reply_limit: u64) -> bool {

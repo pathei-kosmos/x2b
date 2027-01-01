@@ -206,6 +206,27 @@ priv fn pool_copy_into(mut pool: BytePool, r: PoolRef, offset: u64, src: [u8]) {
     }
 }
 
+priv fn pool_write_range(mut pool: BytePool, r: PoolRef, offset: u64, src: [u8]) -> Option<PoolRef> {
+    let end = offset + src.len()
+    if end <= r.len() {
+        pool_copy_into(mut pool, r, offset, src)
+        return .Some(r)
+    }
+    // Only the last allocation in a chunk can grow in place.
+    if r.is_empty() || end > POOL_MAX_DED_LEN { return .None }
+    let cid = r.chunk()
+    let off = r.off()
+    if !r.is_dedicated() && off + end > CHUNK_SIZE { return .None }
+    if off + r.len() != pool.chunks[cid].data.len() { return .None }
+    pool.chunks[cid].data.resize_u8(off + offset, 0u8)
+    pool.chunks[cid].data.push_bytes(src)
+    let growth = end - r.len()
+    pool.chunks[cid].live_bytes += growth.to_u32()
+    pool.live_bytes += growth
+    pool.used_bytes += growth
+    .Some(PoolRef.pack(cid, off, end))
+}
+
 priv fn pool_overwrite(mut pool: BytePool, old_ref: PoolRef, new_bytes: [u8]) -> PoolRef {
     let nlen = new_bytes.len()
     if nlen == 0 {

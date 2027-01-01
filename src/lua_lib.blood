@@ -463,7 +463,7 @@ priv fn lua_format(mut vm: LuaVm, fmt: [u8], args: [LuaVal]) -> Vec<u8> fails { 
         out.push_bytes(piece)
         if left { for _ in 0..pad { out.push_byte(' ') } }
     }
-    out.view_of().to_vec()
+    std.bytes.Bytes.into_vec(move out)
 }
 
 // cjson encoder & decoder.

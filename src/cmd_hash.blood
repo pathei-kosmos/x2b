@@ -153,41 +153,6 @@ priv fn hash_write_mem_delta(
     }
 }
 
-priv fn zset_add_mem_delta(
-    store: Store,
-    existing: Option<u64>,
-    key_len: u64,
-    new_cnt: u64,
-    new_bytes: u64,
-) -> u64 {
-    if new_cnt == 0 { return 0 }
-    let base: u64 = (if existing is .None { ENTRY_OVERHEAD + COLL_OVERHEAD + key_len } else { 0 }) + new_cnt * 24 + new_bytes
-    let cur_len: u64 = 0
-    let cur_small: u64 = 0
-    let cur_nodes: u64 = 0
-    let free_nodes: u64 = 0
-    if existing is .Some(idx) {
-        let z = store.zsets[store.entries[idx].val_word]
-        cur_len = zset_val_len(z)
-        cur_small = z.small.len()
-        cur_nodes = z.nodes.len()
-        free_nodes = z.free_nodes.len()
-    }
-    let after_len = cur_len + new_cnt
-    if cur_nodes == 0 && after_len <= ZSET_SMALL_MAX {
-        return base + new_cnt * 4
-    }
-    if cur_nodes == 0 {
-        let est_nodes = (after_len + ZSET_HALF - 1) / ZSET_HALF + after_len / (ZSET_HALF * ZSET_HALF) + 2
-        let tree_after = est_nodes * 128
-        let tree_before = cur_small * 4
-        return base + (if tree_after > tree_before { tree_after - tree_before } else { 0 })
-    }
-    let extra_nodes = (new_cnt + ZSET_HALF - 1) / ZSET_HALF + 1
-    let net_nodes = if extra_nodes > free_nodes { extra_nodes - free_nodes } else { 0 }
-    base + net_nodes * 128
-}
-
 priv fn hash_single_write_est(store: Store, existing: Option<u64>, key: [u8], field: [u8], val: [u8]) -> u64 {
     match existing {
         .None => {
@@ -515,7 +480,6 @@ priv fn exec_hash_cmd(
 ) fails { SyntaxError, InvalidInteger, InvalidExpiry, OutOfMemory, WrongType, std.Overflow } {
     let count = spans.len()
     let reply_limit = limits.reply_limit
-    let zset_max_range = reply_limit / 4 + 1
     match cmd {
         .Hset | .Hmset => {
             if count < 4 || count % 2 != 0 { return wrong_arity(mut out, cmd_name(cmd)) }
@@ -974,37 +938,11 @@ priv fn exec_hash_cmd(
             }
             let e = store.entries[idx]
             let is_packed = e.meta.kind() is .HashPacked
-            let picks: Vec<u64> = []
-            if !with_count {
-                store.evict_rng = xorshift64(store.evict_rng)
-                picks.push(store.evict_rng % n)
-            } else if req < 0 {
-                let take = abs_i64_to_u64(req)
-                for _ in 0..take {
-                    store.evict_rng = xorshift64(store.evict_rng)
-                    picks.push(store.evict_rng % n)
-                    if picks.len() > zset_max_range {
-                        out.push_str("-ERR reply exceeds limit\r\n")
-                        return
-                    }
-                }
-            } else {
-                let take = if req.to_u64() < n { req.to_u64() } else { n }
-                if take == n {
-                    for i in 0..n { picks.push(i) }
-                } else {
-                    let chosen: Map<u64, u8> = Map.new()
-                    let j = n - take
-                    while j < n {
-                        store.evict_rng = xorshift64(store.evict_rng)
-                        let t = store.evict_rng % (j + 1)
-                        let pick = if chosen.contains(t) { j } else { t }
-                        chosen.insert(pick, 1u8)
-                        picks.push(pick)
-                        j += 1
-                    }
-                }
+            let .Some(take) = sample_size(n, req, reply_limit) else {
+                out.push_str("-ERR reply exceeds limit\r\n")
+                return
             }
+            let chosen: Set<u64> = Set.new()
             let pkeys: Vec<Span> = if is_packed { Vec.with_capacity(n) } else { [] }
             let pvals: Vec<Span> = if is_packed && with_values { Vec.with_capacity(n) } else { [] }
             if is_packed {
@@ -1021,57 +959,30 @@ priv fn exec_hash_cmd(
                     pos = nx
                 }
             }
-            if !with_count {
-                let pi = picks[0]
+            let out_start = out.len()
+            let pairs = with_values && session.proto is .Resp3
+            if with_count {
+                let items = if with_values && !pairs { take * 2 } else { take }
+                out.push_str("*$items\r\n")
+            }
+            for i in 0..take {
+                let pi = sample_index(mut store.evict_rng, mut chosen, n, take, req < 0, i)
+                if pairs { out.push_str("*2\r\n") }
                 if is_packed {
                     let packed = pool_slice(store.pool, ref_from_word(e.val_word))
                     bulk(mut out, packed[pkeys[pi].start..pkeys[pi].end])
+                    if with_values { bulk(mut out, packed[pvals[pi].start..pvals[pi].end]) }
                 } else {
                     let h = store.hashes[e.val_word]
                     let fe = h.fields[pi]
                     let fo = fe.f_off.to_u64()
                     bulk(mut out, h.data[fo..fo + fe.f_len.to_u64()])
-                }
-                return
-            }
-            let out_start = out.len()
-            if with_values && session.proto is .Resp3 {
-                out.push_str("*${picks.len()}\r\n")
-                for pi in picks {
-                    out.push_str("*2\r\n")
-                    if is_packed {
-                        let packed = pool_slice(store.pool, ref_from_word(e.val_word))
-                        bulk(mut out, packed[pkeys[pi].start..pkeys[pi].end])
-                        bulk(mut out, packed[pvals[pi].start..pvals[pi].end])
-                    } else {
-                        let h = store.hashes[e.val_word]
-                        let fe = h.fields[pi]
-                        let fo = fe.f_off.to_u64()
+                    if with_values {
                         let vo = fe.v_off.to_u64()
-                        bulk(mut out, h.data[fo..fo + fe.f_len.to_u64()])
                         bulk(mut out, h.data[vo..vo + fe.v_len.to_u64()])
                     }
-                    if check_reply_limit(mut out, out_start, reply_limit) { return }
                 }
-            } else {
-                out.push_str("*${if with_values { picks.len() * 2 } else { picks.len() }}\r\n")
-                for pi in picks {
-                    if is_packed {
-                        let packed = pool_slice(store.pool, ref_from_word(e.val_word))
-                        bulk(mut out, packed[pkeys[pi].start..pkeys[pi].end])
-                        if with_values { bulk(mut out, packed[pvals[pi].start..pvals[pi].end]) }
-                    } else {
-                        let h = store.hashes[e.val_word]
-                        let fe = h.fields[pi]
-                        let fo = fe.f_off.to_u64()
-                        bulk(mut out, h.data[fo..fo + fe.f_len.to_u64()])
-                        if with_values {
-                            let vo = fe.v_off.to_u64()
-                            bulk(mut out, h.data[vo..vo + fe.v_len.to_u64()])
-                        }
-                    }
-                    if check_reply_limit(mut out, out_start, reply_limit) { return }
-                }
+                if check_reply_limit(mut out, out_start, reply_limit) { return }
             }
         },
         .HgetDel => {
