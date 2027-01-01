@@ -34,60 +34,26 @@ priv fn hash_live_field_check(mut store: Store, idx: u64, key: [u8], field: [u8]
     .Some(idx)
 }
 
-priv fn hash_write_field(store: Store, idx: u64, field: [u8], proto: Proto, mut out: std.bytes.Bytes) {
+priv fn hash_get_field(store: Store, idx: u64, field: [u8]) -> Option<[u8]> from { store } {
     let e = store.entries[idx]
     match e.meta.kind() {
-        .HashPacked => {
-            match hash_packed_get(pool_slice(store.pool, ref_from_word(e.val_word)), field) {
-                .Some(v) => bulk(mut out, v),
-                .None => write_null(mut out, proto),
-            }
-        },
-        .Hash => {
-            match hash_val_get(store.hashes[e.val_word], store.sip_key, field) {
-                .Some(v) => bulk(mut out, v),
-                .None => write_null(mut out, proto),
-            }
-        },
-        _ => write_null(mut out, proto),
+        .HashPacked => hash_packed_get(pool_slice(store.pool, ref_from_word(e.val_word)), field),
+        .Hash => hash_val_get(store.hashes[e.val_word], store.sip_key, field),
+        _ => .None,
+    }
+}
+
+priv fn hash_write_field(store: Store, idx: u64, field: [u8], proto: Proto, mut out: std.bytes.Bytes) {
+    match hash_get_field(store, idx, field) {
+        .Some(v) => bulk(mut out, v),
+        .None => write_null(mut out, proto),
     }
 }
 
 priv fn hash_field_vlen(store: Store, idx: u64, field: [u8]) -> Option<u64> {
-    let e = store.entries[idx]
-    match e.meta.kind() {
-        .HashPacked => {
-            match hash_packed_get(pool_slice(store.pool, ref_from_word(e.val_word)), field) {
-                .Some(v) => .Some(v.len()),
-                .None => .None,
-            }
-        },
-        .Hash => {
-            match hash_val_get(store.hashes[e.val_word], store.sip_key, field) {
-                .Some(v) => .Some(v.len()),
-                .None => .None,
-            }
-        },
-        _ => .None,
-    }
-}
-
-priv fn hash_get_field_copy(store: Store, idx: u64, field: [u8]) -> Option<Vec<u8>> {
-    let e = store.entries[idx]
-    match e.meta.kind() {
-        .HashPacked => {
-            match hash_packed_get(pool_slice(store.pool, ref_from_word(e.val_word)), field) {
-                .Some(v) => .Some(v.to_vec()),
-                .None => .None,
-            }
-        },
-        .Hash => {
-            match hash_val_get(store.hashes[e.val_word], store.sip_key, field) {
-                .Some(v) => .Some(v.to_vec()),
-                .None => .None,
-            }
-        },
-        _ => .None,
+    match hash_get_field(store, idx, field) {
+        .Some(v) => .Some(v.len()),
+        .None => .None,
     }
 }
 
@@ -713,34 +679,62 @@ priv fn exec_hash_cmd(
                 }
             }
         },
-        .HincrBy => {
-            if count != 4 { return wrong_arity(mut out, "hincrby") }
+        .HincrBy | .HincrByFloat => {
+            if count != 4 { return wrong_arity(mut out, cmd_name(cmd)) }
             let key = arg(bytes, spans, 1)
             let field = arg(bytes, spans, 2)
-            let delta = integer(arg(bytes, spans, 3))?
+            let raw = arg(bytes, spans, 3)
+            let delta: i64 = 0
+            let inc: f64 = 0.0
+            if cmd is .HincrBy {
+                delta = integer(raw)?
+            } else {
+                inc = try { parse_redis_f64(raw)? } catch {
+                    InvalidFloat {} => {
+                        out.push_str("-ERR value is not a valid float\r\n")
+                        return
+                    },
+                }
+                if !std.f64.is_finite(inc) {
+                    out.push_str("-ERR increment would produce NaN or Infinity\r\n")
+                    return
+                }
+            }
             let existing = lookup(mut store, key, now_ms)
             if existing is .Some(idx) {
                 if !is_hash(entry_kind(store, idx)) { fail WrongType {} }
                 existing = hash_live_field_check(mut store, idx, key, field, now_ms)
             }
-            let cur: i64 = match existing {
-                .Some(idx) => {
-                    match hash_get_field_copy(store, idx, field) {
-                        .Some(v) => try { integer(v)? } catch {
-                            InvalidInteger {} => { out.push_str("-ERR hash value is not an integer\r\n"); return },
-                        },
-                        .None => 0,
-                    }
-                },
-                .None => 0,
+            let value: Option<[u8]> = match existing {
+                .Some(idx) => hash_get_field(store, idx, field),
+                .None => .None,
             }
-            let next = cur.checked_add(delta)?
-            let fmt = "$next"
-            let arena_add = match existing {
-                .Some(idx) => match hash_field_vlen(store, idx, field) {
-                    .Some(ov) => if fmt.len() > ov { fmt.len() } else { 0 },
-                    .None => field.len() + fmt.len(),
-                },
+            let next: i64 = 0
+            let fmt = if cmd is .HincrBy {
+                let cur = try { integer(value ?? "0")? } catch {
+                    InvalidInteger {} => {
+                        out.push_str("-ERR hash value is not an integer\r\n")
+                        return
+                    },
+                }
+                next = cur.checked_add(delta)?
+                "$next"
+            } else {
+                let cur = try { parse_redis_f64(value ?? "0")? } catch {
+                    InvalidFloat {} => {
+                        out.push_str("-ERR hash value is not a valid float\r\n")
+                        return
+                    },
+                }
+                let sum = cur + inc
+                if !std.f64.is_finite(sum) {
+                    out.push_str("-ERR increment would produce NaN or Infinity\r\n")
+                    return
+                }
+                format_redis_f64(if sum == 0.0 { 0.0 } else { sum })
+            }
+            let arena_add = match value {
+                .Some(v) => if fmt.len() > v.len() { fmt.len() } else { 0 },
                 .None => field.len() + fmt.len(),
             }
             if !hash_can_fit_arena_at(store, existing, arena_add) { fail OutOfMemory {} }
@@ -763,69 +757,7 @@ priv fn exec_hash_cmd(
                 let _ = hash_set_field_expiry(mut store, key, field, saved_fexp, now_ms)?
                 aof_hexpire(mut aof, key, field, wall_expiry(saved_fexp, wall_offset_ms))
             }
-            number(mut out, next)
-        },
-        .HincrByFloat => {
-            if count != 4 { return wrong_arity(mut out, "hincrbyfloat") }
-            let key = arg(bytes, spans, 1)
-            let field = arg(bytes, spans, 2)
-            let inc = try { parse_redis_f64(arg(bytes, spans, 3))? } catch {
-                InvalidFloat {} => { out.push_str("-ERR value is not a valid float\r\n"); return },
-            }
-            if !std.f64.is_finite(inc) {
-                out.push_str("-ERR increment would produce NaN or Infinity\r\n")
-                return
-            }
-            let existing = lookup(mut store, key, now_ms)
-            if existing is .Some(idx) {
-                if !is_hash(entry_kind(store, idx)) { fail WrongType {} }
-                existing = hash_live_field_check(mut store, idx, key, field, now_ms)
-            }
-            let cur: f64 = match existing {
-                .Some(idx) => {
-                    match hash_get_field_copy(store, idx, field) {
-                        .Some(v) => try { parse_redis_f64(v)? } catch {
-                            InvalidFloat {} => { out.push_str("-ERR hash value is not a valid float\r\n"); return },
-                        },
-                        .None => 0.0,
-                    }
-                },
-                .None => 0.0,
-            }
-            let next = cur + inc
-            if !std.f64.is_finite(next) {
-                out.push_str("-ERR increment would produce NaN or Infinity\r\n")
-                return
-            }
-            let fmt = format_redis_f64(if next == 0.0 { 0.0 } else { next })
-            let arena_add = match existing {
-                .Some(idx) => match hash_field_vlen(store, idx, field) {
-                    .Some(ov) => if fmt.len() > ov { fmt.len() } else { 0 },
-                    .None => field.len() + fmt.len(),
-                },
-                .None => field.len() + fmt.len(),
-            }
-            if !hash_can_fit_arena_at(store, existing, arena_add) { fail OutOfMemory {} }
-            let saved_fexp = match existing {
-                .Some(idx) => hash_field_expiry_at(store, idx, field),
-                .None => NO_EXPIRY,
-            }
-            if store.max_memory > 0 {
-                let est = hash_single_write_est(store, existing, key, field, fmt)
-                if est > 0 { ensure_memory(mut store, mut aof, est, now_ms, existing is .Some(_), key)? }
-            }
-            let is_new = existing is .None
-            let wrap_tx = !aof.in_tx && aof_enabled(aof) && (is_new || saved_fexp != NO_EXPIRY)
-            if wrap_tx { aof_tx_begin(mut aof) }
-            defer if wrap_tx { aof_tx_commit(mut aof) }
-            let _ = hash_set_field(mut store, key, field, fmt, now_ms)?
-            if is_new { aof_del(mut aof, key) }
-            aof_hset(mut aof, key, field, fmt)
-            if saved_fexp != NO_EXPIRY {
-                let _ = hash_set_field_expiry(mut store, key, field, saved_fexp, now_ms)?
-                aof_hexpire(mut aof, key, field, wall_expiry(saved_fexp, wall_offset_ms))
-            }
-            bulk(mut out, fmt)
+            if cmd is .HincrBy { number(mut out, next) } else { bulk(mut out, fmt) }
         },
         .Hscan => {
             if count < 3 { return wrong_arity(mut out, "hscan") }

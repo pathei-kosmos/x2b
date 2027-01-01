@@ -34,6 +34,7 @@ priv const RDB_TYPE_X2B_VSET: u8 = 202u8
 priv const RDB_TYPE_X2B_ARRAY: u8 = 203u8
 priv const RDB_TYPE_X2B_SET_META: u8 = 204u8
 priv const RDB_TYPE_X2B_VSET_HNSW: u8 = 205u8
+priv const RDB_TYPE_X2B_STREAM_IDMP: u8 = 206u8
 
 priv const RDB_ENC_INT8: u8 = 0u8
 priv const RDB_ENC_INT16: u8 = 1u8
@@ -445,8 +446,8 @@ priv fn rdb_write_value(mut buf: std.bytes.Bytes, store: Store, idx: u64, mono_n
             true
         },
         .Stream => {
-            buf.push_byte(RDB_TYPE_X2B_STREAM)
             let s = store.streams[e.val_word]
+            buf.push_byte(if s.idmp.is_empty() { RDB_TYPE_X2B_STREAM } else { RDB_TYPE_X2B_STREAM_IDMP })
             buf.push_u64_le(s.last_id.ms)
             buf.push_u64_le(s.last_id.seq)
             buf.push_u64_le(s.entries_added)
@@ -490,6 +491,16 @@ priv fn rdb_write_value(mut buf: std.bytes.Bytes, store: Store, idx: u64, mono_n
                     buf.push_u32_le(pe.consumer_idx)
                     buf.push_u64_le(abs_time_from_mono(mono_now_ms, wall_now_ms, pe.delivery_ms).to_u64())
                     buf.push_u32_le(pe.delivery_count)
+                }
+            }
+            if !s.idmp.is_empty() {
+                rdb_write_len(mut buf, s.idmp.len())
+                for i in 0..s.idmp.len() {
+                    let e = s.idmp[(s.idmp_head + i) % STREAM_IDMP_MAX]
+                    rdb_write_str(mut buf, e.pid)
+                    rdb_write_str(mut buf, e.iid)
+                    buf.push_u64_le(e.id.ms)
+                    buf.push_u64_le(e.id.seq)
                 }
             }
             true
@@ -1116,7 +1127,7 @@ priv fn rdb_decode_and_insert(
             aof_pfset(mut aof, key, is_dense, raw)
             if exp_mono != NO_EXPIRY { aof_expire(mut aof, key, wall_expiry(exp_mono, wall_offset_ms)) }
         }
-    } else if vtype == RDB_TYPE_X2B_STREAM {
+    } else if vtype == RDB_TYPE_X2B_STREAM || vtype == RDB_TYPE_X2B_STREAM_IDMP {
         let last_id = StreamId { ms: rdb_read_u64_le(src, mut pos)?, seq: rdb_read_u64_le(src, mut pos)? }
         let ea = rdb_read_u64_le(src, mut pos)?
         let max_del = StreamId { ms: rdb_read_u64_le(src, mut pos)?, seq: rdb_read_u64_le(src, mut pos)? }
@@ -1161,47 +1172,23 @@ priv fn rdb_decode_and_insert(
             }
             ns.groups.push(StreamGroup { name: move gname, last_id: glast, entries_read: ger, consumers: move consumers, pel: move pel })
         }
+        if vtype == RDB_TYPE_X2B_STREAM_IDMP {
+            let n = rdb_read_len(src, mut pos)?
+            if n > STREAM_IDMP_MAX { fail RdbError { message: "invalid stream IDMP count" } }
+            for _ in 0..n {
+                let pid = rdb_read_str(src, mut pos)?
+                let iid = rdb_read_str(src, mut pos)?
+                let id = StreamId { ms: rdb_read_u64_le(src, mut pos)?, seq: rdb_read_u64_le(src, mut pos)? }
+                ns.idmp.push(StreamIdmpEntry { pid: move pid, iid: move iid, id })
+            }
+        }
         if require_eof && pos != src.len() { fail RdbError { message: "trailing bytes in RDB payload" } }
         stream_recompute_cost(mut ns)
         let cost = ns.byte_cost
         let sid = alloc_stream_slot(mut store, move ns)
         let _ = remove_key(mut store, key)
-        let _ = insert_raw_entry(mut store, key, .Stream, sid.to_u64(), cost, exp_mono, mono_now_ms)
-        if emit_aof {
-            let wrap = rdb_aof_commit_begin(mut aof, key)
-            defer if wrap { aof_tx_commit(mut aof) }
-            let s = store.streams[sid.to_u64()]
-            for blk in s.blocks {
-                for sl in blk.entries {
-                    if sl.deleted { continue }
-                    let fields: Vec<Vec<u8>> = []
-                    let vals: Vec<Vec<u8>> = []
-                    let epos = sl.pay_off.to_u64()
-                    for _ in 0..sl.field_count.to_u64() {
-                        let fidx = std.bytes.load_u16_le(blk.payload, epos).to_u64()
-                        let vlen = std.bytes.load_u32_le(blk.payload, epos + 2).to_u64()
-                        let foff = blk.field_offs[fidx].to_u64()
-                        let flen = blk.field_lens[fidx].to_u64()
-                        fields.push(blk.field_dict[foff..foff + flen].to_vec())
-                        vals.push(blk.payload[epos + 6..epos + 6 + vlen].to_vec())
-                        epos += 6 + vlen
-                    }
-                    aof_xadd(mut aof, key, sl.id, fields, vals)
-                }
-            }
-            aof_xsetid(mut aof, key, s.last_id, true, s.entries_added, true, s.max_deleted_id)
-            for g in s.groups {
-                aof_xgroup(mut aof, 0u8, true, key, g.name, "", g.last_id, g.entries_read)
-                for c in g.consumers { aof_xgroup(mut aof, 3u8, false, key, g.name, c.name, sid_zero(), 0) }
-                for pe in g.pel {
-                    let ci = pe.consumer_idx.to_u64()
-                    if ci < g.consumers.len() {
-                        aof_xgroup_deliver_flags(mut aof, 2u8, key, g.name, g.consumers[ci].name, pe.id, abs_time_from_mono(mono_now_ms, wall_now_ms, pe.delivery_ms), pe.delivery_count)
-                    }
-                }
-            }
-            if exp_mono != NO_EXPIRY { aof_expire(mut aof, key, wall_expiry(exp_mono, wall_offset_ms)) }
-        }
+        let idx = insert_raw_entry(mut store, key, .Stream, sid.to_u64(), cost, exp_mono, mono_now_ms)
+        aof_replace_entry(mut aof, store, idx, mono_now_ms, wall_now_ms)
     } else if vtype == RDB_TYPE_X2B_VSET || vtype == RDB_TYPE_X2B_VSET_HNSW {
         let with_links = vtype == RDB_TYPE_X2B_VSET_HNSW
         let dim = rdb_read_u32_le(src, mut pos)?
@@ -1332,42 +1319,8 @@ priv fn rdb_decode_and_insert(
         let cost = ns.byte_cost
         let sid = alloc_stream_slot(mut store, move ns)
         let _ = remove_key(mut store, key)
-        let _ = insert_raw_entry(mut store, key, .Stream, sid.to_u64(), cost, exp_mono, mono_now_ms)
-        if emit_aof {
-            let wrap = rdb_aof_commit_begin(mut aof, key)
-            defer if wrap { aof_tx_commit(mut aof) }
-            let s = store.streams[sid.to_u64()]
-            for blk in s.blocks {
-                for sl in blk.entries {
-                    if sl.deleted { continue }
-                    let fields: Vec<Vec<u8>> = []
-                    let vals: Vec<Vec<u8>> = []
-                    let epos = sl.pay_off.to_u64()
-                    for _ in 0..sl.field_count.to_u64() {
-                        let fidx = std.bytes.load_u16_le(blk.payload, epos).to_u64()
-                        let vlen = std.bytes.load_u32_le(blk.payload, epos + 2).to_u64()
-                        let foff = blk.field_offs[fidx].to_u64()
-                        let flen = blk.field_lens[fidx].to_u64()
-                        fields.push(blk.field_dict[foff..foff + flen].to_vec())
-                        vals.push(blk.payload[epos + 6..epos + 6 + vlen].to_vec())
-                        epos += 6 + vlen
-                    }
-                    aof_xadd(mut aof, key, sl.id, fields, vals)
-                }
-            }
-            aof_xsetid(mut aof, key, s.last_id, true, s.entries_added, true, s.max_deleted_id)
-            for g in s.groups {
-                aof_xgroup(mut aof, 0u8, true, key, g.name, "", g.last_id, g.entries_read)
-                for c in g.consumers { aof_xgroup(mut aof, 3u8, false, key, g.name, c.name, sid_zero(), 0) }
-                for pe in g.pel {
-                    let ci = pe.consumer_idx.to_u64()
-                    if ci < g.consumers.len() {
-                        aof_xgroup_deliver_flags(mut aof, 2u8, key, g.name, g.consumers[ci].name, pe.id, abs_time_from_mono(mono_now_ms, wall_now_ms, pe.delivery_ms), pe.delivery_count)
-                    }
-                }
-            }
-            if exp_mono != NO_EXPIRY { aof_expire(mut aof, key, wall_expiry(exp_mono, wall_offset_ms)) }
-        }
+        let idx = insert_raw_entry(mut store, key, .Stream, sid.to_u64(), cost, exp_mono, mono_now_ms)
+        aof_replace_entry(mut aof, store, idx, mono_now_ms, wall_now_ms)
     } else {
         fail RdbError { message: "unsupported RDB value type $vtype" }
     }
@@ -1839,7 +1792,7 @@ priv fn rdb_sr_decode_entry(
             let _ = remove_key(mut store, key)
             let _ = insert_raw_entry(mut store, key, .Hll, hid.to_u64(), cost, exp_mono, mono_now_ms)
         }
-    } else if vtype == RDB_TYPE_X2B_STREAM {
+    } else if vtype == RDB_TYPE_X2B_STREAM || vtype == RDB_TYPE_X2B_STREAM_IDMP {
         let last_id = StreamId { ms: rdb_sr_read_u64_le(mut r, fd)?, seq: rdb_sr_read_u64_le(mut r, fd)? }
         let ea = rdb_sr_read_u64_le(mut r, fd)?
         let max_del = StreamId { ms: rdb_sr_read_u64_le(mut r, fd)?, seq: rdb_sr_read_u64_le(mut r, fd)? }
@@ -1884,6 +1837,16 @@ priv fn rdb_sr_decode_entry(
             }
             if !skip {
                 ns.groups.push(StreamGroup { name: move gname, last_id: glast, entries_read: ger, consumers: move consumers, pel: move pel })
+            }
+        }
+        if vtype == RDB_TYPE_X2B_STREAM_IDMP {
+            let n = rdb_sr_read_len(mut r, fd)?
+            if n > STREAM_IDMP_MAX { fail RdbError { message: "invalid stream IDMP count" } }
+            for _ in 0..n {
+                let pid = rdb_sr_read_str(mut r, fd)?
+                let iid = rdb_sr_read_str(mut r, fd)?
+                let id = StreamId { ms: rdb_sr_read_u64_le(mut r, fd)?, seq: rdb_sr_read_u64_le(mut r, fd)? }
+                if !skip { ns.idmp.push(StreamIdmpEntry { pid: move pid, iid: move iid, id }) }
             }
         }
         if !skip {

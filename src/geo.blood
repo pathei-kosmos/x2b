@@ -331,31 +331,7 @@ priv fn geo_exec_search(
                 let _ = zset_val_add(mut result, store.sip_key, m, sc, ZAddFlags {})?
             }
             let rlen = zset_val_len(result)
-            if store.max_memory > 0 && rlen > 0 {
-                let dst_opt = lookup(mut store, dst, now_ms)
-                let old_dst_bytes: u64 = match dst_opt {
-                    .Some(didx) => entry_bytes_in_store(store, didx),
-                    .None => 0,
-                }
-                let new_dst_bytes = ENTRY_OVERHEAD + dst.len() + result.byte_cost
-                if new_dst_bytes > old_dst_bytes {
-                    ensure_memory(mut store, mut aof, new_dst_bytes - old_dst_bytes, now_ms, dst_opt is .Some(_), dst)?
-                }
-            }
-            let _ = remove_key(mut store, dst)
-            let wrap_tx = !aof.in_tx && aof_enabled(aof)
-            if wrap_tx { aof_tx_begin(mut aof) }
-            defer if wrap_tx { aof_tx_commit(mut aof) }
-            aof_del(mut aof, dst)
-            if rlen > 0 {
-                for j in 0..rlen {
-                    aof_zadd(mut aof, dst, zmember_bytes(result, j), result.members[j].score)
-                }
-                let cost = result.byte_cost
-                let zid = alloc_zset_slot(mut store, move result)
-                let _ = insert_raw_entry(mut store, dst, .ZSet, zid.to_u64(), cost, NO_EXPIRY, now_ms)
-            }
-            note_key_mutated(mut store, dst)
+            zset_store_result(mut store, mut aof, dst, move result, now_ms)?
             number(mut out, rlen.to_i64())
             return
         }
@@ -387,9 +363,7 @@ priv fn geo_exec_search(
         return
     }
     if is_store {
-        let _ = remove_key(mut store, dst)
-        aof_del(mut aof, dst)
-        note_key_mutated(mut store, dst)
+        prepare_store_result(mut store, mut aof, dst, 0, now_ms)?
         number(mut out, 0)
     } else {
         out.push_str("*0\r\n")

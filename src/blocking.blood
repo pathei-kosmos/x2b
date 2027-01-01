@@ -468,7 +468,7 @@ priv fn block_try_wake_key(
                     let proto = reg.waiters[wi].proto
                     let sid = store.entries[sidx].val_word
                     let ent_buf = std.bytes.Bytes.new()
-                    let (got_n, _, overflowed) = stream_collect_gt(store.streams[sid], watch_id, max_c, limits.reply_limit, mut ent_buf)
+                    let (got_n, _, overflowed) = stream_collect_gt(store.streams[sid], watch_id, max_c, limits.reply_limit, false, mut ent_buf)
                     if overflowed {
                         let resp = std.bytes.Bytes.new()
                         resp.push_str("-ERR reply exceeds limit\r\n")
@@ -483,6 +483,7 @@ priv fn block_try_wake_key(
                             resp.push_str("*1\r\n*2\r\n")
                         }
                         bulk(mut resp, cur_key)
+                        resp.push_str("*$got_n\r\n")
                         resp.push_bytes(ent_buf)
                         reg.wake_replies.push(RawPush { target: cid, payload: std.bytes.Bytes.into_vec(move resp) })
                         reg.unblocked_ids.push(cid)
@@ -517,8 +518,8 @@ priv fn block_try_wake_key(
                         let sid = store.entries[sidx2].val_word
                         let .Some(gi) = stream_find_group(store.streams[sid], gname) else { continue }
                         let ent_buf = std.bytes.Bytes.new()
-                        let old_cost = store.streams[sid].byte_cost
-                        let (dids, _, overflowed) = stream_deliver_group_new(mut store.streams[sid], gi, cname, max_c, noack, now_ms, limits.reply_limit, mut ent_buf)
+                        let after = store.streams[sid].groups[gi].last_id
+                        let (_, dids, overflowed) = stream_collect_gt(store.streams[sid], after, max_c, limits.reply_limit, true, mut ent_buf)
                         if overflowed {
                             let resp = std.bytes.Bytes.new()
                             resp.push_str("-ERR reply exceeds limit\r\n")
@@ -526,8 +527,12 @@ priv fn block_try_wake_key(
                             reg.unblocked_ids.push(cid)
                             block_remove_client(mut reg, cid)
                         } else if !dids.is_empty() {
-                            adjust_used_bytes(mut store, old_cost, store.streams[sid].byte_cost)
                             aof_select(mut aof, db)
+                            let ci = stream_consumer(mut store, mut aof, cur_key, sid, gi, cname, now_ms)
+                            let old_cost = store.streams[sid].byte_cost
+                            stream_deliver_group_new(mut store.streams[sid], gi, ci, dids, noack, now_ms)
+                            adjust_used_bytes(mut store, old_cost, store.streams[sid].byte_cost)
+                            note_key_mutated(mut store, cur_key)
                             for id in dids {
                                 aof_xgroup_deliver(mut aof, noack, cur_key, gname, cname, id, now_ms, 1u32)
                             }
@@ -538,6 +543,7 @@ priv fn block_try_wake_key(
                                 resp.push_str("*1\r\n*2\r\n")
                             }
                             bulk(mut resp, cur_key)
+                            resp.push_str("*${dids.len()}\r\n")
                             resp.push_bytes(ent_buf)
                             reg.wake_replies.push(RawPush { target: cid, payload: std.bytes.Bytes.into_vec(move resp) })
                             reg.unblocked_ids.push(cid)

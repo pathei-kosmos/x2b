@@ -727,6 +727,7 @@ test "SORT, SORT_RO, SCAN TYPE, and FLUSHALL" {
             let aof = { let _ex_db: Vec<Store> = []; aof_open_dbs("sort.aof", .Always, 0, mut store, mut _ex_db, 0, 1000)? }
             defer aof_close(move aof)
             assert exec_with_aof(mut store, mut aof, 0, 1000, ["RPUSH", "nums", "10", "2", "30", "4"]) == ":4\r\n"
+            assert exec_with_aof(mut store, mut aof, 0, 1000, ["SORT", "nums", "BY", "fixed", "DESC", "LIMIT", "2", "2"]) == "*2\r\n$1\r\n2\r\n$2\r\n10\r\n"
             assert exec_with_aof(mut store, mut aof, 0, 1000, ["SORT", "nums"]) == "*4\r\n$1\r\n2\r\n$1\r\n4\r\n$2\r\n10\r\n$2\r\n30\r\n"
             assert exec_with_aof(mut store, mut aof, 0, 1000, ["SORT", "nums", "ALPHA", "DESC", "LIMIT", "1", "2"]) == "*2\r\n$2\r\n30\r\n$1\r\n2\r\n"
             assert exec_with_aof(mut store, mut aof, 0, 1000, ["SORT_RO", "nums", "LIMIT", "0", "2"]) == "*2\r\n$1\r\n2\r\n$1\r\n4\r\n"
@@ -2445,6 +2446,8 @@ test "IDMP, XDELEX, XACKDEL, XREADGROUP CLAIM, Vector FILTER and HNSW RDB round-
         for p in ["XADD", "xs_idmp", "IDMP", "p1", "i1", "2-0", "f", "v2"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
         execute(mut store, mut s, mut aof, mut pubsub, b, sp, 11, 0, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()? == id1
+        assert run_command(mut store, 11, ["COPY", "xs_idmp", "dup"]) == ":1\r\n"
+        assert run_command(mut store, 11, ["XADD", "dup", "IDMP", "p1", "i1", "2-0", "f", "v2"]) == id1
 
         b.clear(); sp.clear(); out.clear()
         for p in ["XADD", "xs_idmp", "IDMPAUTO", "p2", "2-0", "k", "same"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
@@ -2469,6 +2472,8 @@ test "IDMP, XDELEX, XACKDEL, XREADGROUP CLAIM, Vector FILTER and HNSW RDB round-
         assert out.to_str()?.contains("1-0")
 
         // XACKDEL and XDELEX.
+        assert run_command(mut store, 105, ["XACKDEL", "xs_idmp", "missing", "IDS", "1", "1-0"]) == "*1\r\n:-1\r\n"
+        assert run_command(mut store, 105, ["XACKDEL", "xs_idmp", "g", "IDS", "1", "2-0"]) == "*1\r\n:-1\r\n"
         b.clear(); sp.clear(); out.clear()
         for p in ["XACKDEL", "xs_idmp", "g", "IDS", "1", "1-0"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
         execute(mut store, mut s, mut aof, mut pubsub, b, sp, 105, 0, ServerStats {}, mut ctrl, mut out)

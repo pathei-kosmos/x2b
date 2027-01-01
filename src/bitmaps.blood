@@ -2,13 +2,7 @@ namespace x2b
 
 @inline
 priv fn u8_popcount(b: u8) -> u64 {
-    let x = b
-    let c: u64 = 0
-    while x != 0u8 {
-        x = x & (x - 1u8)
-        c += 1
-    }
-    c
+    std.u64.popcount(b.to_u64())
 }
 
 priv fn simd_popcount_slice(bytes: [u8]) -> u64 {
@@ -32,6 +26,10 @@ priv fn simd_popcount_slice(bytes: [u8]) -> u64 {
             total += lanes[lane].to_u64()
         }
     }
+    while i + 8 <= n {
+        total += std.u64.popcount(std.bytes.load_u64_le(bytes, i))
+        i += 8
+    }
     while i < n {
         total += u8_popcount(bytes[i])
         i += 1
@@ -47,12 +45,7 @@ priv fn bitmap_mask_bit(bit_in_byte: u64) -> u8 {
 @inline
 priv fn bitmap_first_set_bit(b: u8, want_one: bool) -> u64 {
     let v: u8 = if want_one { b } else { b ^ 0xffu8 }
-    for bit in 0..8 {
-        if (v & bitmap_mask_bit(bit)) != 0u8 {
-            return bit
-        }
-    }
-    8
+    std.u64.leading_zeros(v.to_u64()) - 56
 }
 
 priv fn simd_bitpos_slice(bytes: [u8], want_one: bool) -> Option<u64> {

@@ -685,31 +685,14 @@ priv fn exec_set_cmd(
                 }
             }
             let rlen = set_val_len(result)
-            let new_bytes = ENTRY_OVERHEAD + dst.len() + result.byte_cost
-            if store.max_memory > 0 && rlen > 0 {
-                let dst_opt = lookup(mut store, dst, now_ms)
-                let old_dst_bytes: u64 = match dst_opt {
-                    .Some(didx) => entry_bytes_in_store(store, didx),
-                    .None => 0,
-                }
-                if new_bytes > old_dst_bytes {
-                    ensure_memory(mut store, mut aof, new_bytes - old_dst_bytes, now_ms, dst_opt is .Some(_), dst)?
-                }
-            }
-            let _ = remove_key(mut store, dst)
-            let wrap_tx = !aof.in_tx && aof_enabled(aof)
-            if wrap_tx { aof_tx_begin(mut aof) }
-            defer if wrap_tx { aof_tx_commit(mut aof) }
-            aof_del(mut aof, dst)
+            let cost = result.byte_cost
+            prepare_store_result(mut store, mut aof, dst, cost, now_ms)?
             if rlen > 0 {
-                for j in 0..rlen {
-                    aof_sadd(mut aof, dst, set_val_member_at(result, j, mut tmp))
-                }
-                let cost = result.byte_cost
                 let sid = alloc_set_slot(mut store, move result)
-                let _ = insert_raw_entry(mut store, dst, .Set, sid.to_u64(), cost, NO_EXPIRY, now_ms)
+                let idx = insert_raw_entry(mut store, dst, .Set, sid.to_u64(), cost, NO_EXPIRY, now_ms)
+                aof_replace_entry(mut aof, store, idx, now_ms, now_ms)
+                note_key_mutated(mut store, dst)
             }
-            note_key_mutated(mut store, dst)
             number(mut out, rlen.to_i64())
         },
 

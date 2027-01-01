@@ -59,6 +59,7 @@ priv const TAG_ARCURSOR: u8 = 53u8
 priv const TAG_ARRING: u8 = 54u8
 priv const TAG_SEXPIRE: u8 = 55u8
 priv const TAG_SPERSIST: u8 = 56u8
+priv const TAG_XIDMP: u8 = 57u8
 priv const LEN_MASK: u32 = 0x003fffffu32
 priv const LEN_TAG_SHIFT: u32 = 22u32
 priv const MAX_RECORD_LEN: u64 = 134217728
@@ -793,21 +794,40 @@ fn aof_pfset(mut aof: Aof, key: [u8], is_dense: bool, payload: [u8]) {
     else { encode_pfset(mut aof.rec_buf, key, is_dense, payload); aof_commit_rec(mut aof) }
 }
 
-priv fn encode_xadd(mut buf: std.bytes.Bytes, key: [u8], id: StreamId, fields: [Vec<u8>], vals: [Vec<u8>]) {
+priv fn encode_xadd_header(mut buf: std.bytes.Bytes, key: [u8], id: StreamId, count: u32) -> u64 {
     let start = buf.len()
     buf.push_u64_le(0u64)
     buf.push_byte(TAG_XADD)
     buf.push_u32_le(key.len().to_u32())
     buf.push_u64_le(id.ms)
     buf.push_u64_le(id.seq)
-    buf.push_u32_le(fields.len().to_u32())
+    buf.push_u32_le(count)
     buf.push_bytes(key)
+    start
+}
+
+priv fn encode_xadd(mut buf: std.bytes.Bytes, key: [u8], id: StreamId, fields: [Vec<u8>], vals: [Vec<u8>]) {
+    let start = encode_xadd_header(mut buf, key, id, fields.len().to_u32())
     for i in 0..fields.len() {
         buf.push_u32_le(fields[i].len().to_u32())
         buf.push_u32_le(vals[i].len().to_u32())
         buf.push_bytes(fields[i])
         buf.push_bytes(vals[i])
     }
+    finish_record(mut buf, start)
+}
+
+priv fn encode_xidmp(mut buf: std.bytes.Bytes, key: [u8], id: StreamId, pid: [u8], iid: [u8]) {
+    let start = buf.len()
+    buf.push_u64_le(0u64)
+    buf.push_byte(TAG_XIDMP)
+    buf.push_u32_le(key.len().to_u32())
+    buf.push_u32_le(pid.len().to_u32())
+    buf.push_u64_le(id.ms)
+    buf.push_u64_le(id.seq)
+    buf.push_bytes(key)
+    buf.push_bytes(pid)
+    buf.push_bytes(iid)
     finish_record(mut buf, start)
 }
 
@@ -1329,6 +1349,15 @@ priv fn aof_file_mode(aof: Aof) -> u32 needs { std.sys.Fs } {
     }
 }
 
+priv fn aof_replace_entry(mut aof: Aof, store: Store, idx: u64, mono_now_ms: i64, wall_now_ms: i64) {
+    if !aof_enabled(aof) { return }
+    let wrap = !aof.in_tx
+    if wrap { aof_tx_begin(mut aof) }
+    aof_del(mut aof, entry_key(store, idx))
+    encode_compacted_entry(mut aof.tx_buf, store, idx, mono_now_ms, wall_now_ms)
+    if wrap { aof_tx_commit(mut aof) }
+}
+
 priv fn encode_compacted_entry(mut buf: std.bytes.Bytes, store: Store, i: u64, mono_now_ms: i64, wall_now_ms: i64) {
     let entry = store.entries[i]
     let abs_exp = abs_from_mono(mono_now_ms, wall_now_ms, entry_expiry(store, i))
@@ -1420,27 +1449,34 @@ priv fn encode_compacted_entry(mut buf: std.bytes.Bytes, store: Store, i: u64, m
     } else if k is .Stream {
         let s = store.streams[entry.val_word]
         if s.length == 0 {
+            // A temporary group creates the empty stream before XSETID.
             encode_xgroup(mut buf, 0u8, true, key, "", "", sid_zero(), 0)
+            encode_xgroup(mut buf, 2u8, false, key, "", "", sid_zero(), 0)
         }
         for blk in s.blocks {
             for sl in blk.entries {
                 if sl.deleted { continue }
-                let fields: Vec<Vec<u8>> = []
-                let vals: Vec<Vec<u8>> = []
+                let start = encode_xadd_header(mut buf, key, sl.id, sl.field_count.to_u32())
                 let pos = sl.pay_off.to_u64()
                 for _ in 0..sl.field_count.to_u64() {
                     let fidx = std.bytes.load_u16_le(blk.payload, pos).to_u64()
                     let vlen = std.bytes.load_u32_le(blk.payload, pos + 2).to_u64()
                     let foff = blk.field_offs[fidx].to_u64()
                     let flen = blk.field_lens[fidx].to_u64()
-                    fields.push(blk.field_dict[foff..foff + flen].to_vec())
-                    vals.push(blk.payload[pos + 6..pos + 6 + vlen].to_vec())
+                    buf.push_u32_le(flen.to_u32())
+                    buf.push_u32_le(vlen.to_u32())
+                    buf.push_bytes(blk.field_dict[foff..foff + flen])
+                    buf.push_bytes(blk.payload[pos + 6..pos + 6 + vlen])
                     pos += 6 + vlen
                 }
-                encode_xadd(mut buf, key, sl.id, fields, vals)
+                finish_record(mut buf, start)
             }
         }
         encode_xsetid(mut buf, key, s.last_id, true, s.entries_added, true, s.max_deleted_id)
+        for offset in 0..s.idmp.len() {
+            let e = s.idmp[(s.idmp_head + offset) % STREAM_IDMP_MAX]
+            encode_xidmp(mut buf, key, e.id, e.pid, e.iid)
+        }
         for g in s.groups {
             encode_xgroup(mut buf, 0u8, true, key, g.name, "", g.last_id, g.entries_read)
             for c in g.consumers {

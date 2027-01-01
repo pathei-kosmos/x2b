@@ -74,7 +74,7 @@ struct StreamVal {
     groups: Vec<StreamGroup> = [],
     idmp: Vec<StreamIdmpEntry> = [],
     idmp_head: u64 = 0,
-    byte_cost: u64 = 0,
+    byte_cost: u64 = 64,
 }
 
 priv fn stream_idmp_find(s: StreamVal, pid: [u8], iid: [u8]) -> Option<StreamId> {
@@ -88,9 +88,11 @@ priv fn stream_idmp_find(s: StreamVal, pid: [u8], iid: [u8]) -> Option<StreamId>
 
 priv fn stream_idmp_put(mut s: StreamVal, pid: [u8], iid: [u8], id: StreamId) {
     let entry = StreamIdmpEntry { pid: pid.to_vec(), iid: iid.to_vec(), id }
+    s.byte_cost += 32 + pid.len() + iid.len()
     if s.idmp.len() < STREAM_IDMP_MAX {
         s.idmp.push(move entry)
     } else {
+        s.byte_cost -= 32 + s.idmp[s.idmp_head].pid.len() + s.idmp[s.idmp_head].iid.len()
         s.idmp[s.idmp_head] = move entry
         s.idmp_head = (s.idmp_head + 1) % STREAM_IDMP_MAX
     }
@@ -108,28 +110,11 @@ priv fn stream_auto_iid(fields: [Vec<u8>], vals: [Vec<u8>]) -> Vec<u8> {
     dig[0..16].to_vec()
 }
 
-priv fn stream_del_with_mode(mut s: StreamVal, id: StreamId, mode: u8) -> i64 {
-    // mode: 0 = KEEPREF, 1 = DELREF, 2 = ACKED
-    if mode == 2u8 {
-        let still_pending = for g in s.groups {
-            if sid_cmp(g.last_id, id) < 0 || pel_find(g.pel, id) is .Some(_) { break true }
-        } else { false }
-        if still_pending { return 2 }
+priv fn stream_referenced(s: StreamVal, id: StreamId) -> bool {
+    for g in s.groups {
+        if sid_cmp(g.last_id, id) < 0 || pel_find(g.pel, id) is .Some(_) { return true }
     }
-    if !stream_del_id(mut s, id) { return -1 }
-    if mode == 1u8 {
-        for gi in 0..s.groups.len() {
-            if pel_find(s.groups[gi].pel, id) is .Some(pi) {
-                let ci = s.groups[gi].pel[pi].consumer_idx.to_u64()
-                if ci < s.groups[gi].consumers.len() && s.groups[gi].consumers[ci].pel_count > 0 {
-                    s.groups[gi].consumers[ci].pel_count -= 1
-                }
-                pel_remove_at(mut s.groups[gi].pel, pi)
-            }
-        }
-        stream_recompute_cost(mut s)
-    }
-    1
+    false
 }
 
 @inline
@@ -227,11 +212,13 @@ priv fn stream_reset(mut s: StreamVal) {
     s.byte_cost = 0
 }
 
+priv fn stream_block_cost(blk: StreamBlock) -> u64 {
+    64 + blk.entries.len() * 32 + blk.field_dict.len() + blk.field_offs.len() * 8 + blk.payload.len()
+}
+
 priv fn stream_recompute_cost(mut s: StreamVal) {
     let cost: u64 = 64
-    for blk in s.blocks {
-        cost += 64 + blk.entries.len() * 32 + blk.field_dict.len() + blk.field_offs.len() * 8 + blk.payload.len()
-    }
+    for blk in s.blocks { cost += stream_block_cost(blk) }
     for g in s.groups {
         cost += 64 + g.name.len() + g.pel.len() * 32
         for c in g.consumers {
@@ -245,7 +232,8 @@ priv fn stream_recompute_cost(mut s: StreamVal) {
 }
 
 fn stream_allocated_bytes(s: StreamVal) -> u64 {
-    let total: u64 = s.blocks.cap() * 96 + s.groups.cap() * 80
+    let total: u64 = s.blocks.cap() * 96 + s.groups.cap() * 80 + s.idmp.cap() * std.mem.size_of<StreamIdmpEntry>()
+    for e in s.idmp { total += e.pid.cap() + e.iid.cap() }
     for blk in s.blocks {
         total += blk.entries.cap() * 32 + blk.field_dict.cap() + blk.field_offs.cap() * 4 + blk.field_lens.cap() * 4 + blk.payload.cap()
     }
@@ -290,7 +278,11 @@ priv fn stream_clone(src: StreamVal) -> StreamVal {
     for b in src.blocks { blocks.push(stream_block_clone(b)) }
     let groups: Vec<StreamGroup> = Vec.with_capacity(src.groups.len())
     for g in src.groups { groups.push(stream_group_clone(g)) }
-    let out = StreamVal {
+    let idmp: Vec<StreamIdmpEntry> = Vec.with_capacity(src.idmp.len())
+    for e in src.idmp {
+        idmp.push(StreamIdmpEntry { pid: e.pid.clone(), iid: e.iid.clone(), id: e.id })
+    }
+    StreamVal {
         blocks: move blocks,
         length: src.length,
         entries_added: src.entries_added,
@@ -298,9 +290,10 @@ priv fn stream_clone(src: StreamVal) -> StreamVal {
         max_deleted_id: src.max_deleted_id,
         first_id: src.first_id,
         groups: move groups,
+        idmp: move idmp,
+        idmp_head: src.idmp_head,
         byte_cost: src.byte_cost,
     }
-    out
 }
 
 priv fn block_find_field(blk: StreamBlock, field: [u8]) -> Option<u16> {
@@ -326,13 +319,15 @@ priv fn block_intern_field(mut blk: StreamBlock, field: [u8]) -> Option<u16> {
     .Some(idx)
 }
 
-priv fn block_can_fit_entry(blk: StreamBlock, fields_n: u64, new_field_count: u64, entry_pay_len: u64) -> bool {
-    if blk.entries.len() >= STREAM_BLOCK_CAP { return false }
-    if blk.payload.len() > STREAM_PAYLOAD_CAP { return false }
-    if blk.payload.len() > std.u32.MAX.to_u64() - entry_pay_len { return false }
-    if blk.field_offs.len() + new_field_count > STREAM_MAX_FIELDS { return false }
-    if fields_n > STREAM_MAX_FIELDS { return false }
-    true
+priv fn block_can_fit_entry(blk: StreamBlock, fields: [Vec<u8>], pay_len: u64) -> bool {
+    if blk.entries.len() >= STREAM_BLOCK_CAP || blk.payload.len() > STREAM_PAYLOAD_CAP { return false }
+    if blk.payload.len() > std.u32.MAX.to_u64() - pay_len { return false }
+    if blk.field_offs.len() + fields.len() <= STREAM_MAX_FIELDS { return true }
+    let count = blk.field_offs.len()
+    for f in fields {
+        if block_find_field(blk, f) is .None { count += 1 }
+    }
+    count <= STREAM_MAX_FIELDS
 }
 
 priv fn push_u16_le_vec(mut v: Vec<u8>, x: u16) {
@@ -356,21 +351,13 @@ priv fn stream_append_kv(mut s: StreamVal, id: StreamId, fields: [Vec<u8>], vals
         pay_len += 6 + vals[i].len()
     }
     if pay_len > std.u32.MAX.to_u64() { fail OutOfMemory {} }
-    let need_new = s.blocks.is_empty()
-    if !need_new {
-        let last_bi = s.blocks.len() - 1
-        let new_f: u64 = 0
-        for f in fields {
-            if block_find_field(s.blocks[last_bi], f) is .None { new_f += 1 }
-        }
-        if !block_can_fit_entry(s.blocks[last_bi], nf, new_f, pay_len) {
-            need_new = true
-        }
-    }
-    if need_new {
+    if s.blocks.is_empty() || !block_can_fit_entry(s.blocks[s.blocks.len() - 1], fields, pay_len) {
         s.blocks.push(StreamBlock { min_id: id, max_id: id })
+        s.byte_cost += 64
     }
     let bi = s.blocks.len() - 1
+    let old_fields = s.blocks[bi].field_offs.len()
+    let old_bytes = s.blocks[bi].field_dict.len()
     let pay_off = s.blocks[bi].payload.len().to_u32()
     for i in 0..nf {
         let .Some(fidx) = block_intern_field(mut s.blocks[bi], fields[i]) else { fail OutOfMemory {} }
@@ -397,6 +384,7 @@ priv fn stream_append_kv(mut s: StreamVal, id: StreamId, fields: [Vec<u8>], vals
     s.entries_added += 1
     s.last_id = id
     s.byte_cost += 32 + pay_len
+    s.byte_cost += s.blocks[bi].field_dict.len() - old_bytes + (s.blocks[bi].field_offs.len() - old_fields) * 8
 }
 
 priv fn stream_recompute_first_id(mut s: StreamVal) {
@@ -466,12 +454,12 @@ priv fn stream_del_id(mut s: StreamVal, id: StreamId) -> bool {
         s.max_deleted_id = id
     }
     if s.blocks[bi].live_count == 0u32 {
+        s.byte_cost -= stream_block_cost(s.blocks[bi])
         stream_remove_block_range(mut s.blocks, bi, 1)
     }
     if sid_cmp(id, s.first_id) == 0 {
         stream_recompute_first_id(mut s)
     }
-    stream_recompute_cost(mut s)
     true
 }
 
@@ -572,7 +560,34 @@ priv fn stream_ensure_consumer(mut g: StreamGroup, name: [u8], now_ms: i64) -> u
     ci
 }
 
-priv fn pel_find(pel: [PendingEntry], id: StreamId) -> Option<u64> {
+priv fn stream_consumer(mut store: Store, mut aof: Aof, key: [u8], sid: u64, gi: u64, name: [u8], now_ms: i64) -> u32 {
+    let count = store.streams[sid].groups[gi].consumers.len()
+    let ci = stream_ensure_consumer(mut store.streams[sid].groups[gi], name, now_ms)
+    if ci.to_u64() == count {
+        store.streams[sid].byte_cost += 32 + name.len()
+        store.used_bytes += 32 + name.len()
+        aof_xgroup(mut aof, 3u8, false, key, store.streams[sid].groups[gi].name, name, sid_zero(), 0)
+        note_key_mutated(mut store, key)
+    }
+    ci
+}
+
+priv fn stream_remove_consumer(mut g: StreamGroup, ci: u64) {
+    let kept: u64 = 0
+    for i in 0..g.pel.len() {
+        let pe = g.pel[i]
+        if pe.consumer_idx.to_u64() == ci { continue }
+        if pe.consumer_idx.to_u64() > ci { pe.consumer_idx -= 1u32 }
+        g.pel[kept] = pe
+        kept += 1
+    }
+    g.pel.truncate(kept)
+    let last = g.consumers.len() - 1
+    for i in ci..last { g.consumers.swap(i, i + 1) }
+    g.consumers.truncate(last)
+}
+
+priv fn pel_lower_bound(pel: [PendingEntry], id: StreamId) -> u64 {
     let lo: u64 = 0
     let hi = pel.len()
     while lo < hi {
@@ -580,40 +595,66 @@ priv fn pel_find(pel: [PendingEntry], id: StreamId) -> Option<u64> {
         let c = sid_cmp(pel[mid].id, id)
         if c < 0 { lo = mid + 1 }
         else if c > 0 { hi = mid }
-        else { return .Some(mid) }
+        else { return mid }
     }
-    .None
+    lo
 }
 
-priv fn pel_upsert(mut pel: Vec<PendingEntry>, pe: PendingEntry) -> bool {
-    let lo: u64 = 0
-    let hi = pel.len()
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2
-        let c = sid_cmp(pel[mid].id, pe.id)
-        if c < 0 { lo = mid + 1 }
-        else if c > 0 { hi = mid }
-        else {
-            pel[mid] = pe
-            return false
-        }
+priv fn pel_find(pel: [PendingEntry], id: StreamId) -> Option<u64> {
+    let i = pel_lower_bound(pel, id)
+    if i < pel.len() && sid_cmp(pel[i].id, id) == 0 { .Some(i) } else { .None }
+}
+
+@inline
+priv fn next_delivery_count(count: u32) -> u32 {
+    if count == std.u32.MAX { count } else { count + 1u32 }
+}
+
+priv fn pel_replace(mut g: StreamGroup, idx: u64, pe: PendingEntry) {
+    let prev = g.pel[idx].consumer_idx.to_u64()
+    let ci = pe.consumer_idx.to_u64()
+    if prev != ci {
+        if prev < g.consumers.len() && g.consumers[prev].pel_count > 0 { g.consumers[prev].pel_count -= 1 }
+        g.consumers[ci].pel_count += 1
     }
-    pel.push(pe)
-    let j = pel.len() - 1
+    g.pel[idx] = pe
+}
+
+priv fn pel_upsert(mut g: StreamGroup, pe: PendingEntry) {
+    let n = g.pel.len()
+    let ci = pe.consumer_idx.to_u64()
+    if n == 0 || sid_cmp(g.pel[n - 1].id, pe.id) < 0 {
+        g.pel.push(pe)
+        g.consumers[ci].pel_count += 1
+        return
+    }
+    let lo = pel_lower_bound(g.pel, pe.id)
+    if sid_cmp(g.pel[lo].id, pe.id) == 0 {
+        pel_replace(mut g, lo, pe)
+        return
+    }
+    g.pel.push(pe)
+    let j = n
     while j > lo {
-        pel[j] = pel[j - 1]
+        g.pel[j] = g.pel[j - 1]
         j -= 1
     }
-    pel[lo] = pe
-    true
+    g.pel[lo] = pe
+    g.consumers[ci].pel_count += 1
 }
 
-priv fn pel_remove_at(mut pel: Vec<PendingEntry>, idx: u64) {
-    let last = pel.len() - 1
-    for i in idx..last {
-        pel[i] = pel[i + 1]
-    }
-    pel.truncate(last)
+priv fn pel_remove_at(mut g: StreamGroup, idx: u64) {
+    let ci = g.pel[idx].consumer_idx.to_u64()
+    if ci < g.consumers.len() && g.consumers[ci].pel_count > 0 { g.consumers[ci].pel_count -= 1 }
+    let last = g.pel.len() - 1
+    for i in idx..last { g.pel[i] = g.pel[i + 1] }
+    g.pel.truncate(last)
+}
+
+priv fn stream_ack(mut g: StreamGroup, id: StreamId) -> bool {
+    let .Some(pi) = pel_find(g.pel, id) else { return false }
+    pel_remove_at(mut g, pi)
+    true
 }
 
 priv fn stream_write_range(
@@ -690,87 +731,50 @@ priv fn stream_write_range(
     out.push_bytes(body)
 }
 
-priv fn stream_collect_gt(s: StreamVal, after_id: StreamId, max_count: u64, reply_limit: u64, mut out: std.bytes.Bytes) -> (u64, StreamId, bool) {
-    let body = std.bytes.Bytes.new()
+priv fn stream_collect_gt(
+    s: StreamVal,
+    after_id: StreamId,
+    max_count: u64,
+    reply_limit: u64,
+    track_ids: bool,
+    mut out: std.bytes.Bytes,
+) -> (u64, Vec<StreamId>, bool) {
+    let ids: Vec<StreamId> = []
     let got: u64 = 0
-    let last_deliv = after_id
-    let bi_opt = stream_find_block_ge(s, after_id)
-    if bi_opt is .Some(bi_start) {
-        let bi = bi_start
-        while bi < s.blocks.len() {
-            let blk = s.blocks[bi]
-            for slot in blk.entries {
-                if slot.deleted { continue }
-                if sid_cmp(slot.id, after_id) <= 0 { continue }
-                stream_write_entry(mut body, blk, slot)
-                last_deliv = slot.id
-                got += 1
-                if body.len() + 64 > reply_limit {
-                    return (0, after_id, true)
-                }
-                if max_count > 0 && got >= max_count { break }
-            }
-            if max_count > 0 && got >= max_count { break }
-            bi += 1
+    let .Some(start) = stream_find_block_ge(s, after_id) else { return (0, [], false) }
+    for bi in start..s.blocks.len() {
+        let blk = s.blocks[bi]
+        for slot in blk.entries {
+            if slot.deleted || sid_cmp(slot.id, after_id) <= 0 { continue }
+            stream_write_entry(mut out, blk, slot)
+            if out.len() + 64 > reply_limit { return (0, [], true) }
+            if track_ids { ids.push(slot.id) }
+            got += 1
+            if got == max_count { return (got, move ids, false) }
         }
     }
-    if got > 0 {
-        out.push_str("*$got\r\n")
-        out.push_bytes(body)
-    }
-    (got, last_deliv, false)
+    (got, move ids, false)
 }
 
 priv fn stream_deliver_group_new(
     mut s: StreamVal,
     gi: u64,
-    consumer_name: [u8],
-    max_count: u64,
+    cidx: u32,
+    ids: [StreamId],
     noack: bool,
     now_ms: i64,
-    reply_limit: u64,
-    mut out: std.bytes.Bytes,
-) -> (Vec<StreamId>, u32, bool) {
-    let cidx = stream_ensure_consumer(mut s.groups[gi], consumer_name, now_ms)
-    let after_id = s.groups[gi].last_id
-    let body = std.bytes.Bytes.new()
-    let delivered_ids: Vec<StreamId> = []
-    let bi_opt = stream_find_block_ge(s, after_id)
-    if bi_opt is .Some(bi_start) {
-        let bi = bi_start
-        while bi < s.blocks.len() {
-            let blk = s.blocks[bi]
-            for slot in blk.entries {
-                if slot.deleted { continue }
-                if sid_cmp(slot.id, after_id) <= 0 { continue }
-                stream_write_entry(mut body, blk, slot)
-                delivered_ids.push(slot.id)
-                if body.len() + 64 > reply_limit {
-                    return ([], cidx, true)
-                }
-                if max_count > 0 && delivered_ids.len() >= max_count { break }
-            }
-            if max_count > 0 && delivered_ids.len() >= max_count { break }
-            bi += 1
+) {
+    if ids.is_empty() { return }
+    s.groups[gi].last_id = ids[ids.len() - 1]
+    s.groups[gi].entries_read += ids.len()
+    s.groups[gi].consumers[cidx.to_u64()].active_ms = now_ms
+    if !noack {
+        let old_len = s.groups[gi].pel.len()
+        for id in ids {
+            pel_upsert(mut s.groups[gi], PendingEntry { id, consumer_idx: cidx, delivery_ms: now_ms, delivery_count: 1u32 })
         }
+        s.byte_cost += (s.groups[gi].pel.len() - old_len) * 32
     }
-    if !delivered_ids.is_empty() {
-        let last_id = delivered_ids[delivered_ids.len() - 1]
-        s.groups[gi].last_id = last_id
-        s.groups[gi].entries_read += delivered_ids.len()
-        s.groups[gi].consumers[cidx.to_u64()].active_ms = now_ms
-        if !noack {
-            for id in delivered_ids {
-                if pel_upsert(mut s.groups[gi].pel, PendingEntry { id, consumer_idx: cidx, delivery_ms: now_ms, delivery_count: 1u32 }) {
-                    s.groups[gi].consumers[cidx.to_u64()].pel_count += 1
-                }
-            }
-        }
-        stream_recompute_cost(mut s)
-        out.push_str("*${delivered_ids.len()}\r\n")
-        out.push_bytes(body)
-    }
-    (move delivered_ids, cidx, false)
 }
 
 priv fn stream_generate_id(s: StreamVal, spec: [u8], wall_ms: i64) -> Option<(StreamId, bool)> {
@@ -905,14 +909,16 @@ priv fn exec_stream_cmd(
                 write_null(mut out, session.proto)
                 return
             }
-            let fields: Vec<Vec<u8>> = []
-            let vals: Vec<Vec<u8>> = []
-            let pay_est: u64 = 32
+            let fields: Vec<Vec<u8>> = Vec.with_capacity(rem / 2)
+            let vals: Vec<Vec<u8>> = Vec.with_capacity(rem / 2)
+            let payload = rem / 2 * 6
+            let dict_bytes = rem / 2 * 8
             let fi = pos
             while fi + 1 < count {
                 let f = arg(bytes, spans, fi)
                 let v = arg(bytes, spans, fi + 1)
-                pay_est += f.len() + v.len() + 12
+                payload += v.len()
+                dict_bytes += f.len()
                 fields.push(f.to_vec())
                 vals.push(v.to_vec())
                 fi += 2
@@ -950,14 +956,36 @@ priv fn exec_stream_cmd(
                 }
                 return
             }
-            if has_idmp { pay_est += 32 + idmp_pid.len() + idmp_iid.len() }
             if store.max_memory > 0 {
-                let delta: u64 = if existing is .Some(_) { pay_est } else { ENTRY_OVERHEAD + key.len() + pay_est + 64 }
-                ensure_memory(mut store, mut aof, delta, now_ms, existing is .Some(_), key)?
-                existing = lookup(mut store, key, now_ms)
+                let delta = 64 + 32 + payload + dict_bytes
+                if has_idmp { delta += 32 + idmp_pid.len() + idmp_iid.len() }
+                let freed: u64 = 0
+                if cur_s_ref is .None {
+                    delta += ENTRY_OVERHEAD + key.len() + 64
+                } else if !fits_memory(store, delta) && cur_s_ref is .Some(sid) {
+                    // Field reuse only matters near the memory limit.
+                    let s = store.streams[sid]
+                    if has_idmp && s.idmp.len() == STREAM_IDMP_MAX {
+                        let old = s.idmp[s.idmp_head]
+                        freed = 32 + old.pid.len() + old.iid.len()
+                    }
+                    if !s.blocks.is_empty() {
+                        let last = s.blocks[s.blocks.len() - 1]
+                        if block_can_fit_entry(last, fields, payload) {
+                            freed += 64
+                            for f in fields {
+                                if block_find_field(last, f) is .Some(_) { freed += 8 + f.len() }
+                            }
+                        }
+                    }
+                }
+                if delta > freed && !fits_memory(store, delta - freed) {
+                    ensure_memory(mut store, mut aof, delta - freed, now_ms, existing is .Some(_), key)?
+                    existing = lookup(mut store, key, now_ms)
+                }
             }
             let is_new = existing is .None
-            let wrap_tx = !aof.in_tx && aof_enabled(aof) && (has_trim || is_new)
+            let wrap_tx = !aof.in_tx && aof_enabled(aof) && (has_trim || is_new || has_idmp)
             if wrap_tx { aof_tx_begin(mut aof) }
             defer if wrap_tx { aof_tx_commit(mut aof) }
             match existing {
@@ -967,7 +995,6 @@ priv fn exec_stream_cmd(
                     stream_append_kv(mut store.streams[sid], new_id, fields, vals)?
                     if has_idmp {
                         stream_idmp_put(mut store.streams[sid], idmp_pid, idmp_iid, new_id)
-                        stream_recompute_cost(mut store.streams[sid])
                     }
                     if has_trim {
                         let _ = stream_trim(mut store.streams[sid], is_maxlen, threshold, min_id, approx, limit)
@@ -981,7 +1008,6 @@ priv fn exec_stream_cmd(
                     stream_append_kv(mut ns, new_id, fields, vals)?
                     if has_idmp {
                         stream_idmp_put(mut ns, idmp_pid, idmp_iid, new_id)
-                        stream_recompute_cost(mut ns)
                     }
                     if has_trim {
                         let _ = stream_trim(mut ns, is_maxlen, threshold, min_id, approx, limit)
@@ -994,6 +1020,7 @@ priv fn exec_stream_cmd(
             }
             if is_new { aof_del(mut aof, key) }
             aof_xadd(mut aof, key, new_id, fields, vals)
+            if has_idmp && aof_enabled(aof) { encode_xidmp(mut aof.tx_buf, key, new_id, idmp_pid, idmp_iid) }
             if has_trim {
                 aof_xtrim(mut aof, key, is_maxlen, approx, threshold, min_id, limit)
             }
@@ -1280,8 +1307,7 @@ priv fn exec_stream_cmd(
                     created_new = existing is .None
                 }
                 if created_new {
-                    let ns = StreamVal {}
-                    let sid = alloc_stream_slot(mut store, move ns)
+                    let sid = alloc_stream_slot(mut store, StreamVal {})
                     let _ = insert_raw_entry(mut store, key, .Stream, sid.to_u64(), 64, NO_EXPIRY, now_ms)
                     existing = lookup(mut store, key, now_ms)
                 }
@@ -1321,10 +1347,20 @@ priv fn exec_stream_cmd(
                     }
                     parsed
                 }
+                let entries_read = store.streams[sid].groups[gi].entries_read
+                if count > 5 {
+                    if count != 7 || !eq_letters(arg(bytes, spans, 5), "entriesread") { fail SyntaxError {} }
+                    let v = integer(arg(bytes, spans, 6))?
+                    if v < 0 { fail InvalidInteger {} }
+                    entries_read = v.to_u64()
+                }
                 store.streams[sid].groups[gi].last_id = new_id
-                aof_xgroup(mut aof, 1u8, false, key, gname, "", new_id, 0)
+                store.streams[sid].groups[gi].entries_read = entries_read
+                aof_xgroup(mut aof, 1u8, false, key, gname, "", new_id, entries_read)
+                note_key_mutated(mut store, key)
                 out.push_str("+OK\r\n")
             } else if eq_letters(sub, "destroy") {
+                if count != 4 { return wrong_arity(mut out, "xgroup|destroy") }
                 let .Some(idx) = lookup(mut store, key, now_ms) else { number(mut out, 0); return }
                 if !(entry_kind(store, idx) is .Stream) { fail WrongType {} }
                 let sid = store.entries[idx].val_word
@@ -1336,6 +1372,7 @@ priv fn exec_stream_cmd(
                 stream_recompute_cost(mut store.streams[sid])
                 adjust_used_bytes(mut store, old_cost, store.streams[sid].byte_cost)
                 aof_xgroup(mut aof, 2u8, false, key, gname, "", sid_zero(), 0)
+                note_key_mutated(mut store, key)
                 number(mut out, 1)
             } else if eq_letters(sub, "createconsumer") {
                 if count != 5 { return wrong_arity(mut out, "xgroup|createconsumer") }
@@ -1350,11 +1387,7 @@ priv fn exec_stream_cmd(
                 if stream_find_consumer(store.streams[sid].groups[gi], cname) is .Some(_) {
                     number(mut out, 0)
                 } else {
-                    let old_cost = store.streams[sid].byte_cost
-                    let _ = stream_ensure_consumer(mut store.streams[sid].groups[gi], cname, now_ms)
-                    stream_recompute_cost(mut store.streams[sid])
-                    adjust_used_bytes(mut store, old_cost, store.streams[sid].byte_cost)
-                    aof_xgroup(mut aof, 3u8, false, key, gname, cname, sid_zero(), 0)
+                    let _ = stream_consumer(mut store, mut aof, key, sid, gi, cname, now_ms)
                     number(mut out, 1)
                 }
             } else if eq_letters(sub, "delconsumer") {
@@ -1373,24 +1406,11 @@ priv fn exec_stream_cmd(
                 }
                 let old_cost = store.streams[sid].byte_cost
                 let old_pel = store.streams[sid].groups[gi].consumers[ci].pel_count
-                // Drop pending entries belonging to deleted consumer and shift higher indices down.
-                let kept_pel: Vec<PendingEntry> = []
-                for pe in store.streams[sid].groups[gi].pel {
-                    if pe.consumer_idx.to_u64() != ci {
-                        let next_ci = if pe.consumer_idx.to_u64() > ci { pe.consumer_idx - 1u32 } else { pe.consumer_idx }
-                        kept_pel.push(PendingEntry { id: pe.id, consumer_idx: next_ci, delivery_ms: pe.delivery_ms, delivery_count: pe.delivery_count })
-                    }
-                }
-                store.streams[sid].groups[gi].pel = move kept_pel
-                let c_last = store.streams[sid].groups[gi].consumers.len() - 1
-                for k in ci..c_last {
-                    let src_c = store.streams[sid].groups[gi].consumers[k + 1]
-                    store.streams[sid].groups[gi].consumers[k] = StreamConsumer { name: src_c.name.clone(), seen_ms: src_c.seen_ms, active_ms: src_c.active_ms, pel_count: src_c.pel_count }
-                }
-                store.streams[sid].groups[gi].consumers.truncate(c_last)
+                stream_remove_consumer(mut store.streams[sid].groups[gi], ci)
                 stream_recompute_cost(mut store.streams[sid])
                 adjust_used_bytes(mut store, old_cost, store.streams[sid].byte_cost)
                 aof_xgroup(mut aof, 4u8, false, key, gname, cname, sid_zero(), 0)
+                note_key_mutated(mut store, key)
                 number(mut out, old_pel.to_i64())
             } else {
                 fail SyntaxError {}
@@ -1456,11 +1476,13 @@ priv fn exec_stream_cmd(
                     }
                     pid
                 }
-                watch_keys.push(k.to_vec())
-                watch_ids.push(after_id)
+                if has_block && !in_tx_exec {
+                    watch_keys.push(k.to_vec())
+                    watch_ids.push(after_id)
+                }
                 if idx_opt is .Some(idx) && !(has_count && max_count == 0) {
                     let ent_buf = std.bytes.Bytes.new()
-                    let (got_n, _, overflowed) = stream_collect_gt(store.streams[store.entries[idx].val_word], after_id, if has_count { max_count } else { 0 }, reply_limit, mut ent_buf)
+                    let (got_n, _, overflowed) = stream_collect_gt(store.streams[store.entries[idx].val_word], after_id, if has_count { max_count } else { 0 }, reply_limit, false, mut ent_buf)
                     if overflowed {
                         out.push_str("-ERR reply exceeds limit\r\n")
                         return
@@ -1472,6 +1494,7 @@ priv fn exec_stream_cmd(
                             resp.push_str("*2\r\n")
                             bulk(mut resp, k)
                         }
+                        resp.push_str("*$got_n\r\n")
                         resp.push_bytes(ent_buf)
                         got_streams += 1
                         if resp.len() + 32 > reply_limit {
@@ -1601,130 +1624,84 @@ priv fn exec_stream_cmd(
                     out.push_str("-NOGROUP No such key or consumer group\r\n")
                     return
                 }
-                if std.bytes.eq(id_raw, ">") {
+                let fresh = std.bytes.eq(id_raw, ">")
+                let after = store.streams[sid].groups[gi].last_id
+                if !fresh { can_block = false }
+                if can_block && !in_tx_exec {
                     watch_keys.push(k.to_vec())
-                    watch_ids.push(store.streams[sid].groups[gi].last_id)
-                    let ent_buf = std.bytes.Bytes.new()
-                    let old_cost = store.streams[sid].byte_cost
-                    let claimed_n: u64 = 0
-                    if has_claim {
-                        let cidx = stream_ensure_consumer(mut store.streams[sid].groups[gi], cname, now_ms)
-                        for pe_i in 0..store.streams[sid].groups[gi].pel.len() {
-                            if has_count && claimed_n >= max_count { break }
-                            let pe = store.streams[sid].groups[gi].pel[pe_i]
+                    watch_ids.push(after)
+                }
+                let ent_buf = std.bytes.Bytes.new()
+                let pending: Vec<u64> = []
+                let got: u64 = 0
+                let overhead = resp.len() + k.len()
+                let available = if reply_limit > overhead { reply_limit - overhead } else { 0 }
+                if !fresh || has_claim {
+                    let g = store.streams[sid].groups[gi]
+                    let min_id = if fresh { sid_zero() } else { sid_parse(id_raw) ?? sid_zero() }
+                    let owner = if fresh { std.u64.MAX } else { stream_find_consumer(g, cname) ?? std.u64.MAX }
+                    let start = if fresh { 0 } else { pel_lower_bound(g.pel, min_id) }
+                    for pi in start..g.pel.len() {
+                        if has_count && got >= max_count { break }
+                        let pe = g.pel[pi]
+                        if fresh {
                             if now_ms - pe.delivery_ms < claim_idle_ms { continue }
-                            if stream_find_entry(store.streams[sid], pe.id) is .Some((bi, ei)) {
-                                stream_write_entry(mut ent_buf, store.streams[sid].blocks[bi], store.streams[sid].blocks[bi].entries[ei])
-                                let old_ci = pe.consumer_idx.to_u64()
-                                if old_ci != cidx.to_u64() {
-                                    if old_ci < store.streams[sid].groups[gi].consumers.len() && store.streams[sid].groups[gi].consumers[old_ci].pel_count > 0 {
-                                        store.streams[sid].groups[gi].consumers[old_ci].pel_count -= 1
-                                    }
-                                    store.streams[sid].groups[gi].consumers[cidx.to_u64()].pel_count += 1
-                                }
-                                let next_cnt = pe.delivery_count + 1u32
-                                store.streams[sid].groups[gi].pel[pe_i] = PendingEntry { id: pe.id, consumer_idx: cidx, delivery_ms: now_ms, delivery_count: next_cnt }
-                                if wrap_tx && !tx_opened {
-                                    aof_tx_begin(mut aof)
-                                    tx_opened = true
-                                }
-                                aof_xclaim(mut aof, k, gname, cname, pe.id, now_ms, next_cnt)
-                                claimed_n += 1
-                            }
+                        } else if pe.consumer_idx.to_u64() != owner || sid_cmp(pe.id, min_id) <= 0 {
+                            continue
                         }
+                        if stream_find_entry(store.streams[sid], pe.id) is .Some((bi, ei)) {
+                            stream_write_entry(mut ent_buf, store.streams[sid].blocks[bi], store.streams[sid].blocks[bi].entries[ei])
+                            pending.push(pi)
+                        } else if fresh {
+                            continue
+                        } else {
+                            ent_buf.push_str("*2\r\n")
+                            bulk(mut ent_buf, sid_format(pe.id))
+                            write_null(mut ent_buf, session.proto)
+                        }
+                        if ent_buf.len() + 64 > available {
+                            out.push_str("-ERR reply exceeds limit\r\n")
+                            return
+                        }
+                        got += 1
                     }
-                    let rem_max = if has_count {
-                        if claimed_n >= max_count { 0 } else { max_count - claimed_n }
-                    } else { 0 }
-                    let avail_rep = if reply_limit > resp.len() + ent_buf.len() { reply_limit - resp.len() - ent_buf.len() } else { 0 }
-                    let new_buf = std.bytes.Bytes.new()
-                    let dids: Vec<StreamId> = []
-                    let overflowed = false
-                    if !has_count || rem_max > 0 {
-                        let (d, _, ov) = stream_deliver_group_new(mut store.streams[sid], gi, cname, rem_max, noack, now_ms, avail_rep, mut new_buf)
-                        dids = move d
-                        overflowed = ov
-                    }
+                }
+                let ids: Vec<StreamId> = []
+                if fresh && (!has_count || got < max_count) {
+                    let limit = if has_count { max_count - got } else { 0 }
+                    let (n, delivered, overflowed) = stream_collect_gt(store.streams[sid], after, limit, available, true, mut ent_buf)
                     if overflowed {
                         out.push_str("-ERR reply exceeds limit\r\n")
                         return
                     }
-                    if claimed_n > 0 || !dids.is_empty() {
-                        adjust_used_bytes(mut store, old_cost, store.streams[sid].byte_cost)
-                        note_key_mutated(mut store, k)
-                        if wrap_tx && !tx_opened {
-                            aof_tx_begin(mut aof)
-                            tx_opened = true
-                        }
-                        for id in dids {
-                            aof_xgroup_deliver(mut aof, noack, key_or(k), gname, cname, id, now_ms, 1u32)
-                        }
-                        if session.proto is .Resp3 {
-                            bulk(mut resp, k)
-                        } else {
-                            resp.push_str("*2\r\n")
-                            bulk(mut resp, k)
-                        }
-                        if claimed_n > 0 {
-                            resp.push_str("*${claimed_n + dids.len()}\r\n")
-                            resp.push_bytes(ent_buf)
-                            if !dids.is_empty() {
-                                // Strip leading "*<n>\r\n" from new_buf so claimed and new entries form one array.
-                                let nl = for bi in 0..new_buf.len() { if new_buf.view_of()[bi] == '\n' { break bi } } else { 0 }
-                                resp.push_bytes(new_buf.view_range(nl + 1, new_buf.len()))
-                            }
-                        } else {
-                            resp.push_bytes(new_buf)
-                        }
-                        got_streams += 1
-                    }
-                } else {
-                    can_block = false
-                    let .Some(min_id) = sid_parse(id_raw) else {
-                        out.push_str("-ERR Invalid stream ID specified as stream command argument\r\n")
-                        return
-                    }
-                    let cidx = stream_ensure_consumer(mut store.streams[sid].groups[gi], cname, now_ms)
-                    let ent_buf = std.bytes.Bytes.new()
-                    let got_n: u64 = 0
-                    let hist_mut = false
-                    let old_cost_h = store.streams[sid].byte_cost
-                    for pe_i in 0..store.streams[sid].groups[gi].pel.len() {
-                        let pe = store.streams[sid].groups[gi].pel[pe_i]
-                        if pe.consumer_idx != cidx { continue }
-                        if sid_cmp(pe.id, min_id) <= 0 { continue }
-                        if stream_find_entry(store.streams[sid], pe.id) is .Some((bi, ei)) {
-                            stream_write_entry(mut ent_buf, store.streams[sid].blocks[bi], store.streams[sid].blocks[bi].entries[ei])
-                            if resp.len() + ent_buf.len() + k.len() + 64 > reply_limit {
-                                out.push_str("-ERR reply exceeds limit\r\n")
-                                return
-                            }
-                            let next_cnt = pe.delivery_count + 1u32
-                            store.streams[sid].groups[gi].pel[pe_i] = PendingEntry { id: pe.id, consumer_idx: cidx, delivery_ms: now_ms, delivery_count: next_cnt }
-                            if wrap_tx && !tx_opened {
-                                aof_tx_begin(mut aof)
-                                tx_opened = true
-                            }
-                            aof_xclaim(mut aof, k, gname, cname, pe.id, now_ms, next_cnt)
-                            hist_mut = true
-                            got_n += 1
-                            if has_count && got_n >= max_count { break }
-                        }
-                    }
-                    if hist_mut {
-                        adjust_used_bytes(mut store, old_cost_h, store.streams[sid].byte_cost)
-                        note_key_mutated(mut store, k)
-                    }
-                    if session.proto is .Resp3 {
-                        bulk(mut resp, k)
-                    } else {
-                        resp.push_str("*2\r\n")
-                        bulk(mut resp, k)
-                    }
-                    resp.push_str("*$got_n\r\n")
-                    resp.push_bytes(ent_buf)
-                    got_streams += 1
+                    got += n
+                    ids = move delivered
                 }
+                // Pending indices stay valid until new deliveries enter the group.
+                let cidx = stream_consumer(mut store, mut aof, k, sid, gi, cname, now_ms)
+                if !pending.is_empty() || !ids.is_empty() {
+                    if wrap_tx && !tx_opened {
+                        aof_tx_begin(mut aof)
+                        tx_opened = true
+                    }
+                    for pi in pending {
+                        let pe = store.streams[sid].groups[gi].pel[pi]
+                        let next = next_delivery_count(pe.delivery_count)
+                        pel_replace(mut store.streams[sid].groups[gi], pi, PendingEntry { id: pe.id, consumer_idx: cidx, delivery_ms: now_ms, delivery_count: next })
+                        aof_xclaim(mut aof, k, gname, cname, pe.id, now_ms, next)
+                    }
+                    let old_cost = store.streams[sid].byte_cost
+                    stream_deliver_group_new(mut store.streams[sid], gi, cidx, ids, noack, now_ms)
+                    adjust_used_bytes(mut store, old_cost, store.streams[sid].byte_cost)
+                    for id in ids { aof_xgroup_deliver(mut aof, noack, k, gname, cname, id, now_ms, 1u32) }
+                    note_key_mutated(mut store, k)
+                }
+                if fresh && got == 0 { continue }
+                if session.proto is .Resp2 { resp.push_str("*2\r\n") }
+                bulk(mut resp, k)
+                resp.push_str("*$got\r\n")
+                resp.push_bytes(ent_buf)
+                got_streams += 1
             }
             if got_streams > 0 {
                 let prefix = if session.proto is .Resp3 { "%" } else { "*" }
@@ -1769,12 +1746,7 @@ priv fn exec_stream_cmd(
             defer if tx_opened { aof_tx_commit(mut aof) }
             let acked: i64 = 0
             for id in parsed_ids {
-                if pel_find(store.streams[sid].groups[gi].pel, id) is .Some(pi) {
-                    let ci = store.streams[sid].groups[gi].pel[pi].consumer_idx.to_u64()
-                    if ci < store.streams[sid].groups[gi].consumers.len() && store.streams[sid].groups[gi].consumers[ci].pel_count > 0 {
-                        store.streams[sid].groups[gi].consumers[ci].pel_count -= 1
-                    }
-                    pel_remove_at(mut store.streams[sid].groups[gi].pel, pi)
+                if stream_ack(mut store.streams[sid].groups[gi], id) {
                     if wrap_tx && !tx_opened {
                         aof_tx_begin(mut aof)
                         tx_opened = true
@@ -1829,38 +1801,51 @@ priv fn exec_stream_cmd(
             }
             if !(entry_kind(store, idx) is .Stream) { fail WrongType {} }
             let sid = store.entries[idx].val_word
-            let gi_opt: Option<u64> = if is_ackdel { stream_find_group(store.streams[sid], gname) } else { .None }
+            let group: Option<u64> = if is_ackdel { stream_find_group(store.streams[sid], gname) } else { .None }
+            let old_cost = store.streams[sid].byte_cost
             let wrap_tx = !aof.in_tx && aof_enabled(aof)
-            let tx_opened = false
-            defer if tx_opened { aof_tx_commit(mut aof) }
+            if wrap_tx { aof_tx_begin(mut aof) }
+            defer if wrap_tx { aof_tx_commit(mut aof) }
             let mutated = false
             out.push_str("*$nids\r\n")
             for id in parsed_ids {
-                let old_cost = store.streams[sid].byte_cost
                 if is_ackdel {
-                    if gi_opt is .Some(gi) {
-                        if pel_find(store.streams[sid].groups[gi].pel, id) is .Some(pi) {
-                            let ci = store.streams[sid].groups[gi].pel[pi].consumer_idx.to_u64()
-                            if ci < store.streams[sid].groups[gi].consumers.len() && store.streams[sid].groups[gi].consumers[ci].pel_count > 0 {
-                                store.streams[sid].groups[gi].consumers[ci].pel_count -= 1
-                            }
-                            pel_remove_at(mut store.streams[sid].groups[gi].pel, pi)
-                            if wrap_tx && !tx_opened { aof_tx_begin(mut aof); tx_opened = true }
-                            aof_xack(mut aof, key, gname, id)
+                    let .Some(gi) = group else {
+                        number(mut out, -1)
+                        continue
+                    }
+                    if !stream_ack(mut store.streams[sid].groups[gi], id) {
+                        number(mut out, -1)
+                        continue
+                    }
+                    aof_xack(mut aof, key, gname, id)
+                    mutated = true
+                }
+                if mode == 2u8 && stream_referenced(store.streams[sid], id) {
+                    number(mut out, 2)
+                    continue
+                }
+                if mode == 1u8 {
+                    for gi in 0..store.streams[sid].groups.len() {
+                        if stream_ack(mut store.streams[sid].groups[gi], id) {
+                            aof_xack(mut aof, key, store.streams[sid].groups[gi].name, id)
                             mutated = true
                         }
                     }
                 }
-                let rc = stream_del_with_mode(mut store.streams[sid], id, mode)
-                if rc == 1 {
-                    if wrap_tx && !tx_opened { aof_tx_begin(mut aof); tx_opened = true }
+                if stream_del_id(mut store.streams[sid], id) {
                     aof_xdel(mut aof, key, id)
                     mutated = true
+                    number(mut out, 1)
+                } else {
+                    number(mut out, if is_ackdel { 1 } else { -1 })
                 }
-                adjust_used_bytes(mut store, old_cost, store.streams[sid].byte_cost)
-                number(mut out, rc)
             }
-            if mutated { note_key_mutated(mut store, key) }
+            if mutated {
+                stream_recompute_cost(mut store.streams[sid])
+                adjust_used_bytes(mut store, old_cost, store.streams[sid].byte_cost)
+                note_key_mutated(mut store, key)
+            }
         },
         .Xpending => {
             if count < 3 { return wrong_arity(mut out, "xpending") }
@@ -1909,7 +1894,7 @@ priv fn exec_stream_cmd(
                 min_idle = integer(arg(bytes, spans, pos + 1))?
                 pos += 2
             }
-            if pos + 3 > count { fail SyntaxError {} }
+            if pos + 3 > count || pos + 4 < count { fail SyntaxError {} }
             let .Some((s_id, s_excl)) = sid_parse_range(arg(bytes, spans, pos), false) else { fail SyntaxError {} }
             let .Some((e_id, e_excl)) = sid_parse_range(arg(bytes, spans, pos + 1), true) else { fail SyntaxError {} }
             let want_i = integer(arg(bytes, spans, pos + 2))?
@@ -1918,10 +1903,11 @@ priv fn exec_stream_cmd(
             let cname: [u8] = if has_consumer { arg(bytes, spans, pos + 3) } else { "" }
             let items = std.bytes.Bytes.new()
             let got: u64 = 0
-            for pe in g.pel {
+            let start = pel_lower_bound(g.pel, s_id)
+            for i in start..g.pel.len() {
                 if got >= want { break }
-                let cs = sid_cmp(pe.id, s_id)
-                if cs < 0 || (s_excl && cs == 0) { continue }
+                let pe = g.pel[i]
+                if s_excl && sid_cmp(pe.id, s_id) == 0 { continue }
                 let ce = sid_cmp(pe.id, e_id)
                 if ce > 0 || (e_excl && ce == 0) { break }
                 let idle = if now_ms > pe.delivery_ms { now_ms - pe.delivery_ms } else { 0 }
@@ -1949,14 +1935,21 @@ priv fn exec_stream_cmd(
             let gname = arg(bytes, spans, 2)
             let cname = arg(bytes, spans, 3)
             let min_idle = integer(arg(bytes, spans, 4))?
+            let ids: Vec<StreamId> = []
             let id_end: u64 = 5
             while id_end < count {
                 let tok = arg(bytes, spans, id_end)
                 if eq_letters(tok, "idle") || eq_letters(tok, "time") || eq_letters(tok, "retrycount") || eq_letters(tok, "force") || eq_letters(tok, "justid") || eq_letters(tok, "lastid") {
                     break
                 }
+                let .Some(id) = sid_parse(tok) else {
+                    out.push_str("-ERR Invalid stream ID specified as stream command argument\r\n")
+                    return
+                }
+                ids.push(id)
                 id_end += 1
             }
+            if ids.is_empty() { fail SyntaxError {} }
             let set_idle: i64 = -1
             let set_time: i64 = -1
             let has_retry = false
@@ -1979,7 +1972,7 @@ priv fn exec_stream_cmd(
                 } else if eq_letters(opt, "retrycount") {
                     if p + 1 >= count { fail SyntaxError {} }
                     let rv = integer(arg(bytes, spans, p + 1))?
-                    if rv < 0 { fail InvalidInteger {} }
+                    if rv < 0 || rv.to_u64() > std.u32.MAX.to_u64() { fail InvalidInteger {} }
                     has_retry = true
                     retry_cnt = rv.to_u32()
                     p += 2
@@ -2005,74 +1998,50 @@ priv fn exec_stream_cmd(
                 out.push_str("-NOGROUP No such key or consumer group\r\n")
                 return
             }
-            if has_lastid && sid_cmp(lastid_val, store.streams[sid].groups[gi].last_id) > 0 {
+            let changed = has_lastid && sid_cmp(lastid_val, store.streams[sid].groups[gi].last_id) > 0
+            let wrap_tx = !aof.in_tx && aof_enabled(aof)
+            if wrap_tx { aof_tx_begin(mut aof) }
+            defer if wrap_tx { aof_tx_commit(mut aof) }
+            if changed {
                 store.streams[sid].groups[gi].last_id = lastid_val
                 aof_xgroup(mut aof, 1u8, false, key, gname, "", lastid_val, store.streams[sid].groups[gi].entries_read)
             }
+            let cidx = stream_consumer(mut store, mut aof, key, sid, gi, cname, now_ms)
             let old_cost = store.streams[sid].byte_cost
-            let cidx = stream_ensure_consumer(mut store.streams[sid].groups[gi], cname, now_ms)
             let new_del_ms: i64 = if set_time >= 0 {
-                mono_from_abs(now_ms, wall_now_ms, set_time) ?? (now_ms - 1)
+                if set_time > wall_now_ms { now_ms } else { set_time - wall_offset_ms }
             } else if set_idle >= 0 {
                 now_ms - set_idle
             } else {
                 now_ms
             }
-            let wrap_tx = !aof.in_tx && aof_enabled(aof)
-            let tx_opened = false
-            defer if tx_opened { aof_tx_commit(mut aof) }
             let items = std.bytes.Bytes.new()
             let got: u64 = 0
-            let changed = false
-            for i in 5..id_end {
-                let .Some(id) = sid_parse(arg(bytes, spans, i)) else {
-                    out.push_str("-ERR Invalid stream ID specified as stream command argument\r\n")
-                    return
-                }
+            for id in ids {
                 let pe_opt = pel_find(store.streams[sid].groups[gi].pel, id)
                 let claim_ok = false
                 let next_retry: u32 = 1u32
                 if pe_opt is .Some(pi) {
                     let pe = store.streams[sid].groups[gi].pel[pi]
                     if stream_find_entry(store.streams[sid], id) is .None {
-                        // Purge deleted tombstone from PEL rather than claiming a missing entry.
-                        let old_ci = pe.consumer_idx.to_u64()
-                        if old_ci < store.streams[sid].groups[gi].consumers.len() && store.streams[sid].groups[gi].consumers[old_ci].pel_count > 0 {
-                            store.streams[sid].groups[gi].consumers[old_ci].pel_count -= 1
-                        }
-                        pel_remove_at(mut store.streams[sid].groups[gi].pel, pi)
-                        if wrap_tx && !tx_opened {
-                            aof_tx_begin(mut aof)
-                            tx_opened = true
-                        }
+                        pel_remove_at(mut store.streams[sid].groups[gi], pi)
                         aof_xack(mut aof, key, gname, id)
                         changed = true
                     } else {
                         let idle = if now_ms > pe.delivery_ms { now_ms - pe.delivery_ms } else { 0 }
                         if idle >= min_idle {
-                            let old_ci = pe.consumer_idx.to_u64()
-                            if old_ci < store.streams[sid].groups[gi].consumers.len() && store.streams[sid].groups[gi].consumers[old_ci].pel_count > 0 {
-                                store.streams[sid].groups[gi].consumers[old_ci].pel_count -= 1
-                            }
-                            store.streams[sid].groups[gi].consumers[cidx.to_u64()].pel_count += 1
-                            next_retry = if has_retry { retry_cnt } else if justid { pe.delivery_count } else { pe.delivery_count + 1u32 }
-                            store.streams[sid].groups[gi].pel[pi] = PendingEntry { id, consumer_idx: cidx, delivery_ms: new_del_ms, delivery_count: next_retry }
+                            next_retry = if has_retry { retry_cnt } else if justid { pe.delivery_count } else { next_delivery_count(pe.delivery_count) }
+                            pel_replace(mut store.streams[sid].groups[gi], pi, PendingEntry { id, consumer_idx: cidx, delivery_ms: new_del_ms, delivery_count: next_retry })
                             claim_ok = true
                         }
                     }
                 } else if force && stream_find_entry(store.streams[sid], id) is .Some(_) {
                     next_retry = if has_retry { retry_cnt } else { 1u32 }
-                    if pel_upsert(mut store.streams[sid].groups[gi].pel, PendingEntry { id, consumer_idx: cidx, delivery_ms: new_del_ms, delivery_count: next_retry }) {
-                        store.streams[sid].groups[gi].consumers[cidx.to_u64()].pel_count += 1
-                    }
+                    pel_upsert(mut store.streams[sid].groups[gi], PendingEntry { id, consumer_idx: cidx, delivery_ms: new_del_ms, delivery_count: next_retry })
                     claim_ok = true
                 }
                 if claim_ok {
                     changed = true
-                    if wrap_tx && !tx_opened {
-                        aof_tx_begin(mut aof)
-                        tx_opened = true
-                    }
                     aof_xclaim(mut aof, key, gname, cname, id, new_del_ms, next_retry)
                     if justid {
                         bulk(mut items, sid_format(id))
@@ -2105,7 +2074,7 @@ priv fn exec_stream_cmd(
             let gname = arg(bytes, spans, 2)
             let cname = arg(bytes, spans, 3)
             let min_idle = integer(arg(bytes, spans, 4))?
-            let .Some((start_id, _)) = sid_parse_range(arg(bytes, spans, 5), false) else {
+            let .Some((start_id, exclusive)) = sid_parse_range(arg(bytes, spans, 5), false) else {
                 out.push_str("-ERR Invalid stream ID specified as stream command argument\r\n")
                 return
             }
@@ -2117,7 +2086,7 @@ priv fn exec_stream_cmd(
                 if eq_letters(opt, "count") {
                     if p + 1 >= count { fail SyntaxError {} }
                     let v = integer(arg(bytes, spans, p + 1))?
-                    if v < 0 { fail InvalidInteger {} }
+                    if v <= 0 { fail InvalidInteger {} }
                     max_count = v.to_u64()
                     p += 2
                 } else if eq_letters(opt, "justid") {
@@ -2137,8 +2106,8 @@ priv fn exec_stream_cmd(
                 out.push_str("-NOGROUP No such key or consumer group\r\n")
                 return
             }
+            let cidx = stream_consumer(mut store, mut aof, key, sid, gi, cname, now_ms)
             let old_cost = store.streams[sid].byte_cost
-            let cidx = stream_ensure_consumer(mut store.streams[sid].groups[gi], cname, now_ms)
             let wrap_tx = !aof.in_tx && aof_enabled(aof)
             let tx_opened = false
             defer if tx_opened { aof_tx_commit(mut aof) }
@@ -2147,27 +2116,19 @@ priv fn exec_stream_cmd(
             let next_id = sid_zero()
             let deleted_ids: Vec<StreamId> = []
             let pel_len = store.streams[sid].groups[gi].pel.len()
-            let lo: u64 = 0
-            let hi = pel_len
-            while lo < hi {
-                let mid = lo + (hi - lo) / 2
-                if sid_cmp(store.streams[sid].groups[gi].pel[mid].id, start_id) < 0 { lo = mid + 1 } else { hi = mid }
-            }
+            let lo = pel_lower_bound(store.streams[sid].groups[gi].pel, start_id)
+            if exclusive && lo < pel_len && sid_cmp(store.streams[sid].groups[gi].pel[lo].id, start_id) == 0 { lo += 1 }
             let inspected: u64 = 0
-            let max_scan: u64 = 1000
+            let max_scan = if max_count > std.u64.MAX / 10 { std.u64.MAX } else { max_count * 10 }
             for pi in lo..pel_len {
                 let pe = store.streams[sid].groups[gi].pel[pi]
-                if inspected >= max_scan {
+                if inspected >= max_scan || got >= max_count {
                     next_id = pe.id
                     break
                 }
                 inspected += 1
                 let idle = if now_ms > pe.delivery_ms { now_ms - pe.delivery_ms } else { 0 }
                 if idle < min_idle { continue }
-                if got >= max_count {
-                    next_id = pe.id
-                    break
-                }
                 if stream_find_entry(store.streams[sid], pe.id) is .Some((bi, ei)) {
                     let prev_len = items.len()
                     if justid {
@@ -2180,13 +2141,8 @@ priv fn exec_stream_cmd(
                         next_id = pe.id
                         break
                     }
-                    let old_ci = pe.consumer_idx.to_u64()
-                    if old_ci < store.streams[sid].groups[gi].consumers.len() && store.streams[sid].groups[gi].consumers[old_ci].pel_count > 0 {
-                        store.streams[sid].groups[gi].consumers[old_ci].pel_count -= 1
-                    }
-                    store.streams[sid].groups[gi].consumers[cidx.to_u64()].pel_count += 1
-                    let next_cnt = pe.delivery_count + 1u32
-                    store.streams[sid].groups[gi].pel[pi] = PendingEntry { id: pe.id, consumer_idx: cidx, delivery_ms: now_ms, delivery_count: next_cnt }
+                    let next_cnt = if justid { pe.delivery_count } else { next_delivery_count(pe.delivery_count) }
+                    pel_replace(mut store.streams[sid].groups[gi], pi, PendingEntry { id: pe.id, consumer_idx: cidx, delivery_ms: now_ms, delivery_count: next_cnt })
                     if wrap_tx && !tx_opened {
                         aof_tx_begin(mut aof)
                         tx_opened = true
@@ -2198,12 +2154,7 @@ priv fn exec_stream_cmd(
                 }
             }
             for did in deleted_ids {
-                if pel_find(store.streams[sid].groups[gi].pel, did) is .Some(pi) {
-                    let old_ci = store.streams[sid].groups[gi].pel[pi].consumer_idx.to_u64()
-                    if old_ci < store.streams[sid].groups[gi].consumers.len() && store.streams[sid].groups[gi].consumers[old_ci].pel_count > 0 {
-                        store.streams[sid].groups[gi].consumers[old_ci].pel_count -= 1
-                    }
-                    pel_remove_at(mut store.streams[sid].groups[gi].pel, pi)
+                if stream_ack(mut store.streams[sid].groups[gi], did) {
                     if wrap_tx && !tx_opened {
                         aof_tx_begin(mut aof)
                         tx_opened = true
@@ -2231,6 +2182,3 @@ priv fn exec_stream_cmd(
         _ => out.push_str("-ERR unknown command\r\n"),
     }
 }
-
-@inline
-priv fn key_or(k: [u8]) -> [u8] from { k } { k }
