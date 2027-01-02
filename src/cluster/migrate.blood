@@ -385,20 +385,20 @@ test "MIGRATE validation, NOKEY, COPY/REPLACE/AUTH2 queueing, and delete-only-af
 
         // Bad port rejected.
         b.clear(); sp.clear(); out.clear()
-        for p in ["MIGRATE", "127.0.0.1", "70000", "mk", "0", "1000"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["MIGRATE", "127.0.0.1", "70000", "mk", "0", "1000"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 1000, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()?.starts_with("-ERR")
 
         // Missing key returns +NOKEY.
         b.clear(); sp.clear(); out.clear()
-        for p in ["MIGRATE", "127.0.0.1", "6399", "missing", "0", "1000"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["MIGRATE", "127.0.0.1", "6399", "missing", "0", "1000"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 1000, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()? == "+NOKEY\r\n"
 
         // Existing key with COPY, REPLACE, AUTH2 queues pending migrate without deleting source.
         set(mut store, "mk", "mv", NO_EXPIRY, 10)
         b.clear(); sp.clear(); out.clear()
-        for p in ["MIGRATE", "127.0.0.1", "6399", "mk", "2", "5000", "COPY", "REPLACE", "AUTH2", "u", "pw"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["MIGRATE", "127.0.0.1", "6399", "mk", "2", "5000", "COPY", "REPLACE", "AUTH2", "u", "pw"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 1000, ServerStats {}, mut ctrl, mut out)
         assert s.blocked && ctrl.migrate.pending.len() == 1
         assert lookup(mut store, "mk", 10) is .Some(_)

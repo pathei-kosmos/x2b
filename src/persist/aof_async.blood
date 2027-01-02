@@ -359,7 +359,7 @@ priv fn rdb_stream_tick(
     }
 }
 
-fn async_aof_poll(mut bg: AsyncAof, mut aof: Aof, mut ctrl: ServerControl, now_ms: i64) needs { std.sys.Fs } fails { AofError } {
+fn async_aof_poll(mut bg: AsyncAof, mut aof: Aof, mut store: Store, mut ctrl: ServerControl, now_ms: i64) needs { std.sys.Fs } fails { AofError } {
     while true {
         match std.sync.Channel.try_recv(bg.rx) {
             .Ok(res) => {
@@ -391,13 +391,20 @@ fn async_aof_poll(mut bg: AsyncAof, mut aof: Aof, mut ctrl: ServerControl, now_m
                             aof.rewrite_buf.clear()
                             aof.rewriting = false
                             aof.bg_compact_inflight = false
-                            aof.compact_stream.active = false
+                            if aof.compact_stream.active {
+                                aof.compact_stream.active = false
+                                bg_reset_scans(mut store, mut ctrl.extra_dbs)
+                            }
                             aof.compact_retry_at_ms = now_ms + 5000
                         }
                     },
                     .RdbDone { ok, message: _, saved_at_sec } => {
                         ctrl.bgsave_inflight = false
                         ctrl.last_bgsave_ok = ok
+                        if bg.rdb_stream.active {
+                            bg.rdb_stream.active = false
+                            bg_reset_scans(mut store, mut ctrl.extra_dbs)
+                        }
                         if ok {
                             ctrl.last_save_sec = saved_at_sec
                             if ctrl.dirty_changes > ctrl.bgsave_start_dirty {
@@ -455,7 +462,7 @@ fn async_aof_tick(
     now_ms: i64,
     wall_offset_ms: i64,
 ) needs { std.sys.Fs } fails { AofError } {
-    async_aof_poll(mut bg, mut aof, mut ctrl, now_ms)?
+    async_aof_poll(mut bg, mut aof, mut store, mut ctrl, now_ms)?
     let now_sec = (now_ms + wall_offset_ms) / 1000
     if ctrl.rdb_save_pending {
         ctrl.rdb_save_pending = false
@@ -578,14 +585,20 @@ test "async_aof_poll keeps aof.dirty true when write_seq advances during in-flig
                 let bg = AsyncAof { tx: move job_tx, rx: move res_ch, worker: move t }
                 defer async_aof_stop(move bg, mut aof)
                 let ctrl_t = ServerControl {}
-                async_aof_poll(mut bg, mut aof, mut ctrl_t, 100)?
+                async_aof_poll(mut bg, mut aof, mut store, mut ctrl_t, 100)?
                 assert aof.sync_seq == 1
                 assert !aof.bg_sync_inflight
                 assert aof.dirty
                 let _ = std.sync.Sink.send(res_tx, .SyncDone { ok: true, message: "", seq: 2 })
-                async_aof_poll(mut bg, mut aof, mut ctrl_t, 200)?
+                async_aof_poll(mut bg, mut aof, mut store, mut ctrl_t, 200)?
                 assert aof.sync_seq == 2
                 assert !aof.dirty
+                store.scan_active = true
+                aof.compact_stream.active = true
+                let _ = std.sync.Sink.send(res_tx, .CompactErr { message: "disk full", gen: aof.gen })
+                async_aof_poll(mut bg, mut aof, mut store, mut ctrl_t, 300)?
+                assert !aof.compact_stream.active
+                assert !store.scan_active
             },
             .Err(_) => {
                 std.sync.Sink.release(move job_tx)

@@ -95,6 +95,7 @@ priv fn cold_command(
                 }
                 if wrap_tx { aof_tx_commit(mut aof) }
             }
+            let _ = record_peak_allocated(mut ctrl, store)
             flush_store(mut store, is_async, mut ctrl.lazy_free)
             if cmd is .FlushAll {
                 for i in 0..ctrl.extra_dbs.len() {
@@ -132,10 +133,16 @@ priv fn cold_command(
                 }
             }
             let total_used = total_used_bytes(store, ctrl.extra_dbs)
+            let total_alloc: u64 = 0
+            let rss: u64 = 0
+            if all || eq_letters(sec, "memory") {
+                total_alloc = record_peak_allocated(mut ctrl, store)
+                rss = std.perf.rss_bytes() ?? 0
+            }
             let rdb_in_prog: u64 = if ctrl.bgsave_inflight { 1 } else { 0 }
             let aof_status = if aof.aof_write_err { "err" } else { "ok" }
             if all {
-                info.push_str("# Server\r\nredis_version:0.10.0\r\nx2b_version:0.10.0\r\nuptime_in_seconds:${stats.uptime_s}\r\n\r\n# Clients\r\nconnected_clients:${stats.clients}\r\n\r\n# Memory\r\nused_memory:${total_used}\r\nused_memory_allocated:${store_allocated_bytes(store)}\r\nmaxmemory:${store.max_memory}\r\nmaxmemory_policy:${eviction_policy_name(store.eviction)}\r\nevicted_keys:${store.evicted_keys}\r\n\r\n# Keyspace\r\n")
+                info.push_str("# Server\r\nredis_version:0.10.0\r\nx2b_version:0.10.0\r\nuptime_in_seconds:${stats.uptime_s}\r\n\r\n# Clients\r\nconnected_clients:${stats.clients}\r\n\r\n# Memory\r\nused_memory:${total_used}\r\nused_memory_allocated:${total_alloc}\r\nused_memory_rss:${rss}\r\nused_memory_peak:${ctrl.peak_allocated}\r\nmaxmemory:${store.max_memory}\r\nmaxmemory_policy:${eviction_policy_name(store.eviction)}\r\nevicted_keys:${store.evicted_keys}\r\n\r\n# Keyspace\r\n")
                 info.push_bytes(ks)
                 info.push_str("\r\n# Persistence\r\naof_enabled:${aof_flag}\r\naof_current_size:${aof.file_bytes}\r\naof_pending_bytes:${journal_pending_bytes(aof.journal)}\r\naof_last_write_status:${aof_status}\r\nrdb_bgsave_in_progress:${rdb_in_prog}\r\nrdb_last_save_time:${ctrl.last_save_sec}\r\nrdb_changes_since_last_save:${ctrl.dirty_changes}\r\n\r\n")
                 repl_format_info(ctrl.repl, mut info)
@@ -150,7 +157,7 @@ priv fn cold_command(
             } else if eq_letters(sec, "clients") {
                 info.push_str("# Clients\r\nconnected_clients:${stats.clients}\r\n")
             } else if eq_letters(sec, "memory") {
-                info.push_str("# Memory\r\nused_memory:${total_used}\r\nused_memory_allocated:${store_allocated_bytes(store)}\r\nmaxmemory:${store.max_memory}\r\nmaxmemory_policy:${eviction_policy_name(store.eviction)}\r\nevicted_keys:${store.evicted_keys}\r\n")
+                info.push_str("# Memory\r\nused_memory:${total_used}\r\nused_memory_allocated:${total_alloc}\r\nused_memory_rss:${rss}\r\nused_memory_peak:${ctrl.peak_allocated}\r\nmaxmemory:${store.max_memory}\r\nmaxmemory_policy:${eviction_policy_name(store.eviction)}\r\nevicted_keys:${store.evicted_keys}\r\n")
             } else if eq_letters(sec, "keyspace") {
                 info.push_str("# Keyspace\r\n")
                 info.push_bytes(ks)

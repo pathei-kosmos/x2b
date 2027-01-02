@@ -22,7 +22,7 @@ priv struct VNode {
     vec_off: u32,
     level: u8,
     deleted: bool,
-    links: Vec<Vec<u32>> = [],
+    upper_links: Vec<Vec<u32>> = [],
 }
 
 struct VSetVal {
@@ -45,8 +45,40 @@ struct VSetVal {
     names: Vec<u8> = [],
     attrs: Vec<u8> = [],
     nodes: Vec<VNode> = [],
+    l0_links: Vec<u32> = [],
+    l0_len: Vec<u16> = [],
     visited_gen: Vec<u32> = [],
+    search_cands: Vec<VCand> = [],
+    search_results: Vec<VCand> = [],
+    insert_nbs: Vec<u32> = [],
     name_to_node: Map<u64, Vec<u32>> = Map.new(),
+}
+
+@inline
+priv fn v_l0_stride(vs: VSetVal) -> u64 {
+    let d = vs.m.to_u64() * 2
+    if d < 2 { 2 } else { d }
+}
+
+@inline
+fn v_node_links(vs: VSetVal, idx: u64, level: u64) -> [u32] from { vs } {
+    if level == 0 {
+        if idx >= vs.l0_len.len() { return vs.l0_links[0..0] }
+        let stride = v_l0_stride(vs)
+        let base = idx * stride
+        let deg = vs.l0_len[idx].to_u64()
+        vs.l0_links[base..base + deg]
+    } else {
+        let ul = level - 1
+        if ul < vs.nodes[idx].upper_links.len() { vs.nodes[idx].upper_links[ul] } else { vs.l0_links[0..0] }
+    }
+}
+
+priv fn v_l0_push_node(mut vs: VSetVal) {
+    let stride = v_l0_stride(vs)
+    vs.l0_links.reserve(stride)
+    for _ in 0..stride { vs.l0_links.push(0u32) }
+    vs.l0_len.push(0u16)
 }
 
 @inline
@@ -73,26 +105,27 @@ priv fn vset_reset(mut vs: VSetVal) {
     vs.names = []
     vs.attrs = []
     vs.nodes = []
+    vs.l0_links = []
+    vs.l0_len = []
     vs.visited_gen = []
+    vs.search_cands = []
+    vs.search_results = []
+    vs.insert_nbs = []
     vs.name_to_node.clear()
 }
 
 priv fn vset_recompute_cost(mut vs: VSetVal) {
-    let cost: u64 = 96 + vs.f32_arena.len() * 4 + vs.q8_arena.len() + vs.q8_scales.len() * 4 + vs.bin_arena.len() + vs.names.len() + vs.attrs.len() + vs.nodes.len() * 48
+    let cost: u64 = 96 + vs.f32_arena.len() * 4 + vs.q8_arena.len() + vs.q8_scales.len() * 4 + vs.bin_arena.len() + vs.names.len() + vs.attrs.len() + vs.nodes.len() * std.mem.size_of<VNode>() + vs.l0_links.len() * 4 + vs.l0_len.len() * 2
     for n in vs.nodes {
-        for lvl in n.links {
-            cost += lvl.len() * 4 + 16
-        }
+        for lvl in n.upper_links { cost += lvl.len() * 4 + 16 }
     }
     vs.byte_cost = cost
 }
 
 fn vset_allocated_bytes(vs: VSetVal) -> u64 {
-    let total: u64 = vs.f32_arena.cap() * 4 + vs.q8_arena.cap() + vs.q8_scales.cap() * 4 + vs.bin_arena.cap() + vs.names.cap() + vs.attrs.cap() + vs.nodes.cap() * 48
+    let total: u64 = vs.f32_arena.cap() * 4 + vs.q8_arena.cap() + vs.q8_scales.cap() * 4 + vs.bin_arena.cap() + vs.names.cap() + vs.attrs.cap() + vs.nodes.cap() * std.mem.size_of<VNode>() + vs.l0_links.cap() * 4 + vs.l0_len.cap() * 2 + vs.visited_gen.cap() * 4 + vs.search_cands.cap() * 8 + vs.search_results.cap() * 8 + vs.insert_nbs.cap() * 4
     for n in vs.nodes {
-        for lvl in n.links {
-            total += lvl.cap() * 4 + 16
-        }
+        for lvl in n.upper_links { total += lvl.cap() * 4 + 16 }
     }
     total
 }
@@ -100,47 +133,26 @@ fn vset_allocated_bytes(vs: VSetVal) -> u64 {
 priv fn vset_clone(src: VSetVal) -> VSetVal {
     let nodes: Vec<VNode> = Vec.with_capacity(src.nodes.len())
     for n in src.nodes {
-        let links: Vec<Vec<u32>> = Vec.with_capacity(n.links.len())
-        for lvl in n.links {
-            links.push(lvl.clone())
-        }
+        let upper_links: Vec<Vec<u32>> = Vec.with_capacity(n.upper_links.len())
+        for lvl in n.upper_links { upper_links.push(lvl.clone()) }
         nodes.push(VNode {
-            name_off: n.name_off,
-            name_len: n.name_len,
-            attr_off: n.attr_off,
-            attr_len: n.attr_len,
-            vec_off: n.vec_off,
-            level: n.level,
-            deleted: n.deleted,
-            links: move links,
+            name_off: n.name_off, name_len: n.name_len, attr_off: n.attr_off, attr_len: n.attr_len,
+            vec_off: n.vec_off, level: n.level, deleted: n.deleted, upper_links: move upper_links,
         })
     }
     let idx_map: Map<u64, Vec<u32>> = Map.new()
     let ks: Vec<u64> = []
     for k in src.name_to_node.keys_view() { ks.push(k) }
     let vs_view = src.name_to_node.values_view()
-    for i in 0..ks.len() {
-        idx_map.insert(ks[i], vs_view[i].clone())
-    }
+    for i in 0..ks.len() { idx_map.insert(ks[i], vs_view[i].clone()) }
     VSetVal {
-        dim: src.dim,
-        quant: src.quant,
-        m: src.m,
-        ef_construction: src.ef_construction,
-        entry_point: src.entry_point,
-        max_level: src.max_level,
-        live_count: src.live_count,
-        attr_count: src.attr_count,
-        rng: src.rng,
-        byte_cost: src.byte_cost,
-        f32_arena: src.f32_arena.clone(),
-        q8_arena: src.q8_arena.clone(),
-        q8_scales: src.q8_scales.clone(),
-        bin_arena: src.bin_arena.clone(),
-        names: src.names.clone(),
-        attrs: src.attrs.clone(),
-        nodes: move nodes,
-        name_to_node: move idx_map,
+        dim: src.dim, quant: src.quant, m: src.m, ef_construction: src.ef_construction,
+        entry_point: src.entry_point, max_level: src.max_level, live_count: src.live_count,
+        attr_count: src.attr_count, attr_dead_bytes: src.attr_dead_bytes, rng: src.rng,
+        byte_cost: src.byte_cost, f32_arena: src.f32_arena.clone(), q8_arena: src.q8_arena.clone(),
+        q8_scales: src.q8_scales.clone(), bin_arena: src.bin_arena.clone(), names: src.names.clone(),
+        attrs: src.attrs.clone(), nodes: move nodes, l0_links: src.l0_links.clone(),
+        l0_len: src.l0_len.clone(), name_to_node: move idx_map,
     }
 }
 
@@ -260,21 +272,39 @@ priv fn v_l2_normalize(mut vec: Vec<f32>) {
     let norm = std.f64.sqrt(sum)
     if norm > 0.0 {
         let inv = (1.0 / norm).to_f32()
-        for i in 0..vec.len() {
+        let inv_v = std.simd.f32x8.splat(inv)
+        let n = vec.len()
+        let i: u64 = 0
+        while i + 8 <= n {
+            let v = std.simd.f32x8.load_slice(vec, i)
+            std.simd.f32x8.store_slice(v * inv_v, mut vec, i)
+            i += 8
+        }
+        while i < n {
             vec[i] = vec[i] * inv
+            i += 1
         }
     }
 }
 
 priv fn v_quantize_q8(vec: [f32]) -> (Vec<i8>, f32) {
-    let max_abs: f32 = 0.0f32
-    for x in vec {
-        let ax = std.f32.abs(x)
+    let n = vec.len()
+    let i: u64 = 0
+    let max_v = std.simd.f32x8.splat(0.0f32)
+    while i + 8 <= n {
+        let v = std.simd.f32x8.abs(std.simd.f32x8.load_slice(vec, i))
+        max_v = std.simd.f32x8.max(max_v, v)
+        i += 8
+    }
+    let max_abs = std.simd.f32x8.reduce_max(max_v)
+    while i < n {
+        let ax = std.f32.abs(vec[i])
         if ax > max_abs { max_abs = ax }
+        i += 1
     }
     let scale: f32 = if max_abs > 0.0f32 { max_abs / 127.0f32 } else { 1.0f32 }
     let inv: f32 = if max_abs > 0.0f32 { 127.0f32 / max_abs } else { 0.0f32 }
-    let out: Vec<i8> = Vec.with_capacity(vec.len())
+    let out: Vec<i8> = Vec.with_capacity(n)
     for x in vec {
         let q = x * inv
         let qi: i32 = if q >= 127.0f32 { 127i32 }
@@ -486,6 +516,33 @@ priv fn v_topk_push(mut heap: Vec<VCand>, cand: VCand, k: u64) {
     }
 }
 
+priv fn v_l0_connect(mut vs: VSetVal, owner: u64, target: u32) {
+    let stride = v_l0_stride(vs)
+    let base = owner * stride
+    let deg = vs.l0_len[owner].to_u64()
+    for i in 0..deg {
+        if vs.l0_links[base + i] == target { return }
+    }
+    if deg < stride {
+        vs.l0_links[base + deg] = target
+        vs.l0_len[owner] = (deg + 1).to_u16()
+        return
+    }
+    let target_sim = v_sim_nodes(vs, owner, target.to_u64())
+    let worst_slot: u64 = 0
+    let worst_sim = v_sim_nodes(vs, owner, vs.l0_links[base].to_u64())
+    for i in 1..stride {
+        let s = v_sim_nodes(vs, owner, vs.l0_links[base + i].to_u64())
+        if s < worst_sim {
+            worst_sim = s
+            worst_slot = i
+        }
+    }
+    if target_sim > worst_sim {
+        vs.l0_links[base + worst_slot] = target
+    }
+}
+
 priv fn v_search_layer(
     mut vs: VSetVal,
     qf: [f32],
@@ -495,7 +552,15 @@ priv fn v_search_layer(
     entry: u32,
     ef: u64,
     level: u64,
-) -> Vec<VCand> {
+) {
+    let cands = std.mem.replace(mut vs.search_cands, [])
+    let results = std.mem.replace(mut vs.search_results, [])
+    defer {
+        vs.search_cands = move cands
+        vs.search_results = move results
+    }
+    cands.clear()
+    results.clear()
     let n_nodes = vs.nodes.len()
     if vs.visited_gen.len() < n_nodes {
         vs.visited_gen.reserve(n_nodes - vs.visited_gen.len())
@@ -510,18 +575,25 @@ priv fn v_search_layer(
     let stamp = vs.gen_stamp
     vs.visited_gen[entry.to_u64()] = stamp
     let e_sim = v_sim_to_node(vs, entry.to_u64(), qf, qq, qs, qb)
-    let cands: Vec<VCand> = []
     v_heap_push(mut cands, VCand { id: entry, sim: e_sim })
-    let results: Vec<VCand> = []
     if !vs.nodes[entry.to_u64()].deleted {
         results.push(VCand { id: entry, sim: e_sim })
     }
     let max_ef = if ef == 0 { 1 } else { ef }
+    let stride = v_l0_stride(vs)
     while !cands.is_empty() {
         let cur = v_heap_pop(mut cands)
         if results.len() >= max_ef && cur.sim < results[results.len() - 1].sim { break }
-        if level >= vs.nodes[cur.id.to_u64()].links.len() { continue }
-        for nb in vs.nodes[cur.id.to_u64()].links[level] {
+        let cur_u = cur.id.to_u64()
+        let base = cur_u * stride
+        let deg: u64 = if level == 0 {
+            if cur_u < vs.l0_len.len() { vs.l0_len[cur_u].to_u64() } else { 0 }
+        } else {
+            let ul = level - 1
+            if ul < vs.nodes[cur_u].upper_links.len() { vs.nodes[cur_u].upper_links[ul].len() } else { 0 }
+        }
+        for ni in 0..deg {
+            let nb = if level == 0 { vs.l0_links[base + ni] } else { vs.nodes[cur_u].upper_links[level - 1][ni] }
             let nbu = nb.to_u64()
             if nbu >= n_nodes || vs.visited_gen[nbu] == stamp { continue }
             vs.visited_gen[nbu] = stamp
@@ -534,7 +606,6 @@ priv fn v_search_layer(
             }
         }
     }
-    results
 }
 
 priv fn v_prune_links(vs: VSetVal, owner: u64, mut links: Vec<u32>, max_deg: u64) {
@@ -593,8 +664,9 @@ priv fn v_rem_elem(mut vs: VSetVal, sip_key: std.crypto.SipKey, name: [u8]) -> b
     if vs.nodes[nu].deleted { return false }
     vs.nodes[nu].deleted = true
     if vs.live_count > 0 { vs.live_count -= 1 }
-    if vs.nodes[nu].attr_len > 0u32 && vs.attr_count > 0 {
-        vs.attr_count -= 1
+    if vs.nodes[nu].attr_len > 0u32 {
+        vs.attr_dead_bytes += vs.nodes[nu].attr_len.to_u64()
+        if vs.attr_count > 0 { vs.attr_count -= 1 }
     }
     v_remove_name_index(mut vs, sip_key, name, nid)
     if vs.entry_point == nid.to_i32() {
@@ -673,8 +745,8 @@ priv fn v_insert_elem(
         qb = move bv
     }
     let level = v_sample_level(mut vs)
-    let links: Vec<Vec<u32>> = []
-    for _ in 0..(level.to_u64() + 1) { links.push([]) }
+    let upper_links: Vec<Vec<u32>> = []
+    for _ in 0..level.to_u64() { upper_links.push([]) }
     let nid = vs.nodes.len().to_u32()
     vs.nodes.push(VNode {
         name_off,
@@ -684,8 +756,9 @@ priv fn v_insert_elem(
         vec_off,
         level,
         deleted: false,
-        links: move links,
+        upper_links: move upper_links,
     })
+    v_l0_push_node(mut vs)
     let kh = hash_key(sip_key, name)
     let idx_opt: Option<u64> = try { .Some(vs.name_to_node.index_of(kh)?) } catch { std.NotFound {} => .None }
     match idx_opt {
@@ -714,14 +787,12 @@ priv fn v_insert_elem(
             let improved = true
             while improved {
                 improved = false
-                if l < vs.nodes[ep.to_u64()].links.len() {
-                    for nb in vs.nodes[ep.to_u64()].links[l] {
-                        let ns = v_sim_to_node(vs, nb.to_u64(), norm_v, qq, qs, qb)
-                        if ns > cur_sim {
-                            cur_sim = ns
-                            ep = nb
-                            improved = true
-                        }
+                for nb in v_node_links(vs, ep.to_u64(), l) {
+                    let ns = v_sim_to_node(vs, nb.to_u64(), norm_v, qq, qs, qb)
+                    if ns > cur_sim {
+                        cur_sim = ns
+                        ep = nb
+                        improved = true
                     }
                 }
             }
@@ -731,24 +802,37 @@ priv fn v_insert_elem(
     let top_connect = if level.to_u64() < ep_lvl { level.to_u64() } else { ep_lvl }
     let m_base = vs.m.to_u64()
     let ef_b = vs.ef_construction.to_u64()
+    let nbs = std.mem.replace(mut vs.insert_nbs, [])
+    defer vs.insert_nbs = move nbs
     let l = top_connect + 1
     while l > 0 {
         l -= 1
         let max_deg = if l == 0 { m_base * 2 } else { m_base }
-        let neighbors = v_search_layer(mut vs, norm_v, qq, qs, qb, ep, ef_b, l)
-        if !neighbors.is_empty() { ep = neighbors[0].id }
-        let take = if neighbors.len() < max_deg { neighbors.len() } else { max_deg }
+        v_search_layer(mut vs, norm_v, qq, qs, qb, ep, ef_b, l)
+        if !vs.search_results.is_empty() { ep = vs.search_results[0].id }
+        let take = if vs.search_results.len() < max_deg { vs.search_results.len() } else { max_deg }
+        nbs.clear()
         for i in 0..take {
-            let nb = neighbors[i].id
-            if nb == nid { continue }
-            vs.nodes[nid.to_u64()].links[l].push(nb)
-            let dup = for ex in vs.nodes[nb.to_u64()].links[l] { if ex == nid { break true } } else { false }
-            if !dup {
-                vs.nodes[nb.to_u64()].links[l].push(nid)
-                if vs.nodes[nb.to_u64()].links[l].len() > max_deg {
-                    let nb_links = vs.nodes[nb.to_u64()].links[l].clone()
-                    v_prune_links(vs, nb.to_u64(), mut nb_links, max_deg)
-                    vs.nodes[nb.to_u64()].links[l] = move nb_links
+            let nb = vs.search_results[i].id
+            if nb != nid { nbs.push(nb) }
+        }
+        if l == 0 {
+            for nb in nbs {
+                v_l0_connect(mut vs, nid.to_u64(), nb)
+                v_l0_connect(mut vs, nb.to_u64(), nid)
+            }
+        } else {
+            let ul = l - 1
+            for nb in nbs {
+                vs.nodes[nid.to_u64()].upper_links[ul].push(nb)
+                let dup = for ex in vs.nodes[nb.to_u64()].upper_links[ul] { if ex == nid { break true } } else { false }
+                if !dup {
+                    vs.nodes[nb.to_u64()].upper_links[ul].push(nid)
+                    if vs.nodes[nb.to_u64()].upper_links[ul].len() > max_deg {
+                        let nb_links = vs.nodes[nb.to_u64()].upper_links[ul].clone()
+                        v_prune_links(vs, nb.to_u64(), mut nb_links, max_deg)
+                        vs.nodes[nb.to_u64()].upper_links[ul] = move nb_links
+                    }
                 }
             }
         }

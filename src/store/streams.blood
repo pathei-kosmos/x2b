@@ -234,13 +234,13 @@ priv fn stream_recompute_cost(mut s: StreamVal) {
 }
 
 fn stream_allocated_bytes(s: StreamVal) -> u64 {
-    let total: u64 = s.blocks.cap() * 96 + s.groups.cap() * 80 + s.idmp.cap() * std.mem.size_of<StreamIdmpEntry>()
+    let total: u64 = s.blocks.cap() * std.mem.size_of<StreamBlock>() + s.groups.cap() * std.mem.size_of<StreamGroup>() + s.idmp.cap() * std.mem.size_of<StreamIdmpEntry>()
     for e in s.idmp { total += e.pid.cap() + e.iid.cap() }
     for blk in s.blocks {
-        total += blk.entries.cap() * 32 + blk.field_dict.cap() + blk.field_offs.cap() * 4 + blk.field_lens.cap() * 4 + blk.payload.cap()
+        total += blk.entries.cap() * std.mem.size_of<StreamEntrySlot>() + blk.field_dict.cap() + blk.field_offs.cap() * 4 + blk.field_lens.cap() * 4 + blk.payload.cap()
     }
     for g in s.groups {
-        total += g.name.cap() + g.pel.cap() * 32 + g.consumers.cap() * 48
+        total += g.name.cap() + g.pel.cap() * std.mem.size_of<PendingEntry>() + g.consumers.cap() * std.mem.size_of<StreamConsumer>()
         for c in g.consumers {
             total += c.name.cap()
         }

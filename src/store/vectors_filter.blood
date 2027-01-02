@@ -438,6 +438,12 @@ priv fn v_append_node_raw(
         vs.bin_arena.push_bytes(v_quantize_bin(vec_f32))
         vo
     }
+    let upper_links: Vec<Vec<u32>> = []
+    if links.len() > 1 {
+        for li in 1..links.len() {
+            upper_links.push(links[li].clone())
+        }
+    }
     vs.nodes.push(VNode {
         name_off,
         name_len: name.len().to_u32(),
@@ -446,8 +452,18 @@ priv fn v_append_node_raw(
         vec_off,
         level,
         deleted: false,
-        links: move links,
+        upper_links: move upper_links,
     })
+    v_l0_push_node(mut vs)
+    if !links.is_empty() {
+        let stride = v_l0_stride(vs)
+        let base = nid.to_u64() * stride
+        let deg = if links[0].len() < stride { links[0].len() } else { stride }
+        for k in 0..deg {
+            vs.l0_links[base + k] = links[0][k]
+        }
+        vs.l0_len[nid.to_u64()] = deg.to_u16()
+    }
     vs.visited_gen.push(0u32)
     vs.live_count += 1
     let kh = hash_key(sip_key, name)

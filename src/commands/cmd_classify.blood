@@ -627,7 +627,7 @@ priv fn queue_tx_command(
     }
     let cmd_bytes: u64 = 0
     for sp in spans {
-        cmd_bytes += sp.end - sp.start
+        cmd_bytes += sp.len()
     }
     if session.tx_cmd_ends.len() >= TX_MAX_CMDS || session.tx_buf.len() + cmd_bytes > limits.tx_bytes {
         session.multi_dirty = true
@@ -636,8 +636,8 @@ priv fn queue_tx_command(
     }
     for sp in spans {
         let start = session.tx_buf.len()
-        session.tx_buf.push_bytes(bytes[sp.start..sp.end])
-        session.tx_spans.push(Span { start, end: session.tx_buf.len() })
+        session.tx_buf.push_bytes(bytes[sp.start.to_u64()..sp.end.to_u64()])
+        session.tx_spans.push(Span.of(start, session.tx_buf.len()))
     }
     session.tx_cmd_ends.push(session.tx_spans.len())
     out.push_str("+QUEUED\r\n")

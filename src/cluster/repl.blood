@@ -130,7 +130,7 @@ priv fn repl_remove_replica(mut r: ReplState, client_id: u64) {
 priv fn repl_encode_resp_frame(bytes: [u8], spans: [Span], mut out: std.bytes.Bytes) {
     out.push_str("*${spans.len()}\r\n")
     for sp in spans {
-        let a = bytes[sp.start..sp.end]
+        let a = bytes[sp.start.to_u64()..sp.end.to_u64()]
         out.push_str("$$${a.len()}\r\n")
         out.push_bytes(a)
         out.push_str("\r\n")

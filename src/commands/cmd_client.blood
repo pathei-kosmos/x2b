@@ -196,7 +196,7 @@ priv fn emit_monitor_push(
     for sp in spans {
         if line.len() >= MONITOR_MAX_LINE - 8 { break }
         line.push_str(" \"")
-        let a = bytes[sp.start..sp.end]
+        let a = bytes[sp.start.to_u64()..sp.end.to_u64()]
         for b in a {
             if line.len() >= MONITOR_MAX_LINE - 4 { break }
             if b == '"' || b == '\\' {
@@ -521,6 +521,7 @@ priv fn exec_client_admin(
         if count != 2 { return wrong_arity(mut out, "client|unpause") }
         ctrl.pause_until_ms = 0
         ctrl.pause_write_only = false
+        ctrl.unpause_pending = true
         out.push_str("+OK\r\n")
     } else if eq_letters(sub, "unblock") {
         if count != 3 && count != 4 { return wrong_arity(mut out, "client|unblock") }

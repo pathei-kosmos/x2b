@@ -12,6 +12,8 @@ priv const EVICT_POOL_SIZE: u64 = 16
 
 priv const EVICT_SAMPLES: u64 = 5
 priv const EVICT_MAX_STEPS: u64 = 64
+priv const EXP_NONE: u32 = std.u32.MAX
+priv const EXP_DENSE_MIN_ENTRIES: u64 = 64
 
 @derive(Copy)
 enum EvictionPolicy {
@@ -213,9 +215,67 @@ fn watch_release_client(mut store: Store) {
     }
 }
 
+priv fn exp_pos_len(store: Store) -> u64 {
+    if store.exp_dense { store.expiring_count } else { store.exp_pos.len() }
+}
+
 @inline
 priv fn exp_pos_get(store: Store, entry_idx: u64) -> Option<u64> {
+    if store.exp_dense {
+        if entry_idx < store.exp_pos_dense.len() {
+            let p = store.exp_pos_dense[entry_idx]
+            if p != EXP_NONE { return .Some(p.to_u64()) }
+        }
+        return .None
+    }
     try { .Some(store.exp_pos.get(entry_idx)?) } catch { std.NotFound {} => .None }
+}
+
+@inline
+priv fn exp_pos_set(mut store: Store, entry_idx: u64, pos: u64) {
+    if store.exp_dense {
+        if entry_idx >= store.exp_pos_dense.len() {
+            let target = if entry_idx + 1 > store.entries.len() { entry_idx + 1 } else { store.entries.len() }
+            store.exp_pos_dense.reserve(target - store.exp_pos_dense.len())
+            while store.exp_pos_dense.len() < target {
+                store.exp_pos_dense.push(EXP_NONE)
+            }
+        }
+        store.exp_pos_dense[entry_idx] = pos.to_u32()
+    } else {
+        store.exp_pos.insert(entry_idx, pos)
+    }
+}
+
+@inline
+priv fn exp_pos_remove(mut store: Store, entry_idx: u64) -> Option<u64> {
+    if store.exp_dense {
+        if entry_idx < store.exp_pos_dense.len() {
+            let prev = store.exp_pos_dense[entry_idx]
+            if prev != EXP_NONE {
+                store.exp_pos_dense[entry_idx] = EXP_NONE
+                return .Some(prev.to_u64())
+            }
+        }
+        return .None
+    }
+    store.exp_pos.remove(entry_idx)
+}
+
+priv fn exp_maybe_promote_dense(mut store: Store) {
+    if store.exp_dense { return }
+    let n = store.entries.len()
+    if n < EXP_DENSE_MIN_ENTRIES || store.expiring_count * 8 <= n || store.exp_heap.len() >= EXP_NONE.to_u64() {
+        return
+    }
+    let dense: Vec<u32> = Vec.filled(n, EXP_NONE)
+    for i in 0..store.exp_heap.len() {
+        let eidx = store.exp_heap[i].entry_idx
+        dense[eidx] = i.to_u32()
+    }
+    store.exp_pos_dense = move dense
+    store.exp_pos = Map.new()
+    store.exp_dense = true
 }
 
 @inline
@@ -225,8 +285,8 @@ priv fn exp_swap(mut store: Store, a: u64, b: u64) requires a < store.exp_heap.l
     let nb = store.exp_heap[b]
     store.exp_heap[a] = nb
     store.exp_heap[b] = na
-    store.exp_pos.insert(nb.entry_idx, a)
-    store.exp_pos.insert(na.entry_idx, b)
+    exp_pos_set(mut store, nb.entry_idx, a)
+    exp_pos_set(mut store, na.entry_idx, b)
 }
 
 priv fn exp_sift_up(mut store: Store, start: u64) {
@@ -259,13 +319,13 @@ priv fn exp_set_raw(mut store: Store, idx: u64, deadline_ms: i64) {
         if !had { return }
         store.entries[idx].meta = store.entries[idx].meta.with_expiry(false)
         store.expiring_count -= 1
-        let pos_opt: Option<u64> = store.exp_pos.remove(idx)
+        let pos_opt: Option<u64> = exp_pos_remove(mut store, idx)
         let .Some(pos) = pos_opt else { return }
         let last = store.exp_heap.len() - 1
         if pos != last {
             let moved = store.exp_heap[last]
             store.exp_heap[pos] = moved
-            store.exp_pos.insert(moved.entry_idx, pos)
+            exp_pos_set(mut store, moved.entry_idx, pos)
             store.exp_heap.truncate(last)
             exp_sift_up(mut store, pos)
             exp_sift_down(mut store, pos)
@@ -288,19 +348,23 @@ priv fn exp_set_raw(mut store: Store, idx: u64, deadline_ms: i64) {
     }
     let pos = store.exp_heap.len()
     store.exp_heap.push(ExpNode { deadline_ms, entry_idx: idx })
-    store.exp_pos.insert(idx, pos)
+    exp_pos_set(mut store, idx, pos)
     store.entries[idx].meta = store.entries[idx].meta.with_expiry(true)
     store.expiring_count += 1
     exp_sift_up(mut store, pos)
+    exp_maybe_promote_dense(mut store)
 }
 
 @inline
 priv fn exp_on_swap_remove(mut store: Store, moved_from: u64, moved_to: u64) {
-    if !store.entries[moved_to].meta.has_expiry() { return }
-    let pos_opt: Option<u64> = store.exp_pos.remove(moved_from)
-    if pos_opt is .Some(pos) {
-        store.exp_heap[pos].entry_idx = moved_to
-        store.exp_pos.insert(moved_to, pos)
+    if store.entries[moved_to].meta.has_expiry() {
+        if exp_pos_remove(mut store, moved_from) is .Some(pos) {
+            store.exp_heap[pos].entry_idx = moved_to
+            exp_pos_set(mut store, moved_to, pos)
+        }
+    }
+    if store.exp_dense && moved_from < store.exp_pos_dense.len() {
+        store.exp_pos_dense.truncate(moved_from)
     }
 }
 

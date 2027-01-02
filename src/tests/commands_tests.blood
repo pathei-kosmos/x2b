@@ -8,7 +8,7 @@ priv fn run_session_limits(mut store: Store, mut session: Session, now_ms: i64, 
     for item in args {
         let start = buf.len()
         buf.push_bytes(item)
-        spans.push(Span { start, end: buf.len() })
+        spans.push(Span.of(start, buf.len()))
     }
     let out = std.bytes.Bytes.new()
     provide { std.sys.MemFs() } {
@@ -142,7 +142,7 @@ test "SET options, millisecond expiry, batch, and admin commands match RESP2 rul
         for item in args {
             let start = buf.len()
             buf.push_bytes(item)
-            spans.push(Span { start, end: buf.len() })
+            spans.push(Span.of(start, buf.len()))
         }
         let out = std.bytes.Bytes.new()
         let ctrl = ServerControl {}
@@ -298,7 +298,7 @@ priv fn exec_with_aof(mut store: Store, mut aof: Aof, now_ms: i64, wall_offset_m
     for item in args {
         let start = buf.len()
         buf.push_bytes(item)
-        spans.push(Span { start, end: buf.len() })
+        spans.push(Span.of(start, buf.len()))
     }
     let out = std.bytes.Bytes.new()
     let ctrl = ServerControl {}
@@ -727,7 +727,7 @@ test "QUIT, SHUTDOWN, TIME, TYPE, KEYS, RENAME, INCRBYFLOAT, GETRANGE, and SETRA
         let buf = std.bytes.Bytes.new()
         let spans: Vec<Span> = []
         buf.push_str("QUIT")
-        spans.push(Span { start: 0, end: 4 })
+        spans.push(Span.of(0, 4))
         provide { std.sys.MemFs() } {
             let aof = aof_disabled()
             let pubsub = PubSub {}
@@ -743,7 +743,7 @@ test "QUIT, SHUTDOWN, TIME, TYPE, KEYS, RENAME, INCRBYFLOAT, GETRANGE, and SETRA
     let shut_ctrl = ServerControl {}
     let shut_out = std.bytes.Bytes.new()
     let shut_buf = std.bytes.Bytes.new()
-    let shut_spans: Vec<Span> = [Span { start: 0, end: 8 }, Span { start: 8, end: 14 }]
+    let shut_spans: Vec<Span> = [Span.of(0, 8), Span.of(8, 14)]
     shut_buf.push_str("SHUTDOWNNOSAVE")
     provide { std.sys.MemFs() } {
         let aof = aof_disabled()
@@ -761,7 +761,7 @@ test "QUIT, SHUTDOWN, TIME, TYPE, KEYS, RENAME, INCRBYFLOAT, GETRANGE, and SETRA
         let aof = aof_disabled()
         let pubsub = PubSub {}
         defer aof_close(move aof)
-        execute(mut store, mut time_s, mut aof, mut pubsub, time_buf, [Span { start: 0, end: 4 }], 0, 0, ServerStats { wall_us: 1700000000123456 }, mut ctrl, mut time_out)
+        execute(mut store, mut time_s, mut aof, mut pubsub, time_buf, [Span.of(0, 4)], 0, 0, ServerStats { wall_us: 1700000000123456 }, mut ctrl, mut time_out)
     }
     assert time_out.to_str()? == "*2\r\n$10\r\n1700000000\r\n$6\r\n123456\r\n"
 

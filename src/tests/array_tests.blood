@@ -15,7 +15,7 @@ priv fn arr_exec(
     for a in args {
         let st = b.len()
         b.push_str(a)
-        sp.push(Span { start: st, end: b.len() })
+        sp.push(Span.of(st, b.len()))
     }
     execute(mut store, mut s, mut aof, mut ps, b, sp, now_ms, 1000, ServerStats { wall_us: (now_ms + 1000) * 1000 }, mut ctrl, mut out)
     out.to_str()?.clone()
@@ -286,11 +286,11 @@ test "audit fixes cover arrays, sets, zsets, lists, increx, and restore" {
         let rb = std.bytes.Bytes.new()
         let rsp: Vec<Span> = []
         let rout = std.bytes.Bytes.new()
-        let p0 = rb.len(); rb.push_str("RESTORE"); rsp.push(Span { start: p0, end: rb.len() })
-        let p1 = rb.len(); rb.push_str("dead_k"); rsp.push(Span { start: p1, end: rb.len() })
-        let p2 = rb.len(); rb.push_str("500"); rsp.push(Span { start: p2, end: rb.len() })
-        let p3 = rb.len(); rb.push_bytes(dump_bytes); rsp.push(Span { start: p3, end: rb.len() })
-        let p4 = rb.len(); rb.push_str("ABSTTL"); rsp.push(Span { start: p4, end: rb.len() })
+        let p0 = rb.len(); rb.push_str("RESTORE"); rsp.push(Span.of(p0, rb.len()))
+        let p1 = rb.len(); rb.push_str("dead_k"); rsp.push(Span.of(p1, rb.len()))
+        let p2 = rb.len(); rb.push_str("500"); rsp.push(Span.of(p2, rb.len()))
+        let p3 = rb.len(); rb.push_bytes(dump_bytes); rsp.push(Span.of(p3, rb.len()))
+        let p4 = rb.len(); rb.push_str("ABSTTL"); rsp.push(Span.of(p4, rb.len()))
         execute(mut store, mut s, mut aof, mut ps, rb, rsp, 200, 1000, ServerStats {}, mut ctrl, mut rout)
         assert rout.to_str()? == "+OK\r\n"
         assert store.evicted_keys == prev_ev
@@ -313,7 +313,8 @@ test "HOTKEYS, MEMORY, INFO stats, LATENCY HISTOGRAM, CLIENT controls, MODULE, D
         let out = std.bytes.Bytes.new()
         assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["HOTKEYS", "START", "METRICS", "2", "CPU", "NET", "COUNT", "10"])? == "+OK\r\n"
         inp.push_str("*3\r\n$3\r\nSET\r\n$6\r\nhotkey\r\n$5\r\nvalue\r\n")
-        let _ = reply(mut store, mut s, mut aof, mut ps, mut sp, mut inp, 110, 1000, ServerStats { wall_us: 1110000 }, mut ctrl, mut out)
+        let inp_head: u64 = 0
+        let _ = reply(mut store, mut s, mut aof, mut ps, mut sp, mut inp, mut inp_head, 110, 1000, ServerStats { wall_us: 1110000 }, mut ctrl, mut out)
         assert out.to_str()? == "+OK\r\n"
         let hk = arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 120, ["HOTKEYS", "GET"])?
         assert hk.contains("tracking-active") && hk.contains("by-cpu-time-us") && hk.contains("by-net-bytes") && hk.contains("hotkey")

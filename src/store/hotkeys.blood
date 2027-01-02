@@ -276,7 +276,7 @@ test "HOTKEYS start, record, get, stop, reset" {
     let b = std.bytes.Bytes.new()
     let sp: Vec<Span> = []
     for p in ["HOTKEYS", "START", "METRICS", "2", "CPU", "NET", "COUNT", "10"] {
-        let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() })
+        let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len()))
     }
     exec_hotkeys_cmd(mut h, b, sp, 100, 100000, mut out)?
     assert out.to_str()? == "+OK\r\n" && h.active
@@ -284,16 +284,16 @@ test "HOTKEYS start, record, get, stop, reset" {
     hotkeys_record(mut h, "hot", 500, 2000, 111, 111000)
     hotkeys_record(mut h, "hot", 300, 500, 112, 112000)
     b.clear(); sp.clear(); out.clear()
-    for p in ["HOTKEYS", "GET"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+    for p in ["HOTKEYS", "GET"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
     exec_hotkeys_cmd(mut h, b, sp, 120, 120000, mut out)?
     let rep = out.to_str()?
     assert rep.contains("by-cpu-time-us") && rep.contains("by-net-bytes") && rep.contains("hot") && rep.contains(":800\r\n") && rep.contains(":2500\r\n")
     b.clear(); sp.clear(); out.clear()
-    for p in ["HOTKEYS", "STOP"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+    for p in ["HOTKEYS", "STOP"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
     exec_hotkeys_cmd(mut h, b, sp, 130, 130000, mut out)?
     assert !h.active
     b.clear(); sp.clear(); out.clear()
-    for p in ["HOTKEYS", "RESET"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+    for p in ["HOTKEYS", "RESET"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
     exec_hotkeys_cmd(mut h, b, sp, 140, 140000, mut out)?
     assert h.entries.is_empty() && h.start_us == 0
 }

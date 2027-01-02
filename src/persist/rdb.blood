@@ -540,11 +540,9 @@ priv fn rdb_write_value(mut buf: std.bytes.Bytes, store: Store, idx: u64, mono_n
                 buf.push_bytes(raw)
                 for l in 0..(lv.to_u64() + 1) {
                     let nbs: Vec<u32> = []
-                    if l < vs.nodes[ni].links.len() {
-                        for nb in vs.nodes[ni].links[l] {
-                            let rnb = if nb.to_u64() < remap.len() { remap[nb.to_u64()] } else { -1 }
-                            if rnb >= 0 { nbs.push(rnb.to_u32()) }
-                        }
+                    for nb in v_node_links(vs, ni, l) {
+                        let rnb = if nb.to_u64() < remap.len() { remap[nb.to_u64()] } else { -1 }
+                        if rnb >= 0 { nbs.push(rnb.to_u32()) }
                     }
                     rdb_write_len(mut buf, nbs.len())
                     for rnb in nbs { buf.push_u32_le(rnb) }

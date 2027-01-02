@@ -14,7 +14,7 @@ priv fn run_feature_cmd(
     for item in args {
         let start = buf.len()
         buf.push_bytes(item)
-        spans.push(Span { start, end: buf.len() })
+        spans.push(Span.of(start, buf.len()))
     }
     let out = std.bytes.Bytes.new()
     execute(mut store, mut session, mut aof, mut pubsub, buf, spans, now_ms, 0, ServerStats {}, mut ctrl, mut out)
@@ -498,28 +498,28 @@ test "aof_write_err pauses writes with MISCONF while allowing reads and recovers
         let b = std.bytes.Bytes.new()
         let sp: Vec<Span> = []
         let out = std.bytes.Bytes.new()
-        for p in ["SET", "rk", "rv"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["SET", "rk", "rv"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut ps, b, sp, 0, 1000, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()? == "+OK\r\n"
 
         aof.aof_write_err = true
         aof.aof_last_err = "disk full"
         b.clear(); sp.clear(); out.clear()
-        for p in ["SET", "rk2", "rv2"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["SET", "rk2", "rv2"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut ps, b, sp, 0, 1000, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()?.starts_with("-MISCONF")
         b.clear(); sp.clear(); out.clear()
-        for p in ["GET", "rk"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["GET", "rk"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut ps, b, sp, 0, 1000, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()? == "$2\r\nrv\r\n"
         b.clear(); sp.clear(); out.clear()
-        for p in ["INFO", "persistence"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["INFO", "persistence"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut ps, b, sp, 0, 1000, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()?.contains("aof_last_write_status:err")
 
         aof.aof_write_err = false
         b.clear(); sp.clear(); out.clear()
-        for p in ["SET", "rk2", "rv2"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["SET", "rk2", "rv2"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut ps, b, sp, 0, 1000, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()? == "+OK\r\n"
     }
@@ -553,7 +553,7 @@ test "Config file parsing, CLI override, CONFIG REWRITE, and ACL SAVE/LOAD/LOG/D
         let sp: Vec<Span> = []
         let out = std.bytes.Bytes.new()
 
-        for p in ["CONFIG", "REWRITE"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["CONFIG", "REWRITE"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut ps, b, sp, 0, 1000, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()? == "+OK\r\n"
         apply_deferred_ops(mut ctrl, mut store, mut aof, 0, 1000)
@@ -563,42 +563,42 @@ test "Config file parsing, CLI override, CONFIG REWRITE, and ACL SAVE/LOAD/LOG/D
         assert cfg2.max_memory == 4096 && cfg2.acl_file == "users.acl"
 
         b.clear(); sp.clear(); out.clear()
-        for p in ["ACL", "SETUSER", "alice", "on", ">secret", "~app:*", "+@read", "-@write"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["ACL", "SETUSER", "alice", "on", ">secret", "~app:*", "+@read", "-@write"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut ps, b, sp, 0, 1000, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()? == "+OK\r\n"
         b.clear(); sp.clear(); out.clear()
-        for p in ["ACL", "DRYRUN", "alice", "GET", "app:1"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["ACL", "DRYRUN", "alice", "GET", "app:1"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut ps, b, sp, 0, 1000, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()? == "+OK\r\n"
         b.clear(); sp.clear(); out.clear()
-        for p in ["ACL", "DRYRUN", "alice", "SET", "app:1", "v"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["ACL", "DRYRUN", "alice", "SET", "app:1", "v"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut ps, b, sp, 0, 1000, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()?.contains("no permissions")
         assert ctrl.acl.log.is_empty()
 
         let alice_s = Session { user: ['a', 'l', 'i', 'c', 'e'] }
         b.clear(); sp.clear(); out.clear()
-        for p in ["ACL", "DRYRUN", "alice", "GET", "other:1"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["ACL", "DRYRUN", "alice", "GET", "other:1"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut ps, b, sp, 0, 1000, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()?.contains("keys")
         b.clear(); sp.clear(); out.clear()
-        for p in ["SET", "app:1", "v"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["SET", "app:1", "v"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut alice_s, mut aof, mut ps, b, sp, 0, 1000, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()?.starts_with("-NOPERM")
         b.clear(); sp.clear(); out.clear()
-        for p in ["ACL", "LOG", "1"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["ACL", "LOG", "1"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut ps, b, sp, 0, 1000, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()?.contains("alice") && !out.to_str()?.contains("secret")
 
         b.clear(); sp.clear(); out.clear()
-        for p in ["ACL", "SAVE"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["ACL", "SAVE"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut ps, b, sp, 0, 1000, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()? == "+OK\r\n"
         apply_deferred_ops(mut ctrl, mut store, mut aof, 0, 1000)
         ctrl.acl.users.clear()
         acl_ensure_default(mut ctrl.acl)
         b.clear(); sp.clear(); out.clear()
-        for p in ["ACL", "LOAD"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["ACL", "LOAD"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut ps, b, sp, 0, 1000, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()? == "+OK\r\n"
         apply_deferred_ops(mut ctrl, mut store, mut aof, 0, 1000)

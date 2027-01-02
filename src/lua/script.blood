@@ -428,7 +428,7 @@ priv fn script_handle_redis_host(
             },
             _ => return ([], true, "Lua redis lib command arguments must be strings or integers"),
         }
-        cspans.push(Span { start: st, end: cbuf.len() })
+        cspans.push(Span.of(st, cbuf.len()))
     }
     let sub_cmd = classify(arg(cbuf, cspans, 0))
     if sub_cmd is .Unknown {

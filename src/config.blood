@@ -80,6 +80,8 @@ struct BootOpts {
     cluster_boot: ClusterState = ClusterState {},
     backup_dirname: str = "backups",
     backup_sealed_ttl_s: i64 = 0,
+    banner: bool = false,
+    banner_color: bool = false,
 }
 
 priv fn parse_octal_mode(raw: str) -> Option<u32> {

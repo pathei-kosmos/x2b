@@ -68,6 +68,7 @@ priv struct UringClient {
     gen: u64 = 1,
     session: Session = Session {},
     input: std.bytes.Bytes = std.bytes.Bytes.new(),
+    input_head: u64 = 0,
     output: std.bytes.Bytes = std.bytes.Bytes.new(),
     sent: u64 = 0,
     inflight_bytes: u64 = 0,
@@ -251,6 +252,8 @@ priv fn finish_slot_close(
     slots[idx].gen = (slots[idx].gen + 1) & 0x1fffffffu64
     if slots[idx].gen == 0 { slots[idx].gen = 1 }
     slots[idx].pump_queued = false
+    slots[idx].paused = false
+    slots[idx].input_head = 0
     if slots[idx].input.cap() <= CLOSE_SHRINK_CAP {
         slots[idx].input.clear()
     } else {
@@ -663,6 +666,7 @@ priv fn drain_unblocked_uring(
     mut aof: Aof,
     mut pubsub: PubSub,
     mut spans: Vec<Span>,
+    mut tls_plain_tmp: std.bytes.Bytes,
     mut slots: Vec<UringClient>,
     mut free_slots: Vec<u64>,
     mut id_to_slot: Map<u64, u64>,
@@ -685,12 +689,13 @@ priv fn drain_unblocked_uring(
         if idx >= slots.len() || !slots[idx].is_active() || slots[idx].is_closing() { continue }
         slots[idx].session.blocked = false
         session_refresh_plain(mut slots[idx].session)
-        if slots[idx].input.len() > 0 {
+        if input_avail(slots[idx].input, slots[idx].input_head) > 0 {
             pump_client(
-                mut ring, mut store, mut aof, mut pubsub, mut spans,
+                mut ring, mut store, mut aof, mut pubsub, mut spans, mut tls_plain_tmp,
                 mut slots, mut free_slots, mut id_to_slot, mut tls_slots, mut tls_free, mut send_queue, mut rearm_queue,
                 idx, now, wall_offset_ms, stats, mut ctrl, mut active_clients, mut tls_active,
             )
+            uring_post_pump_rearm(mut ring, mut slots, mut rearm_queue, idx, ctrl.limits)
         }
     }
 }
@@ -752,12 +757,33 @@ priv fn flush_rearm_queue(
     rearm_queue.truncate(keep)
 }
 
+priv fn uring_post_pump_rearm(
+    mut ring: std.sys.Uring,
+    mut slots: Vec<UringClient>,
+    mut rearm_queue: Vec<u64>,
+    pidx: u64,
+    limits: Limits,
+) needs { std.os.Libc } requires pidx < slots.len() {
+    if !slots[pidx].is_active() || slots[pidx].is_closing() || slots[pidx].is_peer_closed() { return }
+    let active_lim = if slots[pidx].session.authenticated { limits } else { PRE_AUTH_LIMITS }
+    let pause_limit = recv_pause_limit(slots[pidx].is_send_inflight(), active_lim.req_limit)
+    let cur_in = input_avail(slots[pidx].input, slots[pidx].input_head)
+    if cur_in >= pause_limit && slots[pidx].recv is .Armed {
+        if std.sys.Uring.push_cancel_recv(mut ring, ud_pack(UD_KIND_RECV, pidx, slots[pidx].gen), UD_CANCEL) {
+            slots[pidx].recv = .Canceling
+        }
+    } else if slots[pidx].recv is .Idle || (slots[pidx].recv is .Paused && cur_in < pause_limit) {
+        enqueue_rearm(mut slots, mut rearm_queue, pidx)
+    }
+}
+
 priv fn pump_client(
     mut ring: std.sys.Uring,
     mut store: Store,
     mut aof: Aof,
     mut pubsub: PubSub,
     mut spans: Vec<Span>,
+    mut tls_plain_tmp: std.bytes.Bytes,
     mut slots: Vec<UringClient>,
     mut free_slots: Vec<u64>,
     mut id_to_slot: Map<u64, u64>,
@@ -776,7 +802,7 @@ priv fn pump_client(
     if !slots[idx].is_active() || slots[idx].is_closing() { return }
     let lim = if slots[idx].session.authenticated { ctrl.limits } else { PRE_AUTH_LIMITS }
     if !slots[idx].is_send_inflight() && (slots[idx].output.len() == 0 || slots[idx].output.len() + lim.bulk_limit + 64 <= lim.reply_limit) {
-        if slots[idx].next is .Resume || slots[idx].input.len() > 0 {
+        if slots[idx].next is .Resume || input_avail(slots[idx].input, slots[idx].input_head) > 0 {
             match slots[idx].tls_idx {
                 .None => {
                     slots[idx].next = reply(
@@ -786,6 +812,7 @@ priv fn pump_client(
                         mut pubsub,
                         mut spans,
                         mut slots[idx].input,
+                        mut slots[idx].input_head,
                         now,
                         wall_offset_ms,
                         stats,
@@ -795,14 +822,15 @@ priv fn pump_client(
                     slots[idx].paused = ctrl.pause_until_ms != 0 && now < ctrl.pause_until_ms && slots[idx].next is .Resume
                 },
                 .Some(tidx) => {
-                    if tls_has_pending_rx(tls_slots, tidx) && slots[idx].input.len() < lim.req_limit {
+                    if tls_has_pending_rx(tls_slots, tidx) && input_avail(slots[idx].input, slots[idx].input_head) < lim.req_limit {
+                        input_compact_if_needed(mut slots[idx].input, mut slots[idx].input_head, lim.req_limit, lim.req_limit)
                         let st = tls_step_rx(mut tls_slots, tidx, mut slots[idx].input, mut slots[idx].output, lim.req_limit)
                         if st is .Error || st is .PeerClosed {
                             slots[idx].next = .Close
                         }
                     }
                     if !(slots[idx].next is .Close) && tls_is_established(tls_slots, tidx) {
-                        let plain_out = std.bytes.Bytes.new()
+                        tls_plain_tmp.clear()
                         slots[idx].next = reply(
                             mut store,
                             mut slots[idx].session,
@@ -810,16 +838,18 @@ priv fn pump_client(
                             mut pubsub,
                             mut spans,
                             mut slots[idx].input,
+                            mut slots[idx].input_head,
                             now,
                             wall_offset_ms,
                             stats,
                             mut ctrl,
-                            mut plain_out,
+                            mut tls_plain_tmp,
                         )
                         slots[idx].paused = ctrl.pause_until_ms != 0 && now < ctrl.pause_until_ms && slots[idx].next is .Resume
-                        if !tls_seal_plain(mut tls_slots, tidx, mut plain_out, mut slots[idx].output) {
+                        if !tls_seal_plain(mut tls_slots, tidx, mut tls_plain_tmp, mut slots[idx].output) {
                             slots[idx].next = .Close
                         }
+                        if tls_plain_tmp.cap() > SHRINK_CAP { tls_plain_tmp = std.bytes.Bytes.new() }
                     }
                 },
             }
@@ -827,8 +857,9 @@ priv fn pump_client(
         if slots[idx].is_peer_closed() && slots[idx].next is .Read {
             slots[idx].next = .Close
         }
-        if slots[idx].input.is_empty() && slots[idx].input.cap() > SHRINK_CAP {
+        if input_avail(slots[idx].input, slots[idx].input_head) == 0 && slots[idx].input.cap() > SHRINK_CAP {
             slots[idx].input = std.bytes.Bytes.new()
+            slots[idx].input_head = 0
         }
         if slots[idx].output.len() > 0 {
             enqueue_send(mut slots, mut send_queue, idx)
@@ -837,12 +868,12 @@ priv fn pump_client(
             return
         }
     }
-    if slots[idx].input.len() >= lim.req_limit && slots[idx].output.len() == 0 && !slots[idx].is_send_inflight() {
+    if input_avail(slots[idx].input, slots[idx].input_head) >= lim.req_limit && slots[idx].output.len() == 0 && !slots[idx].is_send_inflight() {
         begin_slot_close(mut ring, mut store, mut pubsub, mut ctrl, mut slots, mut free_slots, mut id_to_slot, mut tls_slots, mut tls_free, idx, mut active_clients, mut tls_active)
         return
     }
     let pause_limit = recv_pause_limit(slots[idx].is_send_inflight(), lim.req_limit)
-    if slots[idx].recv is .Paused && !slots[idx].is_peer_closed() && slots[idx].input.len() < pause_limit {
+    if slots[idx].recv is .Paused && !slots[idx].is_peer_closed() && input_avail(slots[idx].input, slots[idx].input_head) < pause_limit {
         enqueue_rearm(mut slots, mut rearm_queue, idx)
     }
 }

@@ -53,22 +53,22 @@ priv fn intset_get(s: SetVal, idx: u64) -> i64 {
 priv fn intset_put_at(mut data: Vec<u8>, idx: u64, width: u8, v: i64) {
     let off = idx * width.to_u64()
     if width == 2u8 {
-        vec_put_u16_le(mut data, off, (v.to_u64() & 0xffffu64).to_u16())
+        data.put_u16_le(off, (v.to_u64() & 0xffffu64).to_u16())
     } else if width == 4u8 {
-        vec_put_u32_le(mut data, off, (v.to_u64() & 0xffffffffu64).to_u32())
+        data.put_u32_le(off, (v.to_u64() & 0xffffffffu64).to_u32())
     } else {
-        vec_put_u64_le(mut data, off, v.to_u64())
+        data.put_u64_le(off, v.to_u64())
     }
 }
 
 @inline
 priv fn intset_push_raw(mut data: Vec<u8>, width: u8, v: i64) {
     if width == 2u8 {
-        vec_push_u16_le(mut data, (v.to_u64() & 0xffffu64).to_u16())
+        data.push_u16_le((v.to_u64() & 0xffffu64).to_u16())
     } else if width == 4u8 {
-        vec_push_u32_le(mut data, (v.to_u64() & 0xffffffffu64).to_u32())
+        data.push_u32_le((v.to_u64() & 0xffffffffu64).to_u32())
     } else {
-        vec_push_u64_le(mut data, v.to_u64())
+        data.push_u64_le(v.to_u64())
     }
 }
 
@@ -87,20 +87,14 @@ priv fn intset_insert_at(mut s: SetVal, pos: u64, v: i64) {
     let insert_off = pos * w
     let new_bytes = old_bytes + w
     if w == 2u64 {
-        vec_push_u16_le(mut s.int_data, 0u16)
+        s.int_data.push_u16_le(0u16)
     } else if w == 4u64 {
-        vec_push_u32_le(mut s.int_data, 0u32)
+        s.int_data.push_u32_le(0u32)
     } else {
-        vec_push_u64_le(mut s.int_data, 0u64)
+        s.int_data.push_u64_le(0u64)
     }
-    let j = old_bytes
-    while j >= insert_off + 8 {
-        j -= 8
-        vec_put_u64_le(mut s.int_data, j + w, std.bytes.load_u64_le(s.int_data, j))
-    }
-    while j > insert_off {
-        j -= 1
-        s.int_data[j + w] = s.int_data[j]
+    if old_bytes > insert_off {
+        s.int_data.copy_within(insert_off + w, insert_off, old_bytes - insert_off)
     }
     if new_bytes == s.int_data.len() {
         intset_put_at(mut s.int_data, pos, s.int_width, v)
@@ -112,14 +106,8 @@ priv fn intset_remove_at(mut s: SetVal, pos: u64) {
     let w = s.int_width.to_u64()
     let old_bytes = s.int_len * w
     let rem_off = pos * w
-    let j = rem_off
-    while j + w + 8 <= old_bytes {
-        vec_put_u64_le(mut s.int_data, j, std.bytes.load_u64_le(s.int_data, j + w))
-        j += 8
-    }
-    while j + w < old_bytes {
-        s.int_data[j] = s.int_data[j + w]
-        j += 1
+    if old_bytes > rem_off + w {
+        s.int_data.copy_within(rem_off, rem_off + w, old_bytes - rem_off - w)
     }
     s.int_data.truncate(old_bytes - w)
     s.int_len -= 1
@@ -145,12 +133,12 @@ priv fn set_val_recompute_cost(mut s: SetVal) {
     if s.is_intset {
         s.byte_cost = COLL_OVERHEAD + s.int_data.len()
     } else {
-        s.byte_cost = COLL_OVERHEAD + s.live_bytes + s.members.len() * 12 + s.member_exp.len() * 8
+        s.byte_cost = COLL_OVERHEAD + s.live_bytes + s.members.len() * std.mem.size_of<SetEntry>() + s.member_exp.len() * 8
     }
 }
 
 fn set_val_allocated_bytes(s: SetVal) -> u64 {
-    s.int_data.cap() + s.data.cap() + s.members.cap() * 12 + s.ctrl.cap() + s.slots.cap() * 4 + s.member_exp.cap() * 8
+    s.int_data.cap() + s.data.cap() + s.members.cap() * std.mem.size_of<SetEntry>() + s.ctrl.cap() + s.slots.cap() * 4 + s.member_exp.cap() * 8
 }
 
 fn set_val_len(s: SetVal) -> u64 {

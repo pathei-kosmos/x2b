@@ -92,21 +92,24 @@ test "memory parsing accepts byte counts and binary suffixes" {
     }
 }
 
-test "Entry stays strictly 24 bytes" {
+test "hot types stay within compact byte sizes" {
     assert std.mem.size_of<Entry>() == 24
+    assert std.mem.size_of<EntryMeta>() == 8
+    assert std.mem.size_of<PoolRef>() == 8
+    assert std.mem.size_of<Span>() == 8
 }
 
 test "indexed expiry heap tracks insert, update, persist, remove, swap-remove, next_expiry_ms, and purge_expired" {
     let store = Store {}
     assert next_expiry_ms(store) is .None
-    assert store.exp_heap.is_empty() && store.exp_pos.is_empty()
+    assert store.exp_heap.is_empty() && exp_pos_len(store) == 0
 
     set(mut store, "a", "1", 500, 0)
     set(mut store, "b", "2", 200, 0)
     set(mut store, "c", "3", 800, 0)
     set(mut store, "plain", "0", NO_EXPIRY, 0)
     assert store.expiring_count == 3
-    assert store.exp_heap.len() == 3 && store.exp_pos.len() == 3
+    assert store.exp_heap.len() == 3 && exp_pos_len(store) == 3
     assert (next_expiry_ms(store) ?? -1) == 200
 
     // Updating deadline earlier and later maintains heap order.
@@ -118,7 +121,7 @@ test "indexed expiry heap tracks insert, update, persist, remove, swap-remove, n
     // Swap-remove of a non-expiring key while the last entry has expiry updates exp_pos.
     assert remove_key(mut store, "plain")
     assert store.expiring_count == 3
-    assert store.exp_heap.len() == 3 && store.exp_pos.len() == 3
+    assert store.exp_heap.len() == 3 && exp_pos_len(store) == 3
     assert pttl(mut store, "c", 1) == 899
 
     // Remove the entry at index 0 while the last entry in entries also expires.
@@ -126,7 +129,7 @@ test "indexed expiry heap tracks insert, update, persist, remove, swap-remove, n
     assert (next_expiry_ms(store) ?? -1) == 50
     assert remove_key(mut store, "a")
     assert store.expiring_count == 3
-    assert store.exp_heap.len() == 3 && store.exp_pos.len() == 3
+    assert store.exp_heap.len() == 3 && exp_pos_len(store) == 3
     assert pttl(mut store, "d", 1) == 49
 
     // Preserving TTL across setrange/append/incr/hash promotion keeps META_EXP_BIT intact.
@@ -153,7 +156,7 @@ test "indexed expiry heap tracks insert, update, persist, remove, swap-remove, n
     assert (next_expiry_ms(store) ?? -1) == 900
     assert remove_key(mut store, "c")
     assert store.expiring_count == 0
-    assert store.exp_heap.is_empty() && store.exp_pos.is_empty()
+    assert store.exp_heap.is_empty() && exp_pos_len(store) == 0
     assert next_expiry_ms(store) is .None
 }
 
@@ -416,4 +419,269 @@ test "PoolRef stores and reclaims values at 2 MiB boundary and above" {
     assert store.pool.live_bytes == 0
     assert store.pool.used_bytes == 0
     assert store.used_bytes == 0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_warm_collection_zero_alloc(
+    mut store: Store,
+    mut session: Session,
+    mut aof: Aof,
+    mut pubsub: PubSub,
+    mut spans: Vec<Span>,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let wire = "*2\r\n$3\r\nGET\r\n$1\r\nk\r\n*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$4\r\n5678\r\n*2\r\n$4\r\nINCR\r\n$1\r\nk\r\n*4\r\n$4\r\nHSET\r\n$1\r\nh\r\n$1\r\nf\r\n$4\r\nval2\r\n*3\r\n$5\r\nLPUSH\r\n$1\r\nl\r\n$4\r\nitem\r\n*3\r\n$4\r\nSADD\r\n$1\r\ns\r\n$2\r\nm1\r\n"
+    let at: u64 = 0
+    let ctrl = ServerControl {}
+    let lim = ctrl.limits
+    out.clear()
+    for _ in 0..6 {
+        let ok = try {
+            read_frame(wire, mut at, mut spans, lim)?
+            execute(mut store, mut session, mut aof, mut pubsub, wire, spans, 1, 0, ServerStats {}, mut ctrl, mut out)
+            true
+        } catch {
+            Incomplete {} => false,
+            Invalid {} => false,
+        }
+        if !ok { return false }
+    }
+    at == wire.len()
+}
+
+test "warm GET, SET overwrite, INCR, HSET update, LPUSH, and SADD allocate zero heap bytes" {
+    provide { std.sys.MemFs() } {
+        let store = Store {}
+        let session = Session {}
+        let aof = aof_disabled()
+        let pubsub = PubSub {}
+        defer aof_close(move aof)
+        let spans: Vec<Span> = Vec.with_capacity(64)
+        let out = std.bytes.Bytes.with_capacity(256)
+        set(mut store, "k", "1234", NO_EXPIRY, 0)
+        assert hash_set_field(mut store, "h", "f", "val1", 0)?
+        // Seed with LPUSH past the packed limit so the front block has headroom.
+        for _ in 0..40 {
+            let _ = list_push_one(mut store, "l", "seed", true, 0)?
+        }
+        // Pre-seed set so SADD hits an existing member in a pre-sized set.
+        assert set_add_member(mut store, "s", "m1", 0)?
+        for i in 0..20 {
+            let m = std.bytes.Bytes.new()
+            m.push_str("m:")
+            m.push_u64(i)
+            let _ = set_add_member(mut store, "s", m, 0)?
+        }
+        assert run_warm_collection_zero_alloc(mut store, mut session, mut aof, mut pubsub, mut spans, mut out)
+        assert out.to_str()? == "$4\r\n1234\r\n+OK\r\n:5679\r\n:0\r\n:41\r\n:0\r\n"
+    }
+}
+
+test "input_head defers consumption on short pipelines and compacts after threshold" {
+    provide { std.sys.MemFs(), std.sim.SimClockStore(), std.sim.SimClock } {
+        let store = Store {}
+        let session = Session {}
+        let aof = aof_disabled()
+        let pubsub = PubSub {}
+        defer aof_close(move aof)
+        let spans: Vec<Span> = Vec.with_capacity(64)
+        let ctrl = ServerControl {}
+        let input = std.bytes.Bytes.new()
+        let input_head: u64 = 0
+        let output = std.bytes.Bytes.new()
+
+        // 70 PING frames exceed COMMAND_LIMIT (64) while staying below INPUT_COMPACT_MIN (4096).
+        for _ in 0..70 { input.push_str("*1\r\n$4\r\nPING\r\n") }
+        assert reply(mut store, mut session, mut aof, mut pubsub, mut spans, mut input, mut input_head, 0, 0, ServerStats {}, mut ctrl, mut output) is .Resume
+        assert output.len() == 64 * 7
+        assert input_head == 64 * 14
+        assert input_avail(input, input_head) == 6 * 14
+
+        // Append a fragmented frame, drain the remaining 6 PINGs, then finish the frame.
+        input.push_str("*1\r\n$4\r\nPI")
+        assert reply(mut store, mut session, mut aof, mut pubsub, mut spans, mut input, mut input_head, 0, 0, ServerStats {}, mut ctrl, mut output) is .Read
+        assert output.len() == 70 * 7
+        assert input_avail(input, input_head) == 10
+        assert input_head == 70 * 14
+
+        input.push_str("NG\r\n")
+        assert reply(mut store, mut session, mut aof, mut pubsub, mut spans, mut input, mut input_head, 0, 0, ServerStats {}, mut ctrl, mut output) is .Read
+        assert output.len() == 71 * 7
+        assert input.len() == 0 && input_head == 0
+
+        // Crossing INPUT_COMPACT_MIN with more than half consumed compacts back to head 0.
+        let val64 = std.bytes.Bytes.new()
+        for _ in 0..64 { val64.push_byte('x') }
+        for _ in 0..64 {
+            input.push_str("*3\r\n$3\r\nSET\r\n$2\r\npk\r\n$64\r\n")
+            input.push_bytes(val64)
+            input.push_str("\r\n")
+        }
+        let tail = "*1\r\n$4\r\nPI"
+        input.push_str(tail)
+        output.clear()
+        assert reply(mut store, mut session, mut aof, mut pubsub, mut spans, mut input, mut input_head, 0, 0, ServerStats {}, mut ctrl, mut output) is .Resume
+        assert input_head == 0
+        assert input.len() == tail.len()
+        assert std.bytes.eq(input, tail)
+        assert reply(mut store, mut session, mut aof, mut pubsub, mut spans, mut input, mut input_head, 0, 0, ServerStats {}, mut ctrl, mut output) is .Read
+        assert input_head == 0
+        assert std.bytes.eq(input, tail)
+    }
+}
+
+test "adaptive dense exp_pos, compact_step byte budget, and memory telemetry" {
+    provide { std.sys.MemFs() } {
+        let store = Store {}
+        assert !store.exp_dense
+        for i in 0..80 {
+            let k = "e:$i"
+            set(mut store, k, "v", 1000 + (i * 10).to_i64(), 0)
+        }
+        assert store.exp_dense
+        assert store.exp_pos.is_empty()
+        assert exp_pos_len(store) == 80
+        assert store.exp_pos_dense.len() <= store.entries.len()
+
+        // Add non-expiring tail entries, update expiry, persist, and swap-remove both kinds.
+        set(mut store, "plain0", "p", NO_EXPIRY, 1)
+        set(mut store, "plain1", "p", NO_EXPIRY, 1)
+        set_expiry_at(mut store, "e:10", 500)
+        assert (next_expiry_ms(store) ?? -1) == 500
+        assert persist(mut store, "e:10", 1)
+        assert store.expiring_count == 79
+        assert (next_expiry_ms(store) ?? -1) == 1000
+        assert remove_key(mut store, "plain0")
+        assert store.exp_pos_dense.len() <= store.entries.len()
+        assert remove_key(mut store, "e:0")
+        assert store.exp_pos_dense.len() <= store.entries.len()
+        assert remove_key(mut store, "e:79")
+        assert store.exp_pos_dense.len() <= store.entries.len()
+        assert store.exp_heap.len() == store.expiring_count
+        assert exp_pos_len(store) == store.expiring_count
+        for hi in 0..store.exp_heap.len() {
+            let eidx = store.exp_heap[hi].entry_idx
+            assert (exp_pos_get(store, eidx) ?? std.u64.MAX) == hi
+        }
+
+        // clear resets dense expiry mode and allocated bytes.
+        clear(mut store)
+        assert !store.exp_dense
+        assert store.exp_pos_dense.is_empty()
+        assert store_allocated_bytes(store) == 0
+
+        // INFO memory emits RSS and peak, and MEMORY STATS keeps peak after deletes.
+        let ctrl = ServerControl {}
+        let sess = Session {}
+        let ps = PubSub {}
+        let aof = aof_disabled()
+        defer aof_close(move aof)
+        let big: Vec<u8> = Vec.filled(8192, 'a')
+        for i in 0..16 {
+            set(mut store, "m:$i", big, NO_EXPIRY, 0)
+        }
+        let peak_before = store_allocated_bytes(store)
+        let info_rep = run_feature_cmd(mut store, mut sess, mut ps, mut aof, mut ctrl, 1, ["INFO", "memory"])
+        assert info_rep.contains("used_memory_rss:")
+        assert info_rep.contains("used_memory_peak:")
+        assert ctrl.peak_allocated >= peak_before
+        clear(mut store)
+        let mem_rep = run_feature_cmd(mut store, mut sess, mut ps, mut aof, mut ctrl, 2, ["MEMORY", "STATS"])
+        assert mem_rep.contains("peak.allocated\r\n:${ctrl.peak_allocated}\r\n")
+        assert ctrl.peak_allocated >= peak_before
+
+        // FLUSHDB records peak_allocated even without a prior INFO or MEMORY STATS call.
+        let ctrl2 = ServerControl {}
+        for i in 0..16 {
+            set(mut store, "f:$i", big, NO_EXPIRY, 0)
+        }
+        let flush_peak = store_allocated_bytes(store)
+        let _ = run_feature_cmd(mut store, mut sess, mut ps, mut aof, mut ctrl2, 3, ["FLUSHDB"])
+        assert ctrl2.peak_allocated >= flush_peak
+
+        // Shrinking a large store below 25% shrinks exp_pos_dense and exp_heap capacities.
+        for i in 0..4200 {
+            set(mut store, "s:$i", "v", 10000 + i.to_i64(), 0)
+        }
+        assert store.exp_dense
+        let pos_cap_peak = store.exp_pos_dense.cap()
+        let heap_cap_peak = store.exp_heap.cap()
+        for i in 0..3800 {
+            assert remove_key(mut store, "s:$i")
+        }
+        assert store.exp_dense
+        assert store.exp_pos_dense.cap() < pos_cap_peak
+        assert store.exp_heap.cap() < heap_cap_peak
+        for i in 3800..4200 {
+            assert persist(mut store, "s:$i", 0)
+        }
+        for i in 0..4200 {
+            set(mut store, "t:$i", "v", NO_EXPIRY, 0)
+        }
+        for i in 0..3800 {
+            assert remove_key(mut store, "t:$i")
+        }
+        assert !store.exp_dense
+        assert store.exp_pos_dense.is_empty()
+        assert store.exp_heap.is_empty()
+    }
+
+    // compact_step moves one >64 KiB entry without starving and stops before relocating earlier entries.
+    let cstore = Store {}
+    let filler: Vec<u8> = Vec.filled(200000, 'f')
+    for i in 0..5 {
+        let sk: Vec<u8> = Vec.filled(1024, (65 + i).to_u8())
+        set(mut cstore, sk, filler, NO_EXPIRY, 0)
+    }
+    for i in 0..5 {
+        let sk: Vec<u8> = Vec.filled(1024, (65 + i).to_u8())
+        set(mut cstore, sk, "s", NO_EXPIRY, 1)
+    }
+    let bigk: Vec<u8> = Vec.filled(61440, 'k')
+    let bigv: Vec<u8> = Vec.filled(61440, 'v')
+    set(mut cstore, bigk, "t", NO_EXPIRY, 2)
+    set(mut cstore, "pad5", filler, NO_EXPIRY, 2)
+    set(mut cstore, bigk, bigv, NO_EXPIRY, 3)
+    set(mut cstore, "pad6", filler, NO_EXPIRY, 3)
+    set(mut cstore, "dead_tail", filler, NO_EXPIRY, 4)
+    assert remove_key(mut cstore, "pad5")
+    assert remove_key(mut cstore, "pad6")
+    assert remove_key(mut cstore, "dead_tail")
+    assert cstore.pool.used_bytes > cstore.pool.live_bytes * 2 + CHUNK_SIZE * 4
+    let n_entries = cstore.entries.len()
+    assert n_entries == 6
+    compact_step(mut cstore)
+    assert cstore.compact_cursor == n_entries - 1
+    let .Some(bi) = lookup(mut cstore, bigk, 5) else { assert false; return }
+    assert std.bytes.eq(entry_bytes_val(cstore, bi), bigv)
+}
+
+test "COPY REPLACE protects dst and keeps used_bytes within maxmemory" {
+    provide { std.sys.MemFs() } {
+        let store = Store {}
+        let aof = aof_disabled()
+        defer aof_close(move aof)
+        let ctrl = ServerControl {}
+        let pubsub = PubSub {}
+        let s = Session {}
+        let b = std.bytes.Bytes.new()
+        let sp: Vec<Span> = []
+        let out = std.bytes.Bytes.new()
+        let big: Vec<u8> = Vec.filled(64, 'x')
+        set(mut store, "src", big, NO_EXPIRY, 0)
+        set(mut store, "dst", "y", NO_EXPIRY, 0)
+        set(mut store, "victim", big, NO_EXPIRY, 1)
+        let .Some(si) = lookup(mut store, "src", 2) else { assert false; return }
+        let .Some(_) = lookup(mut store, "dst", 2) else { assert false; return }
+        store.max_memory = entry_bytes_in_store(store, si) * 2 + 16
+        store.eviction = .AllKeysLru
+        for p in ["COPY", "src", "dst", "REPLACE"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
+        execute(mut store, mut s, mut aof, mut pubsub, b, sp, 3, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == ":1\r\n"
+        assert store.used_bytes <= store.max_memory
+        assert lookup(mut store, "src", 3) is .Some(_)
+        let .Some(di2) = lookup(mut store, "dst", 3) else { assert false; return }
+        assert std.bytes.eq(entry_bytes_val(store, di2), big)
+        assert lookup(mut store, "victim", 3) is .None
+    }
 }

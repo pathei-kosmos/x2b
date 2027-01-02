@@ -612,6 +612,8 @@ priv fn exec_array_cmd(
             let arr = store.arrays[aid.to_u64()]
             let matched = std.bytes.Bytes.new()
             let emitted: u64 = 0
+            let re_scratch = RegexScratch {}
+            let re_steps: u64 = 0
             for c in arr.chunks {
                 if emitted >= lim { break }
                 let m = c.mask
@@ -624,7 +626,7 @@ priv fn exec_array_cmd(
                     let len = c.lens[rank].to_u64()
                     let val = c.data[off..off + len]
                     let hit = match re_opt {
-                        .Some(r) => match regex_search(r, val) {
+                        .Some(r) => match regex_search_with(r, val, mut re_scratch, mut re_steps, REGEX_CMD_MAX_STEPS) {
                             .Some(found) => found,
                             .None => {
                                 out.push_str("-ERR regex step limit exceeded\r\n")

@@ -2,8 +2,27 @@ namespace x2b
 
 // SwissTable open-addressing hash table, incremental rehash, and compaction.
 
+priv const COMPACT_MAX_BYTES: u64 = 65536
+
 fn store_allocated_bytes(store: Store) -> u64 {
-    let total = store.entries.cap() * 24 + store.slots.cap() * 4 + store.ctrl.cap() + store.old_slots.cap() * 4 + store.old_ctrl.cap() + store.exp_heap.cap() * 16
+    let exp_pos_bytes: u64 = if store.exp_dense { store.exp_pos_dense.cap() * 4 } else { store.exp_pos.len() * 24 }
+    let total = store.entries.cap() * std.mem.size_of<Entry>()
+        + store.slots.cap() * 4
+        + store.ctrl.cap()
+        + store.old_slots.cap() * 4
+        + store.old_ctrl.cap()
+        + store.exp_heap.cap() * std.mem.size_of<ExpNode>()
+        + exp_pos_bytes
+        + store.pool.chunks.cap() * std.mem.size_of<Chunk>()
+        + store.pool.free_chunks.cap() * 4
+        + store.free_hashes.cap() * 4
+        + store.free_lists.cap() * 4
+        + store.free_sets.cap() * 4
+        + store.free_zsets.cap() * 4
+        + store.free_hlls.cap() * 4
+        + store.free_streams.cap() * 4
+        + store.free_vsets.cap() * 4
+        + store.free_arrays.cap() * 4
     for chunk in store.pool.chunks {
         total += chunk.data.cap()
     }
@@ -143,19 +162,22 @@ priv fn compact_step(mut store: Store) {
     if store.compact_cursor == 0 || store.compact_cursor > store.entries.len() {
         store.compact_cursor = store.entries.len()
     }
+    let moved_bytes: u64 = 0
     for _ in 0..64 {
-        if store.compact_cursor == 0 { break }
+        if store.compact_cursor == 0 || moved_bytes >= COMPACT_MAX_BYTES { break }
         store.compact_cursor -= 1
         let i = store.compact_cursor
         let kref = store.entries[i].key_ref
         if is_sparse_chunk(store.pool, kref) {
             store.entries[i].key_ref = pool_relocate(mut store.pool, mut store.scratch, kref)
+            moved_bytes += kref.len()
         }
         let k = store.entries[i].meta.kind()
         if k is .StrBytes || k is .HashPacked || k is .ListPacked {
             let vref = ref_from_word(store.entries[i].val_word)
             if is_sparse_chunk(store.pool, vref) {
                 store.entries[i].val_word = pool_relocate(mut store.pool, mut store.scratch, vref).raw
+                moved_bytes += vref.len()
             }
         }
     }
@@ -491,8 +513,13 @@ priv fn remove_slot(mut store: Store, idx: u64, slot: u64) {
                 store.scan_revisit.push(idx)
             }
         }
-    } else if store.scan_active {
-        scan_bit_clear(mut store, last)
+    } else {
+        if store.scan_active {
+            scan_bit_clear(mut store, last)
+        }
+        if store.exp_dense && last < store.exp_pos_dense.len() {
+            store.exp_pos_dense.truncate(last)
+        }
     }
     store.entries.truncate(last)
 }
@@ -520,6 +547,27 @@ priv fn maybe_shrink(mut store: Store) {
             new_cap *= 2
         }
         table_rehash(mut store, new_cap)
+        if store.exp_dense {
+            if store.expiring_count == 0 {
+                store.exp_pos_dense = []
+                store.exp_dense = false
+                store.exp_heap = []
+            } else if store.exp_pos_dense.cap() > count * 4 + 256 {
+                let dlen = store.exp_pos_dense.len()
+                let fresh_pos: Vec<u32> = Vec.with_capacity(count * 2)
+                for i in 0..dlen {
+                    fresh_pos.push(store.exp_pos_dense[i])
+                }
+                store.exp_pos_dense = move fresh_pos
+            }
+        }
+        if store.exp_heap.cap() > store.exp_heap.len() * 4 + 256 {
+            let fresh_heap: Vec<ExpNode> = Vec.with_capacity(store.exp_heap.len() * 2)
+            for node in store.exp_heap {
+                fresh_heap.push(node)
+            }
+            store.exp_heap = move fresh_heap
+        }
         store.peak_len = store.entries.len()
         store.compact_cursor = 0
     }
@@ -553,6 +601,8 @@ priv fn detach_data(mut store: Store) -> Store {
     table_clear_old(mut store)
     old.exp_heap = std.mem.replace(mut store.exp_heap, [])
     old.exp_pos = std.mem.replace(mut store.exp_pos, Map.new())
+    old.exp_pos_dense = std.mem.replace(mut store.exp_pos_dense, [])
+    store.exp_dense = false
     old.pool = std.mem.replace(mut store.pool, BytePool {})
     old.hashes = std.mem.replace(mut store.hashes, [])
     old.free_hashes = std.mem.replace(mut store.free_hashes, [])

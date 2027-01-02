@@ -4,29 +4,27 @@ namespace x2b
 
 priv fn zset_tree_remove(mut z: ZSetVal, id: u32, score: f64, member: [u8]) {
     let _ = znode_remove_rec(mut z, z.root, id, score, member)
-    let ru = z.root.to_u64()
-    if !z.nodes[ru].is_leaf && z.nodes[ru].len == 0u32 {
+    if !znode_is_leaf(z.root) && z.internals[znode_idx(z.root)].len == 0u32 {
         let old_root = z.root
-        z.root = z.nodes[ru].children[0].id
-        znode_free(mut z, old_root)
+        z.root = z.internals[znode_idx(old_root)].children[0].id
+        zinternal_free(mut z, old_root)
     }
 }
 
 priv fn zset_tree_update_sep_key(mut z: ZSetVal, old_score: f64, old_id: u32, member: [u8], new_score: f64) {
     let cur = z.root
     while cur != ZNO_NODE {
-        let cu = cur.to_u64()
-        if z.nodes[cu].is_leaf { return }
-        let n = z.nodes[cu].len.to_u64()
-        let lo: u64 = 0
-        let hi = n
+        if znode_is_leaf(cur) { return }
+        let cu = znode_idx(cur)
+        let n = z.internals[cu].len.to_u64()
+        let (lo, hi) = zscores_eq_range(z.internals[cu].scores, n, old_score)
         while lo < hi {
             let mid = lo + (hi - lo) / 2
-            match zcmp_sep(z, z.nodes[cu].scores[mid], z.nodes[cu].ids[mid], old_score, member) {
+            match std.bytes.cmp(zmember_bytes(z, z.internals[cu].ids[mid].to_u64()), member) {
                 .Less => lo = mid + 1,
                 .Equal => {
-                    if z.nodes[cu].ids[mid] == old_id {
-                        z.nodes[cu].scores[mid] = new_score
+                    if z.internals[cu].ids[mid] == old_id {
+                        z.internals[cu].scores[mid] = new_score
                         return
                     }
                     lo = mid + 1
@@ -34,38 +32,38 @@ priv fn zset_tree_update_sep_key(mut z: ZSetVal, old_score: f64, old_id: u32, me
                 .Greater => hi = mid,
             }
         }
-        cur = z.nodes[cu].children[lo].id
+        cur = z.internals[cu].children[lo].id
     }
 }
 
 priv fn zset_tree_replace_id(mut z: ZSetVal, old_id: u32, new_id: u32, score: f64, member: [u8]) {
     let cur = z.root
     while cur != ZNO_NODE {
-        let cu = cur.to_u64()
-        if z.nodes[cu].is_leaf {
+        if znode_is_leaf(cur) {
+            let cu = znode_idx(cur)
             let pos = znode_leaf_bsearch(z, cur, score, member)
-            if pos < z.nodes[cu].len.to_u64() && z.nodes[cu].ids[pos] == old_id {
-                z.nodes[cu].ids[pos] = new_id
+            if pos < z.leaves[cu].len.to_u64() && z.leaves[cu].ids[pos] == old_id {
+                z.leaves[cu].ids[pos] = new_id
             }
             return
         }
-        let n = z.nodes[cu].len.to_u64()
-        let lo: u64 = 0
-        let hi = n
+        let cu = znode_idx(cur)
+        let n = z.internals[cu].len.to_u64()
+        let (lo, hi) = zscores_eq_range(z.internals[cu].scores, n, score)
         while lo < hi {
             let mid = lo + (hi - lo) / 2
-            match zcmp_sep(z, z.nodes[cu].scores[mid], z.nodes[cu].ids[mid], score, member) {
+            match std.bytes.cmp(zmember_bytes(z, z.internals[cu].ids[mid].to_u64()), member) {
                 .Less => lo = mid + 1,
                 .Equal => {
-                    if z.nodes[cu].ids[mid] == old_id {
-                        z.nodes[cu].ids[mid] = new_id
+                    if z.internals[cu].ids[mid] == old_id {
+                        z.internals[cu].ids[mid] = new_id
                     }
                     lo = mid + 1
                 },
                 .Greater => hi = mid,
             }
         }
-        cur = z.nodes[cu].children[lo].id
+        cur = z.internals[cu].children[lo].id
     }
 }
 
@@ -74,7 +72,7 @@ priv fn zset_tree_replace_id(mut z: ZSetVal, old_id: u32, new_id: u32, score: f6
 fn zset_val_first_id(z: ZSetVal) -> Option<u32> {
     if z.members.is_empty() { return .None }
     if zset_val_is_tree(z) {
-        .Some(z.nodes[z.first_leaf.to_u64()].ids[0])
+        .Some(z.leaves[znode_idx(z.first_leaf)].ids[0])
     } else {
         .Some(z.small[0])
     }
@@ -83,8 +81,8 @@ fn zset_val_first_id(z: ZSetVal) -> Option<u32> {
 fn zset_val_last_id(z: ZSetVal) -> Option<u32> {
     if z.members.is_empty() { return .None }
     if zset_val_is_tree(z) {
-        let lu = z.last_leaf.to_u64()
-        .Some(z.nodes[lu].ids[z.nodes[lu].len.to_u64() - 1])
+        let lu = znode_idx(z.last_leaf)
+        .Some(z.leaves[lu].ids[z.leaves[lu].len.to_u64() - 1])
     } else {
         .Some(z.small[z.small.len() - 1])
     }
@@ -116,19 +114,20 @@ fn zset_val_rank(z: ZSetVal, sip_key: std.crypto.SipKey, member: [u8]) -> Option
     let rank: u64 = 0
     let cur = z.root
     while true {
-        let cu = cur.to_u64()
-        if z.nodes[cu].is_leaf {
+        if znode_is_leaf(cur) {
+            let cu = znode_idx(cur)
             let pos = znode_leaf_bsearch(z, cur, score, member)
-            if pos < z.nodes[cu].len.to_u64() && z.nodes[cu].ids[pos] == idx.to_u32() {
+            if pos < z.leaves[cu].len.to_u64() && z.leaves[cu].ids[pos] == idx.to_u32() {
                 return .Some(rank + pos)
             }
             return .None
         }
+        let cu = znode_idx(cur)
         let ci = znode_find_child(z, cur, score, member)
         for k in 0..ci {
-            rank += z.nodes[cu].children[k].count.to_u64()
+            rank += z.internals[cu].children[k].count.to_u64()
         }
-        cur = z.nodes[cu].children[ci].id
+        cur = z.internals[cu].children[ci].id
     }
     .None
 }
@@ -149,31 +148,18 @@ priv fn zset_lower_bound_rank(z: ZSetVal, bound: ScoreBound) -> u64 {
     let rank: u64 = 0
     let cur = z.root
     while true {
-        let cu = cur.to_u64()
-        if z.nodes[cu].is_leaf {
-            let lo: u64 = 0
-            let hi = z.nodes[cu].len.to_u64()
-            while lo < hi {
-                let mid = lo + (hi - lo) / 2
-                let s = z.nodes[cu].scores[mid]
-                let below = if bound.exclusive { s <= bound.val } else { s < bound.val }
-                if below { lo = mid + 1 } else { hi = mid }
-            }
-            return rank + lo
+        if znode_is_leaf(cur) {
+            let cu = znode_idx(cur)
+            let (lo, hi) = zscores_eq_range(z.leaves[cu].scores, z.leaves[cu].len.to_u64(), bound.val)
+            return rank + (if bound.exclusive { hi } else { lo })
         }
-        let n = z.nodes[cu].len.to_u64()
-        let ci: u64 = 0
-        while ci < n {
-            let s = z.nodes[cu].scores[ci]
-            let below = if bound.exclusive { s <= bound.val } else { s < bound.val }
-            if below {
-                rank += z.nodes[cu].children[ci].count.to_u64()
-                ci += 1
-            } else {
-                break
-            }
+        let cu = znode_idx(cur)
+        let (lo, hi) = zscores_eq_range(z.internals[cu].scores, z.internals[cu].len.to_u64(), bound.val)
+        let ci = if bound.exclusive { hi } else { lo }
+        for k in 0..ci {
+            rank += z.internals[cu].children[k].count.to_u64()
         }
-        cur = z.nodes[cu].children[ci].id
+        cur = z.internals[cu].children[ci].id
     }
     rank
 }
@@ -194,31 +180,18 @@ priv fn zset_upper_bound_rank(z: ZSetVal, bound: ScoreBound) -> u64 {
     let rank: u64 = 0
     let cur = z.root
     while true {
-        let cu = cur.to_u64()
-        if z.nodes[cu].is_leaf {
-            let lo: u64 = 0
-            let hi = z.nodes[cu].len.to_u64()
-            while lo < hi {
-                let mid = lo + (hi - lo) / 2
-                let s = z.nodes[cu].scores[mid]
-                let inside = if bound.exclusive { s < bound.val } else { s <= bound.val }
-                if inside { lo = mid + 1 } else { hi = mid }
-            }
-            return rank + lo
+        if znode_is_leaf(cur) {
+            let cu = znode_idx(cur)
+            let (lo, hi) = zscores_eq_range(z.leaves[cu].scores, z.leaves[cu].len.to_u64(), bound.val)
+            return rank + (if bound.exclusive { lo } else { hi })
         }
-        let n = z.nodes[cu].len.to_u64()
-        let ci: u64 = 0
-        while ci < n {
-            let s = z.nodes[cu].scores[ci]
-            let inside = if bound.exclusive { s < bound.val } else { s <= bound.val }
-            if inside {
-                rank += z.nodes[cu].children[ci].count.to_u64()
-                ci += 1
-            } else {
-                break
-            }
+        let cu = znode_idx(cur)
+        let (lo, hi) = zscores_eq_range(z.internals[cu].scores, z.internals[cu].len.to_u64(), bound.val)
+        let ci = if bound.exclusive { lo } else { hi }
+        for k in 0..ci {
+            rank += z.internals[cu].children[k].count.to_u64()
         }
-        cur = z.nodes[cu].children[ci].id
+        cur = z.internals[cu].children[ci].id
     }
     rank
 }
@@ -258,33 +231,33 @@ priv fn zset_try_inplace_score(mut z: ZSetVal, idx: u64, old_score: f64, new_sco
     }
     let cur = z.root
     while true {
-        let cu = cur.to_u64()
-        if z.nodes[cu].is_leaf {
+        if znode_is_leaf(cur) {
+            let cu = znode_idx(cur)
             let pos = znode_leaf_bsearch(z, cur, old_score, member)
-            if pos >= z.nodes[cu].len.to_u64() || z.nodes[cu].ids[pos] != target { return false }
+            if pos >= z.leaves[cu].len.to_u64() || z.leaves[cu].ids[pos] != target { return false }
             let prev_ok = if pos > 0 {
-                match zcmp_sep(z, z.nodes[cu].scores[pos - 1], z.nodes[cu].ids[pos - 1], new_score, member) {
+                match zcmp_sep(z, z.leaves[cu].scores[pos - 1], z.leaves[cu].ids[pos - 1], new_score, member) {
                     .Less => true,
                     .Equal | .Greater => false,
                 }
-            } else if z.nodes[cu].prev != ZNO_NODE {
-                let pu = z.nodes[cu].prev.to_u64()
-                let pl = z.nodes[pu].len.to_u64() - 1
-                match zcmp_sep(z, z.nodes[pu].scores[pl], z.nodes[pu].ids[pl], new_score, member) {
+            } else if z.leaves[cu].prev != ZNO_NODE {
+                let pu = znode_idx(z.leaves[cu].prev)
+                let pl = z.leaves[pu].len.to_u64() - 1
+                match zcmp_sep(z, z.leaves[pu].scores[pl], z.leaves[pu].ids[pl], new_score, member) {
                     .Less => true,
                     .Equal | .Greater => false,
                 }
             } else {
                 true
             }
-            let next_ok = if pos + 1 < z.nodes[cu].len.to_u64() {
-                match zcmp_sep(z, z.nodes[cu].scores[pos + 1], z.nodes[cu].ids[pos + 1], new_score, member) {
+            let next_ok = if pos + 1 < z.leaves[cu].len.to_u64() {
+                match zcmp_sep(z, z.leaves[cu].scores[pos + 1], z.leaves[cu].ids[pos + 1], new_score, member) {
                     .Greater => true,
                     .Less | .Equal => false,
                 }
-            } else if z.nodes[cu].next != ZNO_NODE {
-                let nu = z.nodes[cu].next.to_u64()
-                match zcmp_sep(z, z.nodes[nu].scores[0], z.nodes[nu].ids[0], new_score, member) {
+            } else if z.leaves[cu].next != ZNO_NODE {
+                let nu = znode_idx(z.leaves[cu].next)
+                match zcmp_sep(z, z.leaves[nu].scores[0], z.leaves[nu].ids[0], new_score, member) {
                     .Greater => true,
                     .Less | .Equal => false,
                 }
@@ -293,7 +266,7 @@ priv fn zset_try_inplace_score(mut z: ZSetVal, idx: u64, old_score: f64, new_sco
             }
             if prev_ok && next_ok {
                 z.members[idx].score = new_score
-                z.nodes[cu].scores[pos] = new_score
+                z.leaves[cu].scores[pos] = new_score
                 if pos == 0 {
                     zset_tree_update_sep_key(mut z, old_score, target, member, new_score)
                 }
@@ -301,8 +274,9 @@ priv fn zset_try_inplace_score(mut z: ZSetVal, idx: u64, old_score: f64, new_sco
             }
             return false
         }
+        let cu = znode_idx(cur)
         let ci = znode_find_child(z, cur, old_score, member)
-        cur = z.nodes[cu].children[ci].id
+        cur = z.internals[cu].children[ci].id
     }
     false
 }
@@ -468,18 +442,19 @@ priv fn zset_seek_rank(z: ZSetVal, rank: u64) -> (u32, u64) {
     let rem = rank
     let cur = z.root
     while true {
-        let cu = cur.to_u64()
-        if z.nodes[cu].is_leaf {
+        if znode_is_leaf(cur) {
             return (cur, rem)
         }
+        let cu = znode_idx(cur)
+        let n = z.internals[cu].len.to_u64()
         let ci: u64 = 0
-        while ci + 1 < z.nodes[cu].children.len() {
-            let cnt = z.nodes[cu].children[ci].count.to_u64()
+        while ci < n {
+            let cnt = z.internals[cu].children[ci].count.to_u64()
             if rem < cnt { break }
             rem -= cnt
             ci += 1
         }
-        cur = z.nodes[cu].children[ci].id
+        cur = z.internals[cu].children[ci].id
     }
     (cur, rem)
 }
@@ -515,29 +490,29 @@ fn zset_val_range_by_rank(z: ZSetVal, start: u64, count_out: u64, rev: bool, max
     let taken: u64 = 0
     if !rev {
         while taken < cap && leaf != ZNO_NODE {
-            let lu = leaf.to_u64()
-            let llen = z.nodes[lu].len.to_u64()
+            let lu = znode_idx(leaf)
+            let llen = z.leaves[lu].len.to_u64()
             while taken < cap && j < llen {
-                out_ids.push(z.nodes[lu].ids[j])
+                out_ids.push(z.leaves[lu].ids[j])
                 j += 1
                 taken += 1
             }
-            leaf = z.nodes[lu].next
+            leaf = z.leaves[lu].next
             j = 0
         }
     } else {
         while taken < cap && leaf != ZNO_NODE {
-            let lu = leaf.to_u64()
+            let lu = znode_idx(leaf)
             while taken < cap {
-                out_ids.push(z.nodes[lu].ids[j])
+                out_ids.push(z.leaves[lu].ids[j])
                 taken += 1
                 if j == 0 || taken >= cap { break }
                 j -= 1
             }
             if taken >= cap { break }
-            leaf = z.nodes[lu].prev
+            leaf = z.leaves[lu].prev
             if leaf != ZNO_NODE {
-                j = z.nodes[leaf.to_u64()].len.to_u64() - 1
+                j = z.leaves[znode_idx(leaf)].len.to_u64() - 1
             }
         }
     }
@@ -558,7 +533,9 @@ priv struct LexBound {
 }
 
 priv fn parse_lex_bound(bytes: [u8], sp: Span) -> Option<LexBound> {
-    let s = bytes[sp.start..sp.end]
+    let st = sp.start.to_u64()
+    let en = sp.end.to_u64()
+    let s = bytes[st..en]
     if s.len() == 0 { return .None }
     if s.len() == 1 && s[0] == '-' {
         return .Some(LexBound { kind: 0u8, start: 0, end: 0 })
@@ -567,10 +544,10 @@ priv fn parse_lex_bound(bytes: [u8], sp: Span) -> Option<LexBound> {
         return .Some(LexBound { kind: 1u8, start: 0, end: 0 })
     }
     if s[0] == '[' {
-        return .Some(LexBound { kind: 2u8, start: sp.start + 1, end: sp.end })
+        return .Some(LexBound { kind: 2u8, start: st + 1, end: en })
     }
     if s[0] == '(' {
-        return .Some(LexBound { kind: 3u8, start: sp.start + 1, end: sp.end })
+        return .Some(LexBound { kind: 3u8, start: st + 1, end: en })
     }
     .None
 }
@@ -594,31 +571,32 @@ priv fn zset_lower_bound_lex(z: ZSetVal, bytes: [u8], bound: LexBound) -> u64 {
     let rank: u64 = 0
     let cur = z.root
     while true {
-        let cu = cur.to_u64()
-        if z.nodes[cu].is_leaf {
+        if znode_is_leaf(cur) {
+            let cu = znode_idx(cur)
             let lo: u64 = 0
-            let hi = z.nodes[cu].len.to_u64()
+            let hi = z.leaves[cu].len.to_u64()
             while lo < hi {
                 let mid = lo + (hi - lo) / 2
-                let c = std.bytes.cmp(zmember_bytes(z, z.nodes[cu].ids[mid].to_u64()), target)
+                let c = std.bytes.cmp(zmember_bytes(z, z.leaves[cu].ids[mid].to_u64()), target)
                 let below = match c { .Less => true, .Equal => excl, .Greater => false }
                 if below { lo = mid + 1 } else { hi = mid }
             }
             return rank + lo
         }
-        let n = z.nodes[cu].len.to_u64()
+        let cu = znode_idx(cur)
+        let n = z.internals[cu].len.to_u64()
         let ci: u64 = 0
         while ci < n {
-            let c = std.bytes.cmp(zmember_bytes(z, z.nodes[cu].ids[ci].to_u64()), target)
+            let c = std.bytes.cmp(zmember_bytes(z, z.internals[cu].ids[ci].to_u64()), target)
             let below = match c { .Less => true, .Equal => excl, .Greater => false }
             if below {
-                rank += z.nodes[cu].children[ci].count.to_u64()
+                rank += z.internals[cu].children[ci].count.to_u64()
                 ci += 1
             } else {
                 break
             }
         }
-        cur = z.nodes[cu].children[ci].id
+        cur = z.internals[cu].children[ci].id
     }
     rank
 }
@@ -642,31 +620,32 @@ priv fn zset_upper_bound_lex(z: ZSetVal, bytes: [u8], bound: LexBound) -> u64 {
     let rank: u64 = 0
     let cur = z.root
     while true {
-        let cu = cur.to_u64()
-        if z.nodes[cu].is_leaf {
+        if znode_is_leaf(cur) {
+            let cu = znode_idx(cur)
             let lo: u64 = 0
-            let hi = z.nodes[cu].len.to_u64()
+            let hi = z.leaves[cu].len.to_u64()
             while lo < hi {
                 let mid = lo + (hi - lo) / 2
-                let c = std.bytes.cmp(zmember_bytes(z, z.nodes[cu].ids[mid].to_u64()), target)
+                let c = std.bytes.cmp(zmember_bytes(z, z.leaves[cu].ids[mid].to_u64()), target)
                 let inside = match c { .Less => true, .Equal => !excl, .Greater => false }
                 if inside { lo = mid + 1 } else { hi = mid }
             }
             return rank + lo
         }
-        let n = z.nodes[cu].len.to_u64()
+        let cu = znode_idx(cur)
+        let n = z.internals[cu].len.to_u64()
         let ci: u64 = 0
         while ci < n {
-            let c = std.bytes.cmp(zmember_bytes(z, z.nodes[cu].ids[ci].to_u64()), target)
+            let c = std.bytes.cmp(zmember_bytes(z, z.internals[cu].ids[ci].to_u64()), target)
             let inside = match c { .Less => true, .Equal => !excl, .Greater => false }
             if inside {
-                rank += z.nodes[cu].children[ci].count.to_u64()
+                rank += z.internals[cu].children[ci].count.to_u64()
                 ci += 1
             } else {
                 break
             }
         }
-        cur = z.nodes[cu].children[ci].id
+        cur = z.internals[cu].children[ci].id
     }
     rank
 }

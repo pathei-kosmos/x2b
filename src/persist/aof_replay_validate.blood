@@ -228,11 +228,13 @@ priv fn validate_inner_record(body: [u8]) fails { CorruptLog } {
     } else if tag == TAG_VADD {
         if rec_len < 22 { fail CorruptLog { reason: "malformed AOF record" } }
         let quant = body[1]
+        let m_links = std.bytes.load_u16_le(body, 2)
+        let ef_build = std.bytes.load_u16_le(body, 4)
         let dim = std.bytes.load_u32_le(body, 6).to_u64()
         let kl = std.bytes.load_u32_le(body, 10).to_u64()
         let el = std.bytes.load_u32_le(body, 14).to_u64()
         let al = std.bytes.load_u32_le(body, 18).to_u64()
-        if quant > 2u8 || dim == 0 || dim > VSET_MAX_DIM.to_u64() {
+        if quant > 2u8 || m_links == 0u16 || m_links > 256u16 || ef_build == 0u16 || dim == 0 || dim > VSET_MAX_DIM.to_u64() {
             fail CorruptLog { reason: "malformed AOF record" }
         }
         let rem = rec_len - 22

@@ -461,17 +461,28 @@ priv fn apply_inner_record(body: [u8], mut store: Store, mono_now_ms: i64, wall_
             let vid = store.entries[idx].val_word
             if v_find_node(store.vsets[vid], store.sip_key, elem) is .Some(nid) {
                 let nu = nid.to_u64()
-                let had_attr = store.vsets[vid].nodes[nu].attr_len > 0u32
+                let old_len = store.vsets[vid].nodes[nu].attr_len.to_u64()
+                let had_attr = old_len > 0
                 let old_cost = store.vsets[vid].byte_cost
+                store.vsets[vid].attr_dead_bytes += old_len
                 if attr.is_empty() {
                     store.vsets[vid].nodes[nu].attr_len = 0u32
                     if had_attr && store.vsets[vid].attr_count > 0 { store.vsets[vid].attr_count -= 1 }
                 } else {
+                    if store.vsets[vid].attrs.len() > 2147483647u64 - attr.len() {
+                        v_compact_attrs(mut store.vsets[vid])
+                        if store.vsets[vid].attrs.len() > 2147483647u64 - attr.len() {
+                            fail CorruptLog { reason: "vectorset attr arena overflow in AOF" }
+                        }
+                    }
                     let off = store.vsets[vid].attrs.len().to_u32()
                     store.vsets[vid].attrs.push_bytes(attr)
                     store.vsets[vid].nodes[nu].attr_off = off
                     store.vsets[vid].nodes[nu].attr_len = attr.len().to_u32()
                     if !had_attr { store.vsets[vid].attr_count += 1 }
+                }
+                if store.vsets[vid].attr_dead_bytes > 256 && store.vsets[vid].attr_dead_bytes * 2 >= store.vsets[vid].attrs.len() {
+                    v_compact_attrs(mut store.vsets[vid])
                 }
                 vset_recompute_cost(mut store.vsets[vid])
                 adjust_used_bytes(mut store, old_cost, store.vsets[vid].byte_cost)

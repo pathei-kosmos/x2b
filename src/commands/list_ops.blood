@@ -107,8 +107,8 @@ priv fn list_push_one_with_hash(mut store: Store, key: [u8], h32: u64, elem: [u8
     }
     if elem.len() <= 65535 && 4 + elem.len() <= LIST_PACKED_MAX_BYTES {
         store.scratch.clear()
-        vec_push_u16_le(mut store.scratch, 1u16)
-        vec_push_u16_le(mut store.scratch, elem.len().to_u16())
+        store.scratch.push_u16_le(1u16)
+        store.scratch.push_u16_le(elem.len().to_u16())
         store.scratch.push_bytes(elem)
         let pref = pool_alloc(mut store.pool, store.scratch)
         let _ = insert_raw_entry_with_hash(mut store, key, h32, .ListPacked, pref.raw, pref.len(), NO_EXPIRY, now_ms)

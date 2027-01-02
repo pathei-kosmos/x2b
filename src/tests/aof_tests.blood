@@ -294,7 +294,7 @@ test "AOF replays MSET and multi-key DEL atomically across truncation" {
         for item in mset_args {
             let start = mset_buf.len()
             mset_buf.push_bytes(item)
-            mset_spans.push(Span { start, end: mset_buf.len() })
+            mset_spans.push(Span.of(start, mset_buf.len()))
         }
 
         let s1 = Store {}
@@ -614,5 +614,94 @@ priv layer TxCrashTarget: std.sim.CutSweepTarget needs { std.sys.Fs } {
         let has_a = lookup(mut s, "a", 2) is .Some(_)
         let has_b = lookup(mut s, "b", 2) is .Some(_)
         init_ok && (has_a == has_b)
+    }
+}
+
+test "extended AOF record after a preceding record frames in place" {
+    let buf = std.bytes.Bytes.new()
+    push_header(mut buf)
+    encode_put(mut buf, "prefix", "alpha", NO_EXPIRY)
+    let big_val: Vec<u8> = Vec.filled(4200000, 'q')
+    big_val[0] = 'a'
+    big_val[4199999] = 'z'
+    encode_put(mut buf, "huge", big_val, NO_EXPIRY)
+    let s = Store {}
+    let extra: Vec<Store> = []
+    let funcs: Vec<FuncAofEntry> = []
+    let (off, _) = replay_aof_dbs_full(buf, mut s, mut extra, mut funcs, 0, 1000)?
+    assert off == buf.len()
+    let .Some(p_idx) = lookup(mut s, "prefix", 0) else { assert false; return }
+    assert std.bytes.eq(entry_bytes_val(s, p_idx), "alpha")
+    let .Some(h_idx) = lookup(mut s, "huge", 0) else { assert false; return }
+    assert std.bytes.eq(entry_bytes_val(s, h_idx), big_val)
+}
+
+test "MOVE stream and OOM rollback keep AOF DB and stream metadata intact" {
+    provide { std.sys.MemFs() } {
+        let store = Store {}
+        let aof = { let _ex_db: Vec<Store> = []; aof_open_dbs("move_stream.aof", .Always, 0, mut store, mut _ex_db, 100, 1100)? }
+        defer aof_close(move aof)
+        let ctrl = ServerControl {}
+        let pubsub = PubSub {}
+        let s = Session {}
+        let b = std.bytes.Bytes.new()
+        let sp: Vec<Span> = []
+        let out = std.bytes.Bytes.new()
+
+        b.clear(); sp.clear(); out.clear()
+        for p in ["XADD", "ms", "IDMP", "p1", "i1", "1-0", "f", "v"] { let i0 = b.len(); b.push_str(p); sp.push(Span.of(i0, b.len())) }
+        execute(mut store, mut s, mut aof, mut pubsub, b, sp, 100, 1000, ServerStats {}, mut ctrl, mut out)
+        b.clear(); sp.clear(); out.clear()
+        for p in ["XGROUP", "CREATE", "ms", "g", "0"] { let i0 = b.len(); b.push_str(p); sp.push(Span.of(i0, b.len())) }
+        execute(mut store, mut s, mut aof, mut pubsub, b, sp, 101, 1000, ServerStats {}, mut ctrl, mut out)
+        b.clear(); sp.clear(); out.clear()
+        for p in ["XREADGROUP", "GROUP", "g", "c1", "COUNT", "1", "STREAMS", "ms", ">"] { let i0 = b.len(); b.push_str(p); sp.push(Span.of(i0, b.len())) }
+        execute(mut store, mut s, mut aof, mut pubsub, b, sp, 102, 1000, ServerStats {}, mut ctrl, mut out)
+        b.clear(); sp.clear(); out.clear()
+        for p in ["MOVE", "ms", "1"] { let i0 = b.len(); b.push_str(p); sp.push(Span.of(i0, b.len())) }
+        execute(mut store, mut s, mut aof, mut pubsub, b, sp, 103, 1000, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == ":1\r\n"
+
+        b.clear(); sp.clear(); out.clear()
+        for p in ["XADD", "es", "1-0", "f", "v"] { let i0 = b.len(); b.push_str(p); sp.push(Span.of(i0, b.len())) }
+        execute(mut store, mut s, mut aof, mut pubsub, b, sp, 104, 1000, ServerStats {}, mut ctrl, mut out)
+        b.clear(); sp.clear(); out.clear()
+        for p in ["XDEL", "es", "1-0"] { let i0 = b.len(); b.push_str(p); sp.push(Span.of(i0, b.len())) }
+        execute(mut store, mut s, mut aof, mut pubsub, b, sp, 105, 1000, ServerStats {}, mut ctrl, mut out)
+        b.clear(); sp.clear(); out.clear()
+        for p in ["MOVE", "es", "1"] { let i0 = b.len(); b.push_str(p); sp.push(Span.of(i0, b.len())) }
+        execute(mut store, mut s, mut aof, mut pubsub, b, sp, 106, 1000, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == ":1\r\n"
+
+        // OOM during MOVE restores aof.current_db to session.db.
+        b.clear(); sp.clear(); out.clear()
+        for p in ["SET", "big", "0123456789abcdef0123456789abcdef"] { let i0 = b.len(); b.push_str(p); sp.push(Span.of(i0, b.len())) }
+        execute(mut store, mut s, mut aof, mut pubsub, b, sp, 107, 1000, ServerStats {}, mut ctrl, mut out)
+        ensure_extra_db(mut ctrl, store.sip_key, 0, .NoEviction, 1)
+        ctrl.extra_dbs[0].max_memory = 1
+        ctrl.extra_dbs[0].eviction = .NoEviction
+        b.clear(); sp.clear(); out.clear()
+        for p in ["MOVE", "big", "1"] { let i0 = b.len(); b.push_str(p); sp.push(Span.of(i0, b.len())) }
+        execute(mut store, mut s, mut aof, mut pubsub, b, sp, 108, 1000, ServerStats {}, mut ctrl, mut out)
+        assert aof.current_db == s.db
+        assert out.to_str()?.starts_with("-OOM")
+
+        aof_flush(mut aof, 110)?
+        let rstore = Store {}
+        let rextra: Vec<Store> = []
+        let rfuncs: Vec<FuncAofEntry> = []
+        let raw = std.sys.Fs.read("move_stream.aof")?
+        let _ = replay_aof_dbs_full(raw, mut rstore, mut rextra, mut rfuncs, 200, 1200)?
+        assert lookup(mut rstore, "ms", 200) is .None
+        assert rextra.len() >= 1
+        let .Some(mi) = lookup(mut rextra[0], "ms", 200) else { assert false; return }
+        let msv = rextra[0].streams[rextra[0].entries[mi].val_word]
+        assert msv.idmp.len() == 1
+        assert msv.groups.len() == 1
+        assert msv.groups[0].pel.len() == 1
+        let .Some(ei) = lookup(mut rextra[0], "es", 200) else { assert false; return }
+        let esv = rextra[0].streams[rextra[0].entries[ei].val_word]
+        assert esv.length == 0
+        assert esv.last_id.ms == 1 && esv.last_id.seq == 0
     }
 }

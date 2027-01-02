@@ -3,7 +3,16 @@ namespace x2b
 // Linear-time Thompson NFA regex engine (ReDoS-immune, bounded states and steps).
 const REGEX_MAX_STATES: u64 = 512
 const REGEX_MAX_STEPS: u64 = 200000
+const REGEX_CMD_MAX_STEPS: u64 = 4000000
 const REGEX_MAX_REPEAT: u64 = 64
+
+struct RegexScratch {
+    stack: Vec<u16> = []
+    seen: Vec<u32> = []
+    cur: Vec<u16> = []
+    nxt: Vec<u16> = []
+    gen: u32 = 0u32
+}
 
 @derive(Copy)
 enum ReOp {
@@ -400,13 +409,37 @@ priv fn regex_compile(pat: [u8], nocase: bool) -> Option<CompiledRegex> {
     .Some(r)
 }
 
-priv fn re_add_state(r: CompiledRegex, mut list: Vec<u16>, mut seen: Vec<u32>, gen: u32, sid: u16, pos: u64, input_len: u64, mut stack: Vec<u16>, mut steps: u64) -> bool {
+@inline
+priv fn re_next_gen(mut seen: Vec<u32>, mut gen: u32) -> u32 {
+    if gen == std.u32.MAX {
+        for i in 0..seen.len() { seen[i] = 0u32 }
+        gen = 1u32
+    } else {
+        gen += 1u32
+    }
+    gen
+}
+
+priv fn re_add_state(
+    r: CompiledRegex,
+    mut list: Vec<u16>,
+    mut seen: Vec<u32>,
+    gen: u32,
+    sid: u16,
+    pos: u64,
+    input_len: u64,
+    mut stack: Vec<u16>,
+    mut steps: u64,
+    mut cmd_steps: u64,
+    max_cmd_steps: u64,
+) -> bool {
     stack.clear()
     stack.push(sid)
     while !stack.is_empty() {
         let cur = stack.pop() ?? 0u16
-        if steps >= REGEX_MAX_STEPS { return false }
+        if steps >= REGEX_MAX_STEPS || cmd_steps >= max_cmd_steps { return false }
         steps += 1
+        cmd_steps += 1
         let idx = cur.to_u64()
         if idx >= r.states.len() || seen[idx] == gen { continue }
         seen[idx] = gen
@@ -433,17 +466,38 @@ priv fn re_add_state(r: CompiledRegex, mut list: Vec<u16>, mut seen: Vec<u32>, g
     true
 }
 
-priv fn regex_search(r: CompiledRegex, input: [u8]) -> Option<bool> {
-    let stack: Vec<u16> = []
+priv fn regex_search_with(
+    r: CompiledRegex,
+    input: [u8],
+    mut scratch: RegexScratch,
+    mut cmd_steps: u64,
+    max_cmd_steps: u64,
+) -> Option<bool> {
     let nstates = r.states.len()
-    let seen: Vec<u32> = Vec.filled(nstates, 0u32)
-    let cur: Vec<u16> = []
-    let nxt: Vec<u16> = []
-    let gen: u32 = 1u32
+    let stack = std.mem.replace(mut scratch.stack, [])
+    let seen = std.mem.replace(mut scratch.seen, [])
+    let cur = std.mem.replace(mut scratch.cur, [])
+    let nxt = std.mem.replace(mut scratch.nxt, [])
+    let gen = scratch.gen
+    defer {
+        scratch.stack = move stack
+        scratch.seen = move seen
+        scratch.cur = move cur
+        scratch.nxt = move nxt
+        scratch.gen = gen
+    }
+    if seen.len() < nstates {
+        seen.reserve(nstates - seen.len())
+        while seen.len() < nstates { seen.push(0u32) }
+    }
+    stack.clear()
+    cur.clear()
+    nxt.clear()
     let steps: u64 = 0
     let n = input.len()
+    gen = re_next_gen(mut seen, mut gen)
     for pos in 0..(n + 1) {
-        if !re_add_state(r, mut cur, mut seen, gen, r.start, pos, n, mut stack, mut steps) { return .None }
+        if !re_add_state(r, mut cur, mut seen, gen, r.start, pos, n, mut stack, mut steps, mut cmd_steps, max_cmd_steps) { return .None }
         for sid in cur {
             if r.states[sid.to_u64()] is .Match { return .Some(true) }
         }
@@ -451,7 +505,7 @@ priv fn regex_search(r: CompiledRegex, input: [u8]) -> Option<bool> {
         let ch = input[pos]
         let ch_f = re_fold_ascii(ch, r.nocase)
         nxt.clear()
-        let next_gen = gen + 1u32
+        let next_gen = re_next_gen(mut seen, mut gen)
         for sid in cur {
             let idx = sid.to_u64()
             let hit = match r.states[idx] {
@@ -463,16 +517,21 @@ priv fn regex_search(r: CompiledRegex, input: [u8]) -> Option<bool> {
             if hit {
                 let to = r.out_targets[idx]
                 if to != 0xffffu16 {
-                    if !re_add_state(r, mut nxt, mut seen, next_gen, to, pos + 1, n, mut stack, mut steps) { return .None }
+                    if !re_add_state(r, mut nxt, mut seen, next_gen, to, pos + 1, n, mut stack, mut steps, mut cmd_steps, max_cmd_steps) { return .None }
                 }
             }
         }
-        gen = next_gen
         let tmp = std.mem.replace(mut cur, nxt)
         nxt = tmp
         nxt.clear()
     }
     .Some(false)
+}
+
+priv fn regex_search(r: CompiledRegex, input: [u8]) -> Option<bool> {
+    let scratch = RegexScratch {}
+    let steps: u64 = 0
+    regex_search_with(r, input, mut scratch, mut steps, REGEX_MAX_STEPS)
 }
 
 test "regex compiles, matches features, and avoids ReDoS" {
@@ -489,4 +548,16 @@ test "regex compiles, matches features, and avoids ReDoS" {
     let .Some(r3) = regex_compile("^(a+)+b$", false) else { assert false; return }
     let evil: Vec<u8> = Vec.filled(60, 'a')
     assert regex_search(r3, evil) is .Some(false)
+
+    // Scratch reuse keeps working across queries and enforces the step budget.
+    let .Some(r4) = regex_compile("^alpha\\d+$", false) else { assert false; return }
+    let scratch = RegexScratch {}
+    let steps: u64 = 0
+    assert regex_search_with(r4, "alpha12", mut scratch, mut steps, REGEX_CMD_MAX_STEPS) is .Some(true)
+    assert steps > 0
+    let after_first = steps
+    assert regex_search_with(r4, "beta99", mut scratch, mut steps, REGEX_CMD_MAX_STEPS) is .Some(false)
+    assert steps > after_first
+    assert regex_search_with(r4, "alpha7", mut scratch, mut steps, REGEX_CMD_MAX_STEPS) is .Some(true)
+    assert regex_search_with(r4, "alpha7", mut scratch, mut steps, steps + 1) is .None
 }

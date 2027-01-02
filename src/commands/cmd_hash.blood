@@ -457,8 +457,8 @@ priv fn exec_hash_cmd(
                     let fs = pos + 4
                     let vs = fs + fl
                     let nx = vs + vl
-                    pkeys.push(Span { start: fs, end: vs })
-                    if with_values { pvals.push(Span { start: vs, end: nx }) }
+                    pkeys.push(Span.of(fs, vs))
+                    if with_values { pvals.push(Span.of(vs, nx)) }
                     pos = nx
                 }
             }
@@ -473,8 +473,8 @@ priv fn exec_hash_cmd(
                 if pairs { out.push_str("*2\r\n") }
                 if is_packed {
                     let packed = pool_slice(store.pool, ref_from_word(e.val_word))
-                    bulk(mut out, packed[pkeys[pi].start..pkeys[pi].end])
-                    if with_values { bulk(mut out, packed[pvals[pi].start..pvals[pi].end]) }
+                    bulk(mut out, packed[pkeys[pi].start.to_u64()..pkeys[pi].end.to_u64()])
+                    if with_values { bulk(mut out, packed[pvals[pi].start.to_u64()..pvals[pi].end.to_u64()]) }
                 } else {
                     let h = store.hashes[e.val_word]
                     let fe = h.fields[pi]

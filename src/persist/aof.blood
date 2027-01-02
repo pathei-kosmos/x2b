@@ -214,15 +214,12 @@ priv fn finish_record(mut buf: std.bytes.Bytes, start: u64) {
     let body_len = buf.len() - body_start
     if body_len >= LEN_MASK.to_u64() {
         // Extended framing: [pack_len(LEN_MASK), crc32c(len_le || body), body_len: u64 LE, body].
-        let ext = std.bytes.Bytes.with_capacity(start + 16 + body_len)
-        if start > 0 { ext.push_bytes(buf.view_range(0, start)) }
-        ext.push_u32_le(pack_len(LEN_MASK))
-        ext.push_u32_le(0u32)
-        ext.push_u64_le(body_len)
-        ext.push_bytes(buf.view_range(body_start, buf.len()))
-        let crc = std.hash.crc32c(ext.view_range(start + 8, ext.len()))
-        ext.put_u32_le(start + 4, crc)
-        buf = move ext
+        buf.push_u64_le(0u64)
+        buf.copy_within(start + 16, body_start, body_len)
+        buf.put_u32_le(start, pack_len(LEN_MASK))
+        buf.put_u64_le(start + 8, body_len)
+        let crc = std.hash.crc32c(buf.view_range(start + 8, buf.len()))
+        buf.put_u32_le(start + 4, crc)
         return
     }
     let crc = std.hash.crc32c(buf.view_range(body_start, buf.len()))

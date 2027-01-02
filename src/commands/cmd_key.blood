@@ -30,12 +30,15 @@ priv enum CopyOutcome {
 priv fn copy_key_cmd(
     mut store: Store,
     mut aof: Aof,
-    src: [u8],
-    dst: [u8],
+    bytes: [u8],
+    src_span: Span,
+    dst_span: Span,
     replace: bool,
     now_ms: i64,
     wall_offset_ms: i64,
 ) -> CopyOutcome fails { OutOfMemory } {
+    let src = bytes[src_span.start..src_span.end]
+    let dst = bytes[dst_span.start..dst_span.end]
     if std.bytes.eq(src, dst) { return .SameKey }
     let .Some(sidx) = lookup(mut store, src, now_ms) else { return .Skipped }
     let src_bytes = entry_bytes_in_store(store, sidx)
@@ -47,7 +50,12 @@ priv fn copy_key_cmd(
     }
     let projected = src_bytes - src.len() + dst.len()
     if store.max_memory > 0 && projected > dst_bytes {
-        ensure_memory(mut store, mut aof, projected - dst_bytes, now_ms, true, src)?
+        if dst_opt is .Some(_) {
+            let prot: [Span; 4] = [src_span, src_span, dst_span, dst_span]
+            ensure_memory_except_spans(mut store, mut aof, projected - dst_bytes, now_ms, bytes, prot)?
+        } else {
+            ensure_memory(mut store, mut aof, projected, now_ms, true, src)?
+        }
     }
     // Expiry and eviction can move the source.
     let .Some(idx) = lookup_no_touch(mut store, src, now_ms) else { return .Skipped }
@@ -95,18 +103,20 @@ priv fn copy_key_cmd(
         },
         .ZSet => {
             let z = store.zsets[word]
-            let nodes: Vec<ZNode> = Vec.with_capacity(z.nodes.len())
-            for n in z.nodes {
-                nodes.push(ZNode {
-                    is_leaf: n.is_leaf, len: n.len, scores: n.scores, ids: n.ids,
-                    children: n.children.clone(), prev: n.prev, next: n.next,
-                })
+            let leaves: Vec<ZLeaf> = Vec.with_capacity(z.leaves.len())
+            for l in z.leaves {
+                leaves.push(ZLeaf { len: l.len, prev: l.prev, next: l.next, scores: l.scores, ids: l.ids })
+            }
+            let internals: Vec<ZInternal> = Vec.with_capacity(z.internals.len())
+            for n in z.internals {
+                internals.push(ZInternal { len: n.len, scores: n.scores, ids: n.ids, children: n.children })
             }
             let nz = ZSetVal {
                 data: z.data.clone(), live_bytes: z.live_bytes, members: z.members.clone(),
                 ctrl: z.ctrl.clone(), slots: z.slots.clone(), small: z.small.clone(),
-                nodes: move nodes, free_nodes: z.free_nodes.clone(), root: z.root,
-                first_leaf: z.first_leaf, last_leaf: z.last_leaf, byte_cost: cost,
+                leaves: move leaves, free_leaves: z.free_leaves.clone(),
+                internals: move internals, free_internals: z.free_internals.clone(),
+                root: z.root, first_leaf: z.first_leaf, last_leaf: z.last_leaf, byte_cost: cost,
             }
             alloc_zset_slot(mut store, move nz).to_u64()
         },
@@ -423,9 +433,7 @@ priv fn exec_key_cmd(
                     fail SyntaxError {}
                 }
             }
-            let src = arg(bytes, spans, 1)
-            let dst = arg(bytes, spans, 2)
-            match copy_key_cmd(mut store, mut aof, src, dst, replace, now_ms, wall_offset_ms)? {
+            match copy_key_cmd(mut store, mut aof, bytes, spans[1], spans[2], replace, now_ms, wall_offset_ms)? {
                 .Copied => number(mut out, 1),
                 .Skipped => number(mut out, 0),
                 .SameKey => out.push_str("-ERR source and destination objects are the same\r\n"),
@@ -479,7 +487,12 @@ priv fn exec_key_cmd(
                             .None => 0,
                         }
                         if growth > dst_freed {
-                            ensure_memory(mut store, mut aof, growth - dst_freed, now_ms, true, key)?
+                            if dst_opt is .Some(_) {
+                                let prot: [Span; 4] = [spans[0], spans[1], spans[0], spans[2]]
+                                ensure_memory_except_spans(mut store, mut aof, growth - dst_freed, now_ms, bytes, prot)?
+                            } else {
+                                ensure_memory(mut store, mut aof, growth, now_ms, true, key)?
+                            }
                         }
                     }
                 }

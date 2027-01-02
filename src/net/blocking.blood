@@ -243,7 +243,7 @@ priv fn zset_move_one(
         let growth = zset_add_mem_delta(store, dest, dst.len(), 1, member.len())
         let freed = if zset_val_len(z) == 1 { entry_bytes_in_store(store, idx) } else { member.len() + 24 }
         if growth > freed {
-            let span = Span { start: 0, end: dst.len() }
+            let span = Span.of(0, dst.len())
             ensure_memory_inner(mut store, mut aof, growth - freed, now_ms, true, src, dst, [span, span])?
         }
     }

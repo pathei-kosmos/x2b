@@ -81,7 +81,7 @@ priv fn array_recompute_cost(mut a: ArrayVal) {
 }
 
 fn array_allocated_bytes(a: ArrayVal) -> u64 {
-    let total = a.chunks.cap() * 64
+    let total = a.chunks.cap() * std.mem.size_of<ArrayChunk>()
     for c in a.chunks {
         total += c.offs.cap() * 4 + c.lens.cap() * 4 + c.data.cap()
     }

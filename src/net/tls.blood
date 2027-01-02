@@ -552,7 +552,8 @@ test "TLS 1.3 in-memory handshake, RESP framing, corrupt record, and timeout" {
         let spans: Vec<Span> = Vec.with_capacity(16)
         let ctrl = ServerControl {}
         let plain_out = std.bytes.Bytes.new()
-        let next = reply(mut store, mut session, mut aof, mut pubsub, mut spans, mut srv_plain, 1000, 0, ServerStats {}, mut ctrl, mut plain_out)
+        let srv_head: u64 = 0
+        let next = reply(mut store, mut session, mut aof, mut pubsub, mut spans, mut srv_plain, mut srv_head, 1000, 0, ServerStats {}, mut ctrl, mut plain_out)
         assert next is .Read
         assert tls_seal_plain(mut slots, tidx, mut plain_out, mut s2c)
     }

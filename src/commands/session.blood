@@ -157,6 +157,7 @@ struct ServerControl {
     slowlog: Vec<SlowLogEntry> = [],
     pause_until_ms: i64 = 0,
     pause_write_only: bool = false,
+    unpause_pending: bool = false,
     kill_ids: Vec<u64> = [],
     clients_meta: Vec<ClientMeta> = [],
     extra_dbs: Vec<Store> = [],
@@ -214,6 +215,7 @@ struct ServerControl {
     hotkeys: HotkeysState = HotkeysState {},
     cmd_stats: CmdStats = CmdStats {},
     cluster: ClusterState = ClusterState {},
+    peak_allocated: u64 = 0,
 }
 
 @derive(Copy)

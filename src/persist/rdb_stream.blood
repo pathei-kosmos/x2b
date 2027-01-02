@@ -603,11 +603,14 @@ priv fn rdb_sr_decode_entry(
         let quant = rdb_sr_read_u8(mut r, fd)?
         let m_links = rdb_sr_read_u16_le(mut r, fd)?
         let ef_build = rdb_sr_read_u16_le(mut r, fd)?
-        if dim == 0u32 || dim > VSET_MAX_DIM || quant > 2u8 {
+        if dim == 0u32 || dim > VSET_MAX_DIM || quant > 2u8 || m_links == 0u16 || m_links > 256u16 || ef_build == 0u16 {
             fail RdbError { message: "invalid vectorset header in RDB" }
         }
         let ep: i32 = if with_links { rdb_sr_read_u32_le(mut r, fd)?.to_i32() } else { -1 }
         let max_lv: u8 = if with_links { rdb_sr_read_u8(mut r, fd)? } else { 0u8 }
+        if with_links && max_lv > VSET_MAX_LEVEL {
+            fail RdbError { message: "invalid vectorset level in RDB" }
+        }
         let n = rdb_sr_read_len(mut r, fd)?
         let vs = VSetVal { dim, quant, m: m_links, ef_construction: ef_build }
         for _ in 0..n {
@@ -679,7 +682,6 @@ priv fn rdb_sr_decode_entry(
             if mexp_mono != NO_EXPIRY && ns.is_intset { set_val_promote(mut ns, store.sip_key)? }
             let _ = set_val_add(mut ns, store.sip_key, m)?
             if mexp_mono != NO_EXPIRY {
-                if ns.is_intset { set_val_promote(mut ns, store.sip_key)? }
                 if set_val_find_bytes(ns, m, hash_key(store.sip_key, m)) is .Some((mi, _)) {
                     set_val_set_member_expiry(mut ns, mi, mexp_mono)
                 }

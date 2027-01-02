@@ -220,3 +220,76 @@ pub fn bench_arset_arget(mut b: std.perf.Bencher) -> u64 {
     }
     std.u64.black_box(acc)
 }
+
+pub fn bench_vsim_hnsw(mut b: std.perf.Bencher) -> u64 {
+    let vs = VSetVal { dim: 64u32, quant: VQUANT_NOQUANT, m: 16u16, ef_construction: 64u16 }
+    let sip_key = Store {}.sip_key
+    let name = std.bytes.Bytes.with_capacity(16)
+    let vec: Vec<f32> = Vec.with_capacity(64)
+    for i in 0..256u64 {
+        name.clear()
+        name.push_str("v:")
+        name.push_u64(i)
+        vec.clear()
+        for d in 0..64u64 {
+            let x = (((i * 31 + d * 17) % 101).to_f32() - 50.0f32) / 50.0f32
+            vec.push(x)
+        }
+        let _ = try { v_insert_elem(mut vs, sip_key, name, vec, "")? } catch { OutOfMemory {} => false }
+    }
+    if vs.entry_point < 0 { return 0 }
+    let query: Vec<f32> = Vec.with_capacity(64)
+    for d in 0..64u64 {
+        query.push((((d * 13 + 7) % 97).to_f32() - 48.0f32) / 48.0f32)
+    }
+    v_l2_normalize(mut query)
+    let ep = vs.entry_point.to_u32()
+    let acc: u64 = 0
+    while b.step() {
+        v_search_layer(mut vs, query, [], 1.0f32, [], ep, 32, 0)
+        acc = acc ^ vs.search_results.len()
+    }
+    std.u64.black_box(acc)
+}
+
+pub fn bench_argrep_re(mut b: std.perf.Bencher) -> u64 {
+    let re = match regex_compile("^user:[0-9]+:active$", false) {
+        .Some(r) => r,
+        .None => return 0,
+    }
+    let a = ArrayVal {}
+    let item = std.bytes.Bytes.with_capacity(32)
+    for i in 0..64u64 {
+        item.clear()
+        item.push_str("user:")
+        item.push_u64(i)
+        if (i & 1u64) == 0u64 {
+            item.push_str(":active")
+        } else {
+            item.push_str(":idle")
+        }
+        let _ = array_set(mut a, i, item)
+    }
+    let scratch = RegexScratch {}
+    let acc: u64 = 0
+    while b.step() {
+        let steps: u64 = 0
+        let hits: u64 = 0
+        for c in a.chunks {
+            let m = c.mask
+            let rank: u64 = 0
+            while m != 0u64 {
+                let off = c.offs[rank].to_u64()
+                let len = c.lens[rank].to_u64()
+                let val = c.data[off..off + len]
+                if regex_search_with(re, val, mut scratch, mut steps, REGEX_CMD_MAX_STEPS) is .Some(true) {
+                    hits += 1
+                }
+                m = m & (m - 1u64)
+                rank += 1
+            }
+        }
+        acc = acc ^ hits
+    }
+    std.u64.black_box(acc)
+}

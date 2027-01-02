@@ -144,10 +144,8 @@ priv fn hll_set_reg(mut h: HllVal, reg: u64, val: u8) -> bool {
     }
     let n = h.sparse.len()
     h.sparse.push(0u32)
-    let j = n
-    while j > lo {
-        h.sparse[j] = h.sparse[j - 1]
-        j -= 1
+    if n > lo {
+        h.sparse.copy_within(lo + 1, lo, n - lo)
     }
     h.sparse[lo] = (target_reg << 8) | val.to_u32()
     hll_recompute_cost(mut h)

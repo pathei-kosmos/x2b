@@ -28,40 +28,6 @@ priv fn coll_set_ctrl(mut ctrl: Vec<u8>, cap: u64, slot: u64, val: u8) requires 
     }
 }
 
-priv fn vec_push_u16_le(mut out: Vec<u8>, v: u16) {
-    out.push((v & 0xffu16).to_u8())
-    out.push(((v >> 8) & 0xffu16).to_u8())
-}
-
-priv fn vec_put_u16_le(mut out: Vec<u8>, at: u64, v: u16) {
-    out[at] = (v & 0xffu16).to_u8()
-    out[at + 1] = ((v >> 8) & 0xffu16).to_u8()
-}
-
-priv fn vec_push_u32_le(mut out: Vec<u8>, v: u32) {
-    out.push((v & 0xffu32).to_u8())
-    out.push(((v >> 8) & 0xffu32).to_u8())
-    out.push(((v >> 16) & 0xffu32).to_u8())
-    out.push(((v >> 24) & 0xffu32).to_u8())
-}
-
-priv fn vec_put_u32_le(mut out: Vec<u8>, at: u64, v: u32) {
-    out[at] = (v & 0xffu32).to_u8()
-    out[at + 1] = ((v >> 8) & 0xffu32).to_u8()
-    out[at + 2] = ((v >> 16) & 0xffu32).to_u8()
-    out[at + 3] = ((v >> 24) & 0xffu32).to_u8()
-}
-
-priv fn vec_push_u64_le(mut out: Vec<u8>, v: u64) {
-    vec_push_u32_le(mut out, (v & 0xffffffffu64).to_u32())
-    vec_push_u32_le(mut out, (v >> 32).to_u32())
-}
-
-priv fn vec_put_u64_le(mut out: Vec<u8>, at: u64, v: u64) {
-    vec_put_u32_le(mut out, at, (v & 0xffffffffu64).to_u32())
-    vec_put_u32_le(mut out, at + 4, (v >> 32).to_u32())
-}
-
 // Compact hash (HashPacked in BytePool)
 
 priv fn hash_packed_count(bytes: [u8]) -> u64 {
@@ -97,7 +63,7 @@ priv fn hash_packed_set_into(bytes: [u8], field: [u8], value: [u8], mut out: Vec
     out.clear()
     let count = hash_packed_count(bytes)
     let updated = false
-    vec_push_u16_le(mut out, 0u16)
+    out.push_u16_le(0u16)
     let pos: u64 = 2
     for _ in 0..count {
         let flen = std.bytes.load_u16_le(bytes, pos).to_u64()
@@ -107,27 +73,27 @@ priv fn hash_packed_set_into(bytes: [u8], field: [u8], value: [u8], mut out: Vec
         let next = vstart + vlen
         let fbytes = bytes[fstart..vstart]
         if !updated && flen == field.len() && std.bytes.eq(fbytes, field) {
-            vec_push_u16_le(mut out, field.len().to_u16())
-            vec_push_u16_le(mut out, value.len().to_u16())
+            out.push_u16_le(field.len().to_u16())
+            out.push_u16_le(value.len().to_u16())
             out.push_bytes(field)
             out.push_bytes(value)
             updated = true
         } else {
-            vec_push_u16_le(mut out, flen.to_u16())
-            vec_push_u16_le(mut out, vlen.to_u16())
+            out.push_u16_le(flen.to_u16())
+            out.push_u16_le(vlen.to_u16())
             out.push_bytes(fbytes)
             out.push_bytes(bytes[vstart..next])
         }
         pos = next
     }
     let new_count = if updated { count } else {
-        vec_push_u16_le(mut out, field.len().to_u16())
-        vec_push_u16_le(mut out, value.len().to_u16())
+        out.push_u16_le(field.len().to_u16())
+        out.push_u16_le(value.len().to_u16())
         out.push_bytes(field)
         out.push_bytes(value)
         count + 1
     }
-    vec_put_u16_le(mut out, 0, new_count.to_u16())
+    out.put_u16_le(0, new_count.to_u16())
     !updated
 }
 
@@ -135,7 +101,7 @@ priv fn hash_packed_del_into(bytes: [u8], field: [u8], mut out: Vec<u8>) -> bool
     out.clear()
     let count = hash_packed_count(bytes)
     let removed = false
-    vec_push_u16_le(mut out, 0u16)
+    out.push_u16_le(0u16)
     let pos: u64 = 2
     for _ in 0..count {
         let flen = std.bytes.load_u16_le(bytes, pos).to_u64()
@@ -147,15 +113,15 @@ priv fn hash_packed_del_into(bytes: [u8], field: [u8], mut out: Vec<u8>) -> bool
         if !removed && flen == field.len() && std.bytes.eq(fbytes, field) {
             removed = true
         } else {
-            vec_push_u16_le(mut out, flen.to_u16())
-            vec_push_u16_le(mut out, vlen.to_u16())
+            out.push_u16_le(flen.to_u16())
+            out.push_u16_le(vlen.to_u16())
             out.push_bytes(fbytes)
             out.push_bytes(bytes[vstart..next])
         }
         pos = next
     }
     let new_count = if removed { count - 1 } else { count }
-    vec_put_u16_le(mut out, 0, new_count.to_u16())
+    out.put_u16_le(0, new_count.to_u16())
     removed
 }
 
@@ -213,11 +179,11 @@ priv fn hash_val_reset(mut h: HashVal) {
 
 priv fn hash_val_recompute_cost(mut h: HashVal) {
     let exp_bytes: u64 = if h.field_exp_count > 0 { h.fields.len() * 8 } else { 0 }
-    h.byte_cost = COLL_OVERHEAD + h.live_bytes + h.fields.len() * 20 + exp_bytes
+    h.byte_cost = COLL_OVERHEAD + h.live_bytes + h.fields.len() * std.mem.size_of<HashEntry>() + exp_bytes
 }
 
 fn hash_val_allocated_bytes(h: HashVal) -> u64 {
-    h.data.cap() + h.fields.cap() * 20 + h.field_exp.cap() * 8 + h.ctrl.cap() + h.slots.cap() * 4
+    h.data.cap() + h.fields.cap() * std.mem.size_of<HashEntry>() + h.field_exp.cap() * 8 + h.ctrl.cap() + h.slots.cap() * 4
 }
 
 @inline
@@ -572,14 +538,14 @@ priv fn hash_val_can_demote(h: HashVal) -> bool {
 priv fn hash_val_demote_into(h: HashVal, mut out: Vec<u8>) {
     out.clear()
     let n = h.fields.len()
-    vec_push_u16_le(mut out, n.to_u16())
+    out.push_u16_le(n.to_u16())
     for fe in h.fields {
         let fo = fe.f_off.to_u64()
         let fl = fe.f_len.to_u64()
         let vo = fe.v_off.to_u64()
         let vl = fe.v_len.to_u64()
-        vec_push_u16_le(mut out, fl.to_u16())
-        vec_push_u16_le(mut out, vl.to_u16())
+        out.push_u16_le(fl.to_u16())
+        out.push_u16_le(vl.to_u16())
         out.push_bytes(h.data[fo..fo + fl])
         out.push_bytes(h.data[vo..vo + vl])
     }

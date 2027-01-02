@@ -20,9 +20,45 @@ priv enum Next {
     Close
 }
 
+priv const INPUT_COMPACT_MIN: u64 = 4096
+
+@inline(always)
+priv fn input_avail(buf: std.bytes.Bytes, head: u64) -> u64 {
+    if buf.len() > head { buf.len() - head } else { 0 }
+}
+
+@inline
+priv fn input_maybe_compact(mut buf: std.bytes.Bytes, mut head: u64) {
+    if head == 0 { return }
+    if head >= buf.len() {
+        buf.clear()
+        head = 0
+        return
+    }
+    if head >= INPUT_COMPACT_MIN && head * 2 >= buf.len() {
+        buf.consume(head)
+        head = 0
+    }
+}
+
+@inline
+priv fn input_compact_if_needed(mut buf: std.bytes.Bytes, mut head: u64, incoming: u64, limit: u64) {
+    if head == 0 { return }
+    if head >= buf.len() {
+        buf.clear()
+        head = 0
+        return
+    }
+    if buf.len() + incoming > limit {
+        buf.consume(head)
+        head = 0
+    }
+}
+
 priv struct Client {
     session: Session = Session {},
     input: std.bytes.Bytes = std.bytes.Bytes.new(),
+    input_head: u64 = 0,
     output: std.bytes.Bytes = std.bytes.Bytes.new(),
     sent: u64 = 0,
     next: Next = .Read,
@@ -36,6 +72,8 @@ priv struct Server {
     store: Store = Store {},
     pubsub: PubSub = PubSub {},
     spans: Vec<Span> = Vec.with_capacity(64),
+    tls_wire_tmp: std.bytes.Bytes = std.bytes.Bytes.new(),
+    tls_plain_tmp: std.bytes.Bytes = std.bytes.Bytes.new(),
     clients: Map<i32, Client> = Map.new(),
     id_to_fd: Map<u64, i32> = Map.new(),
     next_id: u64 = 1,
@@ -104,13 +142,14 @@ priv fn reply(
     mut pubsub: PubSub,
     mut spans: Vec<Span>,
     mut input: std.bytes.Bytes,
+    mut input_head: u64,
     now: i64,
     wall_offset_ms: i64,
     stats: ServerStats,
     mut ctrl: ServerControl,
     mut output: std.bytes.Bytes,
 ) -> Next needs { std.sys.Fs } {
-    let at: u64 = 0
+    let at: u64 = input_head
     let done: u64 = 0
     let input_len = input.len()
     if session.blocked { return .Read }
@@ -123,7 +162,7 @@ priv fn reply(
     let run_count: u64 = 0
     while done < COMMAND_LIMIT {
         let lim = if session.authenticated { ctrl.limits } else { PRE_AUTH_LIMITS }
-        if at == input_len || (output.len() > 0 && output.len() + lim.bulk_limit + 64 > lim.reply_limit) { break }
+        if at >= input_len || (output.len() > 0 && output.len() + lim.bulk_limit + 64 > lim.reply_limit) { break }
         let start = at
         try {
             let is_resp = input.view_of()[at] == '*'
@@ -138,7 +177,8 @@ priv fn reply(
                             cmd_stats_record_batch(mut ctrl, run_cmd, run_count, dur_us_u64)
                             run_count = 0
                         }
-                        input.consume(start)
+                        input_head = start
+                        input_maybe_compact(mut input, mut input_head)
                         return .Resume
                     }
                 }
@@ -227,8 +267,9 @@ priv fn reply(
                     let dur_us_u64 = (std.perf.now_ns() - run_t0) / 1000
                     cmd_stats_record_batch(mut ctrl, run_cmd, run_count, dur_us_u64)
                 }
-                input.consume(start)
-                return if input.len() >= lim.req_limit { .Close } else { .Read }
+                input_head = start
+                input_maybe_compact(mut input, mut input_head)
+                return if input_avail(input, input_head) >= lim.req_limit { .Close } else { .Read }
             },
             Invalid {} => {
                 if !exact_timing && run_count > 0 {
@@ -243,7 +284,8 @@ priv fn reply(
                 let dur_us_u64 = (std.perf.now_ns() - run_t0) / 1000
                 cmd_stats_record_batch(mut ctrl, run_cmd, run_count, dur_us_u64)
             }
-            input.consume(at)
+            input_head = at
+            input_maybe_compact(mut input, mut input_head)
             return .Close
         }
         if session.blocked || ctrl.shutdown_requested {
@@ -251,7 +293,8 @@ priv fn reply(
                 let dur_us_u64 = (std.perf.now_ns() - run_t0) / 1000
                 cmd_stats_record_batch(mut ctrl, run_cmd, run_count, dur_us_u64)
             }
-            input.consume(at)
+            input_head = at
+            input_maybe_compact(mut input, mut input_head)
             return .Read
         }
     }
@@ -273,8 +316,9 @@ priv fn reply(
             }
         }
     }
-    input.consume(at)
-    if input.len() == 0 { .Read } else { .Resume }
+    input_head = at
+    input_maybe_compact(mut input, mut input_head)
+    if input_avail(input, input_head) == 0 { .Read } else { .Resume }
 }
 
 priv fn wants_write(client: Client) -> bool {
@@ -528,7 +572,7 @@ priv fn drain_unblocked_poll(
         let entries = clients.values_view_mut()
         entries[ci].session.blocked = false
         session_refresh_plain(mut entries[ci].session)
-        if entries[ci].input.len() > 0 && !(entries[ci].next is .Close) {
+        if input_avail(entries[ci].input, entries[ci].input_head) > 0 && !(entries[ci].next is .Close) {
             let was_writing = wants_write(entries[ci])
             entries[ci].next = .Resume
             if !was_writing {
@@ -584,6 +628,8 @@ priv fn transfer(
     mut aof: Aof,
     mut pubsub: PubSub,
     mut spans: Vec<Span>,
+    mut tls_wire_tmp: std.bytes.Bytes,
+    mut tls_plain_tmp: std.bytes.Bytes,
     mut tls_slots: Vec<ClientTls>,
     fd: std.os.Fd,
     mut client: Client,
@@ -597,24 +643,28 @@ priv fn transfer(
         match client.tls_idx {
             .None => {
                 if client.next is .Read {
-                    if client.input.len() >= active_lim.req_limit { return false }
-                    let avail = active_lim.req_limit - client.input.len()
+                    let buffered = input_avail(client.input, client.input_head)
+                    if buffered >= active_lim.req_limit { return false }
+                    let avail = active_lim.req_limit - buffered
                     let room = if avail < READ_CHUNK { avail } else { READ_CHUNK }
+                    input_compact_if_needed(mut client.input, mut client.input_head, room, active_lim.req_limit)
                     if std.sys.Net.recv_upto(fd, mut client.input, room)? == 0 { return false }
                     client.last_active_ms = now
                 }
-                client.next = reply(mut store, mut client.session, mut aof, mut pubsub, mut spans, mut client.input, now, wall_offset_ms, stats, mut ctrl, mut client.output)
+                client.next = reply(mut store, mut client.session, mut aof, mut pubsub, mut spans, mut client.input, mut client.input_head, now, wall_offset_ms, stats, mut ctrl, mut client.output)
                 client.paused = ctrl.pause_until_ms != 0 && now < ctrl.pause_until_ms && client.next is .Resume
             },
             .Some(tidx) => {
                 if client.next is .Read && !client.tls_pending {
-                    let wire_in = std.bytes.Bytes.new()
+                    tls_wire_tmp.clear()
                     let room = if active_lim.req_limit < READ_CHUNK { active_lim.req_limit } else { READ_CHUNK }
-                    if std.sys.Net.recv_upto(fd, mut wire_in, room)? == 0 { return false }
+                    if std.sys.Net.recv_upto(fd, mut tls_wire_tmp, room)? == 0 { return false }
                     client.last_active_ms = now
-                    if !tls_feed_rx(mut tls_slots, tidx, wire_in, active_lim.req_limit * 2) { return false }
+                    if !tls_feed_rx(mut tls_slots, tidx, tls_wire_tmp, active_lim.req_limit * 2) { return false }
                 }
-                let step: TlsStep = if client.next is .Read || (client.input.len() < active_lim.req_limit && tls_has_pending_rx(tls_slots, tidx)) {
+                let buffered = input_avail(client.input, client.input_head)
+                let step: TlsStep = if client.next is .Read || (buffered < active_lim.req_limit && tls_has_pending_rx(tls_slots, tidx)) {
+                    input_compact_if_needed(mut client.input, mut client.input_head, active_lim.req_limit, active_lim.req_limit)
                     tls_step_rx(mut tls_slots, tidx, mut client.input, mut client.output, active_lim.req_limit)
                 } else {
                     .NeedMore
@@ -623,19 +673,22 @@ priv fn transfer(
                 if step is .Error || step is .PeerClosed {
                     client.next = .Close
                     client.tls_pending = false
-                } else if tls_is_established(tls_slots, tidx) && (client.next is .Resume || client.input.len() > 0) {
-                    let plain_out = std.bytes.Bytes.new()
-                    client.next = reply(mut store, mut client.session, mut aof, mut pubsub, mut spans, mut client.input, now, wall_offset_ms, stats, mut ctrl, mut plain_out)
+                } else if tls_is_established(tls_slots, tidx) && (client.next is .Resume || input_avail(client.input, client.input_head) > 0) {
+                    tls_plain_tmp.clear()
+                    client.next = reply(mut store, mut client.session, mut aof, mut pubsub, mut spans, mut client.input, mut client.input_head, now, wall_offset_ms, stats, mut ctrl, mut tls_plain_tmp)
                     client.paused = ctrl.pause_until_ms != 0 && now < ctrl.pause_until_ms && client.next is .Resume
-                    if !tls_seal_plain(mut tls_slots, tidx, mut plain_out, mut client.output) {
+                    if !tls_seal_plain(mut tls_slots, tidx, mut tls_plain_tmp, mut client.output) {
                         client.next = .Close
                         client.tls_pending = false
                     }
                 }
+                if tls_wire_tmp.cap() > SHRINK_CAP { tls_wire_tmp = std.bytes.Bytes.new() }
+                if tls_plain_tmp.cap() > SHRINK_CAP { tls_plain_tmp = std.bytes.Bytes.new() }
             },
         }
-        if client.input.is_empty() && client.input.cap() > SHRINK_CAP {
+        if input_avail(client.input, client.input_head) == 0 && client.input.cap() > SHRINK_CAP {
             client.input = std.bytes.Bytes.new()
+            client.input_head = 0
         }
         try { aof_flush(mut aof, now)? } catch {
             AofError { message } => {
@@ -680,6 +733,8 @@ priv fn update(
     mut aof: Aof,
     mut pubsub: PubSub,
     mut spans: Vec<Span>,
+    mut tls_wire_tmp: std.bytes.Bytes,
+    mut tls_plain_tmp: std.bytes.Bytes,
     mut poll: std.sys.Poller,
     mut clients: Map<i32, Client>,
     mut id_to_fd: Map<u64, i32>,
@@ -699,7 +754,7 @@ priv fn update(
     errdefer std.sys.Net.close_quiet(move fd)
     let entries = clients.values_view_mut()
     let writing = wants_write(entries[idx])
-    let open = try { transfer(mut store, mut aof, mut pubsub, mut spans, mut tls_slots, fd, mut entries[idx], now, wall_offset_ms, stats, mut ctrl)? } catch {
+    let open = try { transfer(mut store, mut aof, mut pubsub, mut spans, mut tls_wire_tmp, mut tls_plain_tmp, mut tls_slots, fd, mut entries[idx], now, wall_offset_ms, stats, mut ctrl)? } catch {
         err => err.kind is .WouldBlock || err.is_interrupted(),
     }
     let pending = wants_write(entries[idx])
@@ -825,10 +880,12 @@ fn serve(
     if !force_poll {
         if std.sys.Net.native_fd(listener) is .Some(nfd) {
             if std.sys.Uring.open(nfd) is .Some(ring) {
+                maybe_print_banner(boot, aof_enabled(aof), true)
                 serve_uring(listener, tls_listen_raw, mut tls_server, move ring, move store, move extra_dbs, mut aof, mut bg, max_clients, signals, requirepass, limits, idle_timeout_ms, rdb_dir, rdb_filename, move rdb_save_rules, move boot)?
                 return
             }
         }
     }
+    maybe_print_banner(boot, aof_enabled(aof), false)
     serve_poll(listener, tls_listen_raw, mut tls_server, move store, move extra_dbs, mut aof, mut bg, max_clients, signals, requirepass, limits, idle_timeout_ms, rdb_dir, rdb_filename, move rdb_save_rules, move boot)?
 }

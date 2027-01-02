@@ -233,20 +233,20 @@ fn aof_mdel(mut aof: Aof, bytes: [u8], key_spans: [Span]) {
     if !aof_enabled(aof) || key_spans.is_empty() { return }
     let body_len: u64 = 5
     for sp in key_spans {
-        body_len += 4 + (sp.end - sp.start)
+        body_len += 4 + sp.len()
     }
     if body_len > MAX_RECORD_LEN {
         let wrap_tx = !aof.in_tx
         if wrap_tx { aof_tx_begin(mut aof) }
         defer if wrap_tx { aof_tx_commit(mut aof) }
         for sp in key_spans {
-            aof_del(mut aof, bytes[sp.start..sp.end])
+            aof_del(mut aof, bytes[sp.start.to_u64()..sp.end.to_u64()])
         }
         return
     }
     let start = aof_mdel_begin(mut aof)
     for sp in key_spans {
-        aof_mdel_key(mut aof, bytes[sp.start..sp.end])
+        aof_mdel_key(mut aof, bytes[sp.start.to_u64()..sp.end.to_u64()])
     }
     aof_mdel_finish(mut aof, start, key_spans.len())
 }

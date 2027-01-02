@@ -41,13 +41,13 @@ test "AOF replay handles mid-replay expiry, large transactions, WRONGTYPE isolat
             let out = std.bytes.Bytes.new()
             let buf = std.bytes.Bytes.new()
             buf.push_str("RPUSHlca")
-            execute(mut s_c, mut sess, mut aof, mut ps, buf, [Span { start: 0, end: 5 }, Span { start: 5, end: 7 }, Span { start: 7, end: 8 }], 100, 900, ServerStats {}, mut ctrl, mut out)
+            execute(mut s_c, mut sess, mut aof, mut ps, buf, [Span.of(0, 5), Span.of(5, 7), Span.of(7, 8)], 100, 900, ServerStats {}, mut ctrl, mut out)
             buf.clear()
             buf.push_str("PEXPIRElc50")
-            execute(mut s_c, mut sess, mut aof, mut ps, buf, [Span { start: 0, end: 7 }, Span { start: 7, end: 9 }, Span { start: 9, end: 11 }], 100, 900, ServerStats {}, mut ctrl, mut out)
+            execute(mut s_c, mut sess, mut aof, mut ps, buf, [Span.of(0, 7), Span.of(7, 9), Span.of(9, 11)], 100, 900, ServerStats {}, mut ctrl, mut out)
             buf.clear()
             buf.push_str("RPUSHlcb")
-            execute(mut s_c, mut sess, mut aof, mut ps, buf, [Span { start: 0, end: 5 }, Span { start: 5, end: 7 }, Span { start: 7, end: 8 }], 200, 900, ServerStats {}, mut ctrl, mut out)
+            execute(mut s_c, mut sess, mut aof, mut ps, buf, [Span.of(0, 5), Span.of(5, 7), Span.of(7, 8)], 200, 900, ServerStats {}, mut ctrl, mut out)
             assert out.to_str()? == ":1\r\n:1\r\n:1\r\n"
             aof_flush(mut aof, 200)?
         }
@@ -101,12 +101,12 @@ test "AOF replay handles mid-replay expiry, large transactions, WRONGTYPE isolat
             let buf = std.bytes.Bytes.new()
             buf.push_str("HSETh1f1v1f2v2")
             execute(mut s_mh, mut sess, mut aof, mut ps, buf, [
-                Span { start: 0, end: 4 },
-                Span { start: 4, end: 6 },
-                Span { start: 6, end: 8 },
-                Span { start: 8, end: 10 },
-                Span { start: 10, end: 12 },
-                Span { start: 12, end: 14 },
+                Span.of(0, 4),
+                Span.of(4, 6),
+                Span.of(6, 8),
+                Span.of(8, 10),
+                Span.of(10, 12),
+                Span.of(12, 14),
             ], 0, 1000, ServerStats {}, mut ctrl, mut out)
             assert out.to_str()? == ":2\r\n"
             aof_flush(mut aof, 0)?
@@ -143,38 +143,38 @@ test "AOF replay handles mid-replay expiry, large transactions, WRONGTYPE isolat
             let out = std.bytes.Bytes.new()
             let buf = std.bytes.Bytes.new()
             buf.push_str("SETskval")
-            execute(mut tx_store, mut sess, mut aof, mut ps, buf, [Span { start: 0, end: 3 }, Span { start: 3, end: 5 }, Span { start: 5, end: 8 }], 100, 900, ServerStats {}, mut ctrl, mut out)
+            execute(mut tx_store, mut sess, mut aof, mut ps, buf, [Span.of(0, 3), Span.of(3, 5), Span.of(5, 8)], 100, 900, ServerStats {}, mut ctrl, mut out)
             buf.clear(); buf.push_str("HDELskf1f2")
-            execute(mut tx_store, mut sess, mut aof, mut ps, buf, [Span { start: 0, end: 4 }, Span { start: 4, end: 6 }, Span { start: 6, end: 8 }, Span { start: 8, end: 10 }], 100, 900, ServerStats {}, mut ctrl, mut out)
+            execute(mut tx_store, mut sess, mut aof, mut ps, buf, [Span.of(0, 4), Span.of(4, 6), Span.of(6, 8), Span.of(8, 10)], 100, 900, ServerStats {}, mut ctrl, mut out)
             assert !aof.in_tx
             buf.clear(); buf.push_str("SREMskm1m2")
-            execute(mut tx_store, mut sess, mut aof, mut ps, buf, [Span { start: 0, end: 4 }, Span { start: 4, end: 6 }, Span { start: 6, end: 8 }, Span { start: 8, end: 10 }], 100, 900, ServerStats {}, mut ctrl, mut out)
+            execute(mut tx_store, mut sess, mut aof, mut ps, buf, [Span.of(0, 4), Span.of(4, 6), Span.of(6, 8), Span.of(8, 10)], 100, 900, ServerStats {}, mut ctrl, mut out)
             assert !aof.in_tx
             buf.clear(); buf.push_str("ZREMskz1z2")
-            execute(mut tx_store, mut sess, mut aof, mut ps, buf, [Span { start: 0, end: 4 }, Span { start: 4, end: 6 }, Span { start: 6, end: 8 }, Span { start: 8, end: 10 }], 100, 900, ServerStats {}, mut ctrl, mut out)
+            execute(mut tx_store, mut sess, mut aof, mut ps, buf, [Span.of(0, 4), Span.of(4, 6), Span.of(6, 8), Span.of(8, 10)], 100, 900, ServerStats {}, mut ctrl, mut out)
             assert !aof.in_tx
             buf.clear(); buf.push_str("SETok1")
-            execute(mut tx_store, mut sess, mut aof, mut ps, buf, [Span { start: 0, end: 3 }, Span { start: 3, end: 5 }, Span { start: 5, end: 6 }], 100, 900, ServerStats {}, mut ctrl, mut out)
+            execute(mut tx_store, mut sess, mut aof, mut ps, buf, [Span.of(0, 3), Span.of(3, 5), Span.of(5, 6)], 100, 900, ServerStats {}, mut ctrl, mut out)
 
             // RPUSH -> PEXPIRE -> GET (expired) -> RPUSH
             buf.clear(); buf.push_str("RPUSHlra")
-            execute(mut tx_store, mut sess, mut aof, mut ps, buf, [Span { start: 0, end: 5 }, Span { start: 5, end: 7 }, Span { start: 7, end: 8 }], 100, 900, ServerStats {}, mut ctrl, mut out)
+            execute(mut tx_store, mut sess, mut aof, mut ps, buf, [Span.of(0, 5), Span.of(5, 7), Span.of(7, 8)], 100, 900, ServerStats {}, mut ctrl, mut out)
             buf.clear(); buf.push_str("PEXPIRElr50")
-            execute(mut tx_store, mut sess, mut aof, mut ps, buf, [Span { start: 0, end: 7 }, Span { start: 7, end: 9 }, Span { start: 9, end: 11 }], 100, 900, ServerStats {}, mut ctrl, mut out)
+            execute(mut tx_store, mut sess, mut aof, mut ps, buf, [Span.of(0, 7), Span.of(7, 9), Span.of(9, 11)], 100, 900, ServerStats {}, mut ctrl, mut out)
             buf.clear(); buf.push_str("GETlr")
-            execute(mut tx_store, mut sess, mut aof, mut ps, buf, [Span { start: 0, end: 3 }, Span { start: 3, end: 5 }], 200, 900, ServerStats {}, mut ctrl, mut out)
+            execute(mut tx_store, mut sess, mut aof, mut ps, buf, [Span.of(0, 3), Span.of(3, 5)], 200, 900, ServerStats {}, mut ctrl, mut out)
             buf.clear(); buf.push_str("RPUSHlrb")
-            execute(mut tx_store, mut sess, mut aof, mut ps, buf, [Span { start: 0, end: 5 }, Span { start: 5, end: 7 }, Span { start: 7, end: 8 }], 200, 900, ServerStats {}, mut ctrl, mut out)
+            execute(mut tx_store, mut sess, mut aof, mut ps, buf, [Span.of(0, 5), Span.of(5, 7), Span.of(7, 8)], 200, 900, ServerStats {}, mut ctrl, mut out)
 
             // SET -> PEXPIRE -> GET (expired) -> SADD
             buf.clear(); buf.push_str("SETsrold")
-            execute(mut tx_store, mut sess, mut aof, mut ps, buf, [Span { start: 0, end: 3 }, Span { start: 3, end: 5 }, Span { start: 5, end: 8 }], 100, 900, ServerStats {}, mut ctrl, mut out)
+            execute(mut tx_store, mut sess, mut aof, mut ps, buf, [Span.of(0, 3), Span.of(3, 5), Span.of(5, 8)], 100, 900, ServerStats {}, mut ctrl, mut out)
             buf.clear(); buf.push_str("PEXPIREsr50")
-            execute(mut tx_store, mut sess, mut aof, mut ps, buf, [Span { start: 0, end: 7 }, Span { start: 7, end: 9 }, Span { start: 9, end: 11 }], 100, 900, ServerStats {}, mut ctrl, mut out)
+            execute(mut tx_store, mut sess, mut aof, mut ps, buf, [Span.of(0, 7), Span.of(7, 9), Span.of(9, 11)], 100, 900, ServerStats {}, mut ctrl, mut out)
             buf.clear(); buf.push_str("GETsr")
-            execute(mut tx_store, mut sess, mut aof, mut ps, buf, [Span { start: 0, end: 3 }, Span { start: 3, end: 5 }], 200, 900, ServerStats {}, mut ctrl, mut out)
+            execute(mut tx_store, mut sess, mut aof, mut ps, buf, [Span.of(0, 3), Span.of(3, 5)], 200, 900, ServerStats {}, mut ctrl, mut out)
             buf.clear(); buf.push_str("SADDsrm1")
-            execute(mut tx_store, mut sess, mut aof, mut ps, buf, [Span { start: 0, end: 4 }, Span { start: 4, end: 6 }, Span { start: 6, end: 8 }], 200, 900, ServerStats {}, mut ctrl, mut out)
+            execute(mut tx_store, mut sess, mut aof, mut ps, buf, [Span.of(0, 4), Span.of(4, 6), Span.of(6, 8)], 200, 900, ServerStats {}, mut ctrl, mut out)
             aof_flush(mut aof, 200)?
         }
         let replayed_store = Store {}
@@ -215,14 +215,14 @@ test "oversized MSET exceeding MAX_RECORD_LEN replays atomically via TAG_TX_BEGI
             let buf = std.bytes.Bytes.new()
             let spans: Vec<Span> = []
             buf.push_str("MSET")
-            spans.push(Span { start: 0, end: 4 })
+            spans.push(Span.of(0, 4))
             for i in 0..5 {
                 let ks = buf.len()
                 buf.push_str("bm:$i")
-                spans.push(Span { start: ks, end: buf.len() })
+                spans.push(Span.of(ks, buf.len()))
                 let vs = buf.len()
                 buf.push_bytes(big_val)
-                spans.push(Span { start: vs, end: buf.len() })
+                spans.push(Span.of(vs, buf.len()))
             }
             aof_mset(mut aof, buf, spans)
             aof_flush(mut aof, 0)?
@@ -310,29 +310,29 @@ test "RESTORE delta/IDLETIME, DUMP limit, VSETATTR reuse, BACKUP, bulk 512M, TLS
         let val120 = std.bytes.Bytes.new()
         for _ in 0..120 { val120.push_byte('x') }
         b.clear(); sp.clear(); out.clear()
-        for p in ["SET", "rk", "x"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
-        b.truncate(sp[2].start); b.push_bytes(val120); sp[2].end = b.len()
+        for p in ["SET", "rk", "x"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
+        b.truncate(sp[2].start.to_u64()); b.push_bytes(val120); sp[2].end = b.len().to_u32()
         execute(mut store, mut s, mut aof, mut pubsub, b, sp, 50000, 1000, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()? == "+OK\r\n"
         b.clear(); sp.clear(); out.clear()
-        for p in ["DUMP", "rk"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["DUMP", "rk"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut pubsub, b, sp, 50000, 1000, ServerStats {}, mut ctrl, mut out)
         let crlf_pos = for i in 0..out.len() { if out.view_of()[i] == '\n' { break i } } else { 0 }
         let raw_dump = out.view_range(crlf_pos + 1, out.len() - 2).to_vec()
         store.max_memory = store.used_bytes + 16
         b.clear(); sp.clear(); out.clear()
-        for p in ["RESTORE", "rk", "0"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
-        let ds = b.len(); b.push_bytes(raw_dump); sp.push(Span { start: ds, end: b.len() })
-        for p in ["REPLACE", "IDLETIME", "40"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["RESTORE", "rk", "0"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
+        let ds = b.len(); b.push_bytes(raw_dump); sp.push(Span.of(ds, b.len()))
+        for p in ["REPLACE", "IDLETIME", "40"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut pubsub, b, sp, 50000, 1000, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()? == "+OK\r\n"
         let .Some(rf) = table_find_entry(store, "rk", hash_key(store.sip_key, "rk")) else { assert false; return }
         assert lru_age(50000, store.entries[rf.entry].meta.access()) >= 40000 / 8 - 10
         // Reject IDLETIME and FREQ together.
         b.clear(); sp.clear(); out.clear()
-        for p in ["RESTORE", "rk2", "0"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
-        let ds2 = b.len(); b.push_bytes(raw_dump); sp.push(Span { start: ds2, end: b.len() })
-        for p in ["IDLETIME", "1", "FREQ", "5"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["RESTORE", "rk2", "0"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
+        let ds2 = b.len(); b.push_bytes(raw_dump); sp.push(Span.of(ds2, b.len()))
+        for p in ["IDLETIME", "1", "FREQ", "5"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut pubsub, b, sp, 50000, 1000, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()?.starts_with("-ERR")
         store.max_memory = 0
@@ -340,21 +340,21 @@ test "RESTORE delta/IDLETIME, DUMP limit, VSETATTR reuse, BACKUP, bulk 512M, TLS
         let saved_rl = ctrl.limits.reply_limit
         ctrl.limits.reply_limit = 32
         b.clear(); sp.clear(); out.clear()
-        for p in ["DUMP", "rk"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["DUMP", "rk"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut pubsub, b, sp, 50000, 1000, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()?.starts_with("-ERR reply exceeds limit")
         ctrl.limits.reply_limit = saved_rl
 
         // 2. VSETATTR repeated overwrite reuses slot without growing attrs arena.
         b.clear(); sp.clear(); out.clear()
-        for p in ["VADD", "vs", "VALUES", "2", "1", "0", "a", "SETATTR", "{\"k\":1}"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["VADD", "vs", "VALUES", "2", "1", "0", "a", "SETATTR", "{\"k\":1}"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut pubsub, b, sp, 50000, 1000, ServerStats {}, mut ctrl, mut out)
         let .Some(vi) = lookup(mut store, "vs", 50000) else { assert false; return }
         let vid = store.entries[vi].val_word
         let base_attr_len = store.vsets[vid].attrs.len()
         for _ in 0..5 {
             b.clear(); sp.clear(); out.clear()
-            for p in ["VSETATTR", "vs", "a", "{}"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            for p in ["VSETATTR", "vs", "a", "{}"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
             execute(mut store, mut s, mut aof, mut pubsub, b, sp, 50000, 1000, ServerStats {}, mut ctrl, mut out)
             assert out.to_str()? == ":1\r\n"
         }
@@ -362,23 +362,23 @@ test "RESTORE delta/IDLETIME, DUMP limit, VSETATTR reuse, BACKUP, bulk 512M, TLS
 
         // 3. BACKUP START -> base.rdb -> delta -> SEAL -> LIST -> CLEANUP.
         b.clear(); sp.clear(); out.clear()
-        for p in ["BACKUP", "START"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["BACKUP", "START"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut pubsub, b, sp, 50000, 1000, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()?.contains("bk-")
         backup_tick(mut ctrl, store, mut aof, 50000, 1000)
         assert ctrl.backup.active_base_done && ctrl.backup.active_base_bytes > 0
         b.clear(); sp.clear(); out.clear()
-        for p in ["SET", "after_bk", "1"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["SET", "after_bk", "1"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut pubsub, b, sp, 50000, 1000, ServerStats {}, mut ctrl, mut out)
         backup_tick(mut ctrl, store, mut aof, 50000, 1000)
         assert ctrl.backup.active_delta_bytes > 0
         b.clear(); sp.clear(); out.clear()
-        for p in ["BACKUP", "SEAL"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["BACKUP", "SEAL"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut pubsub, b, sp, 50000, 1000, ServerStats {}, mut ctrl, mut out)
         backup_tick(mut ctrl, store, mut aof, 50000, 1000)
         assert !backup_is_active(ctrl.backup) && ctrl.backup.entries[0].state == "sealed"
         b.clear(); sp.clear(); out.clear()
-        for p in ["BACKUP", "LIST"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["BACKUP", "LIST"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut pubsub, b, sp, 50000, 1000, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()?.contains("sealed")
         ctrl.backup_sealed_ttl_s = 1
@@ -387,11 +387,11 @@ test "RESTORE delta/IDLETIME, DUMP limit, VSETATTR reuse, BACKUP, bulk 512M, TLS
 
         // 4. CONFIG SET proto-max-bulk-len up to 512M and reject above.
         b.clear(); sp.clear(); out.clear()
-        for p in ["CONFIG", "SET", "proto-max-bulk-len", "512M"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["CONFIG", "SET", "proto-max-bulk-len", "512M"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut pubsub, b, sp, 50000, 1000, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()? == "+OK\r\n" && ctrl.limits.bulk_limit == 536870912
         b.clear(); sp.clear(); out.clear()
-        for p in ["CONFIG", "SET", "proto-max-bulk-len", "600M"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["CONFIG", "SET", "proto-max-bulk-len", "600M"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut pubsub, b, sp, 50000, 1000, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()?.starts_with("-ERR")
 

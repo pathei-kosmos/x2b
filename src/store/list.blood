@@ -45,8 +45,8 @@ priv fn list_packed_can_push(bytes: [u8], elem: [u8]) -> bool {
 priv fn list_packed_push_front_into(bytes: [u8], elem: [u8], mut out: Vec<u8>) {
     let count = list_packed_count(bytes)
     out.clear()
-    vec_push_u16_le(mut out, (count + 1).to_u16())
-    vec_push_u16_le(mut out, elem.len().to_u16())
+    out.push_u16_le((count + 1).to_u16())
+    out.push_u16_le(elem.len().to_u16())
     out.push_bytes(elem)
     if bytes.len() > 2 {
         out.push_bytes(bytes[2..bytes.len()])
@@ -56,11 +56,11 @@ priv fn list_packed_push_front_into(bytes: [u8], elem: [u8], mut out: Vec<u8>) {
 priv fn list_packed_push_back_into(bytes: [u8], elem: [u8], mut out: Vec<u8>) {
     let count = list_packed_count(bytes)
     out.clear()
-    vec_push_u16_le(mut out, (count + 1).to_u16())
+    out.push_u16_le((count + 1).to_u16())
     if bytes.len() > 2 {
         out.push_bytes(bytes[2..bytes.len()])
     }
-    vec_push_u16_le(mut out, elem.len().to_u16())
+    out.push_u16_le(elem.len().to_u16())
     out.push_bytes(elem)
 }
 
@@ -72,7 +72,7 @@ priv fn list_packed_pop_front_into(bytes: [u8], mut out: Vec<u8>) -> Option<Vec<
     if end0 > bytes.len() { return .None }
     let item = bytes[4..end0].to_vec()
     out.clear()
-    vec_push_u16_le(mut out, (count - 1).to_u16())
+    out.push_u16_le((count - 1).to_u16())
     if end0 < bytes.len() {
         out.push_bytes(bytes[end0..bytes.len()])
     }
@@ -86,7 +86,7 @@ priv fn list_packed_pop_back_into(bytes: [u8], mut out: Vec<u8>) -> Option<Vec<u
     let item = bytes[start..start + len].to_vec()
     let rec_start = start - 2
     out.clear()
-    vec_push_u16_le(mut out, (count - 1).to_u16())
+    out.push_u16_le((count - 1).to_u16())
     if rec_start > 2 {
         out.push_bytes(bytes[2..rec_start])
     }
@@ -96,17 +96,17 @@ priv fn list_packed_pop_back_into(bytes: [u8], mut out: Vec<u8>) -> Option<Vec<u
 priv fn list_packed_set_into(bytes: [u8], idx: u64, elem: [u8], mut out: Vec<u8>) {
     let count = list_packed_count(bytes)
     out.clear()
-    vec_push_u16_le(mut out, count.to_u16())
+    out.push_u16_le(count.to_u16())
     let pos: u64 = 2
     for i in 0..count {
         let len = std.bytes.load_u16_le(bytes, pos).to_u64()
         let start = pos + 2
         let next = start + len
         if i == idx {
-            vec_push_u16_le(mut out, elem.len().to_u16())
+            out.push_u16_le(elem.len().to_u16())
             out.push_bytes(elem)
         } else {
-            vec_push_u16_le(mut out, len.to_u16())
+            out.push_u16_le(len.to_u16())
             out.push_bytes(bytes[start..next])
         }
         pos = next
@@ -117,14 +117,14 @@ priv fn list_packed_trim_into(bytes: [u8], start_idx: u64, stop_excl: u64, mut o
     let count = list_packed_count(bytes)
     out.clear()
     let keep = if stop_excl > start_idx { stop_excl - start_idx } else { 0 }
-    vec_push_u16_le(mut out, keep.to_u16())
+    out.push_u16_le(keep.to_u16())
     let pos: u64 = 2
     for i in 0..count {
         let len = std.bytes.load_u16_le(bytes, pos).to_u64()
         let start = pos + 2
         let next = start + len
         if i >= start_idx && i < stop_excl {
-            vec_push_u16_le(mut out, len.to_u16())
+            out.push_u16_le(len.to_u16())
             out.push_bytes(bytes[start..next])
         }
         pos = next
@@ -136,7 +136,7 @@ priv fn list_packed_rem_into(bytes: [u8], rem_count: i64, target: [u8], mut out:
     let tlen = target.len()
     let removed: u64 = 0
     out.clear()
-    vec_push_u16_le(mut out, 0u16)
+    out.push_u16_le(0u16)
     if rem_count >= 0 {
         let limit: u64 = if rem_count == 0 { count } else { rem_count.to_u64() }
         let pos: u64 = 2
@@ -147,7 +147,7 @@ priv fn list_packed_rem_into(bytes: [u8], rem_count: i64, target: [u8], mut out:
             if removed < limit && len == tlen && std.bytes.eq(bytes[start..next], target) {
                 removed += 1
             } else {
-                vec_push_u16_le(mut out, len.to_u16())
+                out.push_u16_le(len.to_u16())
                 out.push_bytes(bytes[start..next])
             }
             pos = next
@@ -179,12 +179,12 @@ priv fn list_packed_rem_into(bytes: [u8], rem_count: i64, target: [u8], mut out:
                 let w = spans[j]
                 let s = w >> 32
                 let l = w & 0xffffffffu64
-                vec_push_u16_le(mut out, l.to_u16())
+                out.push_u16_le(l.to_u16())
                 out.push_bytes(bytes[s..s + l])
             }
         }
     }
-    vec_put_u16_le(mut out, 0, (count - removed).to_u16())
+    out.put_u16_le(0, (count - removed).to_u16())
     removed
 }
 
@@ -246,9 +246,9 @@ priv fn list_write_rec_at(mut data: Vec<u8>, pos: u64, elem: [u8]) {
         data[pos + 1 + len] = len.to_u8()
     } else {
         data[pos] = 255u8
-        vec_put_u32_le(mut data, pos + 1, len.to_u32())
+        data.put_u32_le(pos + 1, len.to_u32())
         std.Vec.copy_from_slice(mut data, pos + 5, elem, 0, len)
-        vec_put_u32_le(mut data, pos + 5 + len, len.to_u32())
+        data.put_u32_le(pos + 5 + len, len.to_u32())
         data[pos + 9 + len] = 255u8
     }
 }
@@ -261,9 +261,9 @@ priv fn list_push_rec_back(mut data: Vec<u8>, elem: [u8]) {
         data.push(len.to_u8())
     } else {
         data.push(255u8)
-        vec_push_u32_le(mut data, len.to_u32())
+        data.push_u32_le(len.to_u32())
         data.push_bytes(elem)
-        vec_push_u32_le(mut data, len.to_u32())
+        data.push_u32_le(len.to_u32())
         data.push(255u8)
     }
 }
@@ -283,11 +283,11 @@ priv fn list_val_reset(mut l: ListVal) {
 
 priv fn list_val_recompute_cost(mut l: ListVal) {
     let active_blocks = if l.blocks.len() > l.head { l.blocks.len() - l.head } else { 0 }
-    l.byte_cost = COLL_OVERHEAD + l.live_bytes + l.count * 2 + active_blocks * 24
+    l.byte_cost = COLL_OVERHEAD + l.live_bytes + l.count * 2 + active_blocks * std.mem.size_of<ListBlock>()
 }
 
 fn list_val_allocated_bytes(l: ListVal) -> u64 {
-    let total = l.blocks.cap() * 24
+    let total = l.blocks.cap() * std.mem.size_of<ListBlock>()
     for b in l.blocks {
         total += b.data.cap()
     }
@@ -721,7 +721,7 @@ priv fn list_packed_insert_into(bytes: [u8], pivot: [u8], elem: [u8], before: bo
     let count = list_packed_count(bytes)
     let inserted = false
     out.clear()
-    vec_push_u16_le(mut out, 0u16)
+    out.push_u16_le(0u16)
     let pos: u64 = 2
     for _ in 0..count {
         let len = std.bytes.load_u16_le(bytes, pos).to_u64()
@@ -730,26 +730,26 @@ priv fn list_packed_insert_into(bytes: [u8], pivot: [u8], elem: [u8], before: bo
         let cur = bytes[start..next]
         if !inserted && len == pivot.len() && std.bytes.eq(cur, pivot) {
             if before {
-                vec_push_u16_le(mut out, elem.len().to_u16())
+                out.push_u16_le(elem.len().to_u16())
                 out.push_bytes(elem)
-                vec_push_u16_le(mut out, len.to_u16())
+                out.push_u16_le(len.to_u16())
                 out.push_bytes(cur)
             } else {
-                vec_push_u16_le(mut out, len.to_u16())
+                out.push_u16_le(len.to_u16())
                 out.push_bytes(cur)
-                vec_push_u16_le(mut out, elem.len().to_u16())
+                out.push_u16_le(elem.len().to_u16())
                 out.push_bytes(elem)
             }
             inserted = true
         } else {
-            vec_push_u16_le(mut out, len.to_u16())
+            out.push_u16_le(len.to_u16())
             out.push_bytes(cur)
         }
         pos = next
     }
     if !inserted { return -1 }
     let new_count = count + 1
-    vec_put_u16_le(mut out, 0, new_count.to_u16())
+    out.put_u16_le(0, new_count.to_u16())
     new_count.to_i64()
 }
 
@@ -759,12 +759,12 @@ priv fn list_packed_can_insert(bytes: [u8], elem: [u8]) -> bool {
 
 priv fn list_demote_into(l: ListVal, mut out: Vec<u8>) {
     out.clear()
-    vec_push_u16_le(mut out, l.count.to_u16())
+    out.push_u16_le(l.count.to_u16())
     for bi in l.head..l.blocks.len() {
         let pos = l.blocks[bi].start.to_u64()
         for _ in 0..l.blocks[bi].n.to_u64() {
             let (ps, pl, nx) = list_decode_fwd(l.blocks[bi].data, pos)
-            vec_push_u16_le(mut out, pl.to_u16())
+            out.push_u16_le(pl.to_u16())
             out.push_bytes(l.blocks[bi].data[ps..ps + pl])
             pos = nx
         }

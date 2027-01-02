@@ -187,7 +187,7 @@ test "fuzz collection operations preserve expiry heap and memory accounting" {
             let _ = run_command(mut store, now, ["GEOADD", k, "13.36", "38.11", "c$v"])
         }
         assert store.expiring_count == store.exp_heap.len()
-        assert store.exp_pos.len() == store.exp_heap.len()
+        assert exp_pos_len(store) == store.exp_heap.len()
         let sum: u64 = 0
         for i in 0..store_len(store) {
             sum += entry_bytes_in_store(store, i)
@@ -200,7 +200,7 @@ test "fuzz collection operations preserve expiry heap and memory accounting" {
     assert store_len(store) == 0
     assert store.expiring_count == 0
     assert store.exp_heap.is_empty()
-    assert store.exp_pos.is_empty()
+    assert exp_pos_len(store) == 0
     assert store.used_bytes == 0
 }
 
@@ -262,11 +262,11 @@ test "fuzz RDB decoder and RESTORE handle mutated and truncated payloads" {
                     buf.truncate(cut)
                 }
                 b.clear(); sp.clear(); out.clear()
-                let p0 = b.len(); b.push_str("RESTORE"); sp.push(Span { start: p0, end: b.len() })
-                let p1 = b.len(); b.push_str("fk"); sp.push(Span { start: p1, end: b.len() })
-                let p2 = b.len(); b.push_str("0"); sp.push(Span { start: p2, end: b.len() })
-                let p3 = b.len(); b.push_bytes(buf); sp.push(Span { start: p3, end: b.len() })
-                let p4 = b.len(); b.push_str("REPLACE"); sp.push(Span { start: p4, end: b.len() })
+                let p0 = b.len(); b.push_str("RESTORE"); sp.push(Span.of(p0, b.len()))
+                let p1 = b.len(); b.push_str("fk"); sp.push(Span.of(p1, b.len()))
+                let p2 = b.len(); b.push_str("0"); sp.push(Span.of(p2, b.len()))
+                let p3 = b.len(); b.push_bytes(buf); sp.push(Span.of(p3, b.len()))
+                let p4 = b.len(); b.push_str("REPLACE"); sp.push(Span.of(p4, b.len()))
                 execute(mut seed_store, mut s, mut aof, mut pubsub, b, sp, 10, 1000, ServerStats {}, mut ctrl, mut out)
             } else {
                 // Pure garbage RDB bytes.

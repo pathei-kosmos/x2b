@@ -31,8 +31,10 @@ fn PoolRef.empty() -> PoolRef {
 @inline
 fn PoolRef.pack(chunk: u64, off: u64, len: u64) -> PoolRef {
     if len > CHUNK_SIZE {
+        assert chunk <= REF_DED_CHUNK_MASK && len <= POOL_MAX_DED_LEN
         PoolRef { raw: REF_DEDICATED_BIT | ((chunk & REF_DED_CHUNK_MASK) << REF_DED_CHUNK_SHIFT) | (len & REF_DED_LEN_MASK) }
     } else {
+        assert chunk <= REF_CHUNK_MASK && off <= REF_OFF_MASK && len <= CHUNK_SIZE
         PoolRef { raw: ((chunk & REF_CHUNK_MASK) << REF_CHUNK_SHIFT) | ((off & REF_OFF_MASK) << REF_OFF_SHIFT) | (len & REF_LEN_MASK) }
     }
 }

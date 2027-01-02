@@ -41,14 +41,25 @@ struct Invalid {}
 
 @derive(Copy)
 struct Span {
-    start: u64,
-    end: u64,
+    start: u32,
+    end: u32,
+}
+
+@inline(always)
+fn Span.of(start: u64, end: u64) -> Span {
+    assert start <= end && end <= std.u32.MAX.to_u64()
+    Span { start: start.to_u32(), end: end.to_u32() }
+}
+
+@inline(always)
+fn Span.len(s: Span) -> u64 {
+    (s.end - s.start).to_u64()
 }
 
 @inline(always)
 fn arg(bytes: [u8], spans: [Span], index: u64) -> [u8] from { bytes } {
     let s = spans[index]
-    bytes[s.start..s.end]
+    bytes[s.start.to_u64()..s.end.to_u64()]
 }
 
 @inline(always)
@@ -159,7 +170,9 @@ priv fn inline_has_escape(raw: [u8]) -> bool {
 @cold
 fn inline_materialize_escapes(bytes: [u8], spans: [Span], mut scratch: std.bytes.Bytes, mut out_spans: Vec<Span>) -> bool {
     let any = for sp in spans {
-        if sp.start > 0 && bytes[sp.start - 1] == '"' && inline_has_escape(bytes[sp.start..sp.end]) {
+        let st = sp.start.to_u64()
+        let en = sp.end.to_u64()
+        if st > 0 && bytes[st - 1] == '"' && inline_has_escape(bytes[st..en]) {
             break true
         }
     } else { false }
@@ -167,14 +180,16 @@ fn inline_materialize_escapes(bytes: [u8], spans: [Span], mut scratch: std.bytes
     scratch.clear()
     out_spans.clear()
     for sp in spans {
+        let st = sp.start.to_u64()
+        let en = sp.end.to_u64()
         let s = scratch.len()
-        let raw = bytes[sp.start..sp.end]
-        if sp.start > 0 && bytes[sp.start - 1] == '"' && inline_has_escape(raw) {
+        let raw = bytes[st..en]
+        if st > 0 && bytes[st - 1] == '"' && inline_has_escape(raw) {
             inline_unescape_bytes(raw, mut scratch)
         } else {
             scratch.push_bytes(raw)
         }
-        out_spans.push(Span { start: s, end: scratch.len() })
+        out_spans.push(Span.of(s, scratch.len()))
     }
     true
 }
@@ -182,6 +197,7 @@ fn inline_materialize_escapes(bytes: [u8], spans: [Span], mut scratch: std.bytes
 @cold
 priv fn read_inline(bytes: [u8], mut at: u64, mut spans: Vec<Span>, limits: Limits) fails { Incomplete, Invalid } {
     let len = bytes.len()
+    if len > std.u32.MAX.to_u64() { fail Invalid {} }
     let line_start = at
     let scan_end = if len - line_start > limits.bulk_limit + 1 { line_start + limits.bulk_limit + 1 } else { len }
     let nl_pos = std.bytes.find_byte(bytes, line_start, scan_end, '\n')
@@ -210,7 +226,7 @@ priv fn read_inline(bytes: [u8], mut at: u64, mut spans: Vec<Span>, limits: Limi
                 }
             }
             if p >= line_end { fail Invalid {} }
-            spans.push(Span { start, end: p })
+            spans.push(Span.of(start, p))
             p += 1
             if p < line_end && bytes[p] != ' ' && bytes[p] != '\t' {
                 fail Invalid {}
@@ -221,7 +237,7 @@ priv fn read_inline(bytes: [u8], mut at: u64, mut spans: Vec<Span>, limits: Limi
                 if bytes[p] == '"' || bytes[p] == '\'' { fail Invalid {} }
                 p += 1
             }
-            spans.push(Span { start, end: p })
+            spans.push(Span.of(start, p))
         }
     }
     at = nl_pos + 1
@@ -233,6 +249,7 @@ fn read_frame(bytes: [u8], mut at: u64, mut spans: Vec<Span>, limits: Limits) fa
     spans.clear()
     let len = bytes.len()
     if at >= len { fail Incomplete {} }
+    if len > std.u32.MAX.to_u64() { fail Invalid {} }
     if bytes[at] != '*' {
         read_inline(bytes, mut at, mut spans, limits)?
         return
@@ -242,7 +259,7 @@ fn read_frame(bytes: [u8], mut at: u64, mut spans: Vec<Span>, limits: Limits) fa
     for _ in 0..count {
         let n = length(bytes, mut at, '$', limits.bulk_limit)?
         if at > len || n > len - at { fail Incomplete {} }
-        spans.push(Span { start: at, end: at + n })
+        spans.push(Span.of(at, at + n))
         at += n
         crlf(bytes, mut at)?
     }

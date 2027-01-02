@@ -159,28 +159,37 @@ priv fn zset_add_mem_delta(
     let base: u64 = (if existing is .None { ENTRY_OVERHEAD + COLL_OVERHEAD + key_len } else { 0 }) + new_cnt * 24 + new_bytes
     let cur_len: u64 = 0
     let cur_small: u64 = 0
-    let cur_nodes: u64 = 0
-    let free_nodes: u64 = 0
+    let cur_leaves: u64 = 0
+    let free_leaves: u64 = 0
+    let cur_internals: u64 = 0
+    let free_internals: u64 = 0
     if existing is .Some(idx) {
         let z = store.zsets[store.entries[idx].val_word]
         cur_len = zset_val_len(z)
         cur_small = z.small.len()
-        cur_nodes = z.nodes.len()
-        free_nodes = z.free_nodes.len()
+        cur_leaves = z.leaves.len()
+        free_leaves = z.free_leaves.len()
+        cur_internals = z.internals.len()
+        free_internals = z.free_internals.len()
     }
     let after_len = cur_len + new_cnt
-    if cur_nodes == 0 && after_len <= ZSET_SMALL_MAX {
+    if cur_leaves == 0 && after_len <= ZSET_SMALL_MAX {
         return base + new_cnt * 4
     }
-    if cur_nodes == 0 {
-        let est_nodes = (after_len + ZSET_HALF - 1) / ZSET_HALF + after_len / (ZSET_HALF * ZSET_HALF) + 2
-        let tree_after = est_nodes * 128
+    let leaf_sz = std.mem.size_of<ZLeaf>()
+    let internal_sz = std.mem.size_of<ZInternal>()
+    if cur_leaves == 0 {
+        let est_leaves = (after_len + ZSET_HALF - 1) / ZSET_HALF + 1
+        let est_internals = after_len / (ZSET_HALF * ZSET_HALF) + 1
+        let tree_after = est_leaves * leaf_sz + est_internals * internal_sz
         let tree_before = cur_small * 4
         return base + (if tree_after > tree_before { tree_after - tree_before } else { 0 })
     }
-    let extra_nodes = (new_cnt + ZSET_HALF - 1) / ZSET_HALF + 1
-    let net_nodes = if extra_nodes > free_nodes { extra_nodes - free_nodes } else { 0 }
-    base + net_nodes * 128
+    let extra_leaves = (new_cnt + ZSET_HALF - 1) / ZSET_HALF
+    let net_leaves = if extra_leaves > free_leaves { extra_leaves - free_leaves } else { 0 }
+    let extra_internals = new_cnt / (ZSET_HALF * ZSET_HALF) + (if cur_internals == 0 { 1 } else { 0 })
+    let net_internals = if extra_internals > free_internals { extra_internals - free_internals } else { 0 }
+    base + net_leaves * leaf_sz + net_internals * internal_sz
 }
 
 // ZADD and GEOADD both store the member at the end of each tuple.

@@ -576,7 +576,7 @@ priv fn exec_sort_cmd(
                 continue
             }
             for gsp in get_pats {
-                let pat = bytes[gsp.start..gsp.end]
+                let pat = bytes[gsp.start.to_u64()..gsp.end.to_u64()]
                 if std.bytes.eq(pat, "#") {
                     list_val_push_back(mut result, elem)?
                 } else {
@@ -612,7 +612,7 @@ priv fn exec_sort_cmd(
         let elem = elems[order[oi]]
         if use_gets {
             for gsp in get_pats {
-                let gpat = bytes[gsp.start..gsp.end]
+                let gpat = bytes[gsp.start.to_u64()..gsp.end.to_u64()]
                 if std.bytes.eq(gpat, "#") {
                     bulk(mut out, elem)
                 } else {

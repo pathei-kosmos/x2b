@@ -222,20 +222,20 @@ test "WATCH handles expired keys and the key cap, RESET drops pending pubsub, PU
         let exec_arr = {
             let b = std.bytes.Bytes.new()
             b.push_str("PSUBSCRIBEa*")
-            execute(mut store, mut sub, mut aof, mut ps, b, [Span { start: 0, end: 10 }, Span { start: 10, end: 12 }], 0, 0, ServerStats {}, mut ctrl, mut out)
+            execute(mut store, mut sub, mut aof, mut ps, b, [Span.of(0, 10), Span.of(10, 12)], 0, 0, ServerStats {}, mut ctrl, mut out)
             b.clear(); b.push_str("PSUBSCRIBEa*")
-            execute(mut store, mut sub2, mut aof, mut ps, b, [Span { start: 0, end: 10 }, Span { start: 10, end: 12 }], 0, 0, ServerStats {}, mut ctrl, mut out)
+            execute(mut store, mut sub2, mut aof, mut ps, b, [Span.of(0, 10), Span.of(10, 12)], 0, 0, ServerStats {}, mut ctrl, mut out)
             b.clear(); b.push_str("PUBSUBNUMPAT")
             out.clear()
-            execute(mut store, mut pub_s, mut aof, mut ps, b, [Span { start: 0, end: 6 }, Span { start: 6, end: 12 }], 0, 0, ServerStats {}, mut ctrl, mut out)
+            execute(mut store, mut pub_s, mut aof, mut ps, b, [Span.of(0, 6), Span.of(6, 12)], 0, 0, ServerStats {}, mut ctrl, mut out)
             assert out.to_str()? == ":1\r\n"
             b.clear(); b.push_str("PUBLISHabhi")
             out.clear()
-            execute(mut store, mut pub_s, mut aof, mut ps, b, [Span { start: 0, end: 7 }, Span { start: 7, end: 9 }, Span { start: 9, end: 11 }], 0, 0, ServerStats {}, mut ctrl, mut out)
+            execute(mut store, mut pub_s, mut aof, mut ps, b, [Span.of(0, 7), Span.of(7, 9), Span.of(9, 11)], 0, 0, ServerStats {}, mut ctrl, mut out)
             assert ps.pending.len() == 1 && ps.pending[0].targets.len() == 2
             b.clear(); b.push_str("RESET")
             out.clear()
-            execute(mut store, mut sub, mut aof, mut ps, b, [Span { start: 0, end: 5 }], 0, 0, ServerStats {}, mut ctrl, mut out)
+            execute(mut store, mut sub, mut aof, mut ps, b, [Span.of(0, 5)], 0, 0, ServerStats {}, mut ctrl, mut out)
             assert out.to_str()? == "+RESET\r\n"
             assert ps.pending.len() == 1
             assert ps.pending[0].targets.len() == 1 && ps.pending[0].targets[0] == 51
@@ -271,15 +271,15 @@ test "1 MiB string SET/GET, dedicated chunk release on DEL, and 200-arg MSET" {
     let mbuf = std.bytes.Bytes.new()
     let mspans: Vec<Span> = []
     mbuf.push_str("MSET")
-    mspans.push(Span { start: 0, end: 4 })
+    mspans.push(Span.of(0, 4))
     for i in 0..100 {
         let ks = mbuf.len()
         mbuf.push_str("mk:")
         mbuf.push_u64(i)
-        mspans.push(Span { start: ks, end: mbuf.len() })
+        mspans.push(Span.of(ks, mbuf.len()))
         let vs = mbuf.len()
         mbuf.push_str("v")
-        mspans.push(Span { start: vs, end: mbuf.len() })
+        mspans.push(Span.of(vs, mbuf.len()))
     }
     provide { std.sys.MemFs() } {
         let aof = aof_disabled()

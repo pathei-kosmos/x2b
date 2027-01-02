@@ -10,6 +10,18 @@ priv const ZSET_HALF: u64 = 16
 priv const ZSET_SMALL_MAX: u64 = 128
 priv const ZSET_DEMOTE: u64 = 64
 priv const ZNO_NODE: u32 = 0xffffffffu32
+priv const ZINTERNAL_BIT: u32 = 0x80000000u32
+priv const ZNODE_IDX_MASK: u32 = 0x7fffffffu32
+
+@inline
+priv fn znode_is_leaf(nid: u32) -> bool {
+    (nid & ZINTERNAL_BIT) == 0u32
+}
+
+@inline
+priv fn znode_idx(nid: u32) -> u64 {
+    (nid & ZNODE_IDX_MASK).to_u64()
+}
 
 @derive(Copy)
 struct ZMember {
@@ -25,14 +37,19 @@ priv struct ZChild {
     count: u32,
 }
 
-priv struct ZNode {
-    is_leaf: bool = true,
+priv struct ZLeaf {
+    len: u32 = 0u32,
+    prev: u32 = ZNO_NODE,
+    next: u32 = ZNO_NODE,
+    scores: [f64; 32] = [0.0; 32],
+    ids: [u32; 32] = [0u32; 32],
+}
+
+priv struct ZInternal {
     len: u32 = 0u32,
     scores: [f64; 32] = [0.0; 32],
     ids: [u32; 32] = [0u32; 32],
-    children: Vec<ZChild> = [],
-    prev: u32 = ZNO_NODE,
-    next: u32 = ZNO_NODE,
+    children: [ZChild; 32] = [ZChild { id: ZNO_NODE, count: 0u32 }; 32],
 }
 
 struct ZSetVal {
@@ -42,8 +59,10 @@ struct ZSetVal {
     ctrl: Vec<u8> = [],
     slots: Vec<u32> = [],
     small: Vec<u32> = [],
-    nodes: Vec<ZNode> = [],
-    free_nodes: Vec<u32> = [],
+    leaves: Vec<ZLeaf> = [],
+    free_leaves: Vec<u32> = [],
+    internals: Vec<ZInternal> = [],
+    free_internals: Vec<u32> = [],
     root: u32 = ZNO_NODE,
     first_leaf: u32 = ZNO_NODE,
     last_leaf: u32 = ZNO_NODE,
@@ -62,8 +81,10 @@ priv fn zset_val_reset(mut z: ZSetVal) {
     z.ctrl = []
     z.slots = []
     z.small = []
-    z.nodes = []
-    z.free_nodes = []
+    z.leaves = []
+    z.free_leaves = []
+    z.internals = []
+    z.free_internals = []
     z.root = ZNO_NODE
     z.first_leaf = ZNO_NODE
     z.last_leaf = ZNO_NODE
@@ -71,16 +92,22 @@ priv fn zset_val_reset(mut z: ZSetVal) {
 }
 
 priv fn zset_val_recompute_cost(mut z: ZSetVal) {
-    let tree_cost = z.nodes.len() * 128 + z.small.len() * 4
-    z.byte_cost = COLL_OVERHEAD + z.live_bytes + z.members.len() * 24 + tree_cost
+    let live_leaves = z.leaves.len() - z.free_leaves.len()
+    let live_internals = z.internals.len() - z.free_internals.len()
+    let tree_cost = live_leaves * std.mem.size_of<ZLeaf>() + live_internals * std.mem.size_of<ZInternal>() + z.small.len() * 4
+    z.byte_cost = COLL_OVERHEAD + z.live_bytes + z.members.len() * std.mem.size_of<ZMember>() + tree_cost
 }
 
 fn zset_val_allocated_bytes(z: ZSetVal) -> u64 {
-    let total = z.data.cap() + z.members.cap() * 24 + z.ctrl.cap() + z.slots.cap() * 4 + z.small.cap() * 4 + z.nodes.cap() * std.mem.size_of<ZNode>()
-    for nd in z.nodes {
-        total += nd.children.cap() * 8
-    }
-    total
+    z.data.cap()
+        + z.members.cap() * std.mem.size_of<ZMember>()
+        + z.ctrl.cap()
+        + z.slots.cap() * 4
+        + z.small.cap() * 4
+        + z.leaves.cap() * std.mem.size_of<ZLeaf>()
+        + z.internals.cap() * std.mem.size_of<ZInternal>()
+        + z.free_leaves.cap() * 4
+        + z.free_internals.cap() * 4
 }
 
 fn zset_val_len(z: ZSetVal) -> u64 {
@@ -278,53 +305,92 @@ fn zset_val_can_fit_arena(z: ZSetVal, add_bytes: u64) -> bool {
     add_bytes <= ARENA_MAX_BYTES && z.live_bytes <= ARENA_MAX_BYTES - add_bytes
 }
 
-// B+ tree node arena helpers
+// B+ tree separate leaf and internal node arenas
 
-priv fn znode_alloc(mut z: ZSetVal, is_leaf: bool) -> u32 {
-    if !z.free_nodes.is_empty() {
-        let last = z.free_nodes.len() - 1
-        let nid = z.free_nodes[last]
-        z.free_nodes.truncate(last)
-        z.nodes[nid.to_u64()].is_leaf = is_leaf
-        z.nodes[nid.to_u64()].len = 0u32
-        z.nodes[nid.to_u64()].children.clear()
-        z.nodes[nid.to_u64()].prev = ZNO_NODE
-        z.nodes[nid.to_u64()].next = ZNO_NODE
-        nid
+priv fn zleaf_alloc(mut z: ZSetVal) -> u32 {
+    if !z.free_leaves.is_empty() {
+        let last = z.free_leaves.len() - 1
+        let lid = z.free_leaves[last]
+        z.free_leaves.truncate(last)
+        let lu = znode_idx(lid)
+        z.leaves[lu].len = 0u32
+        z.leaves[lu].prev = ZNO_NODE
+        z.leaves[lu].next = ZNO_NODE
+        lid
     } else {
-        let nid = z.nodes.len().to_u32()
-        z.nodes.push(ZNode { is_leaf })
-        nid
+        let lid = z.leaves.len().to_u32()
+        z.leaves.push(ZLeaf {})
+        lid
     }
 }
 
-priv fn znode_free(mut z: ZSetVal, nid: u32) {
-    z.nodes[nid.to_u64()].len = 0u32
-    z.nodes[nid.to_u64()].children = []
-    z.nodes[nid.to_u64()].prev = ZNO_NODE
-    z.nodes[nid.to_u64()].next = ZNO_NODE
-    z.free_nodes.push(nid)
+priv fn zleaf_free(mut z: ZSetVal, lid: u32) {
+    let lu = znode_idx(lid)
+    z.leaves[lu].len = 0u32
+    z.leaves[lu].prev = ZNO_NODE
+    z.leaves[lu].next = ZNO_NODE
+    z.free_leaves.push(lid)
+}
+
+priv fn zinternal_alloc(mut z: ZSetVal) -> u32 {
+    if !z.free_internals.is_empty() {
+        let last = z.free_internals.len() - 1
+        let iid = z.free_internals[last]
+        z.free_internals.truncate(last)
+        let iu = znode_idx(iid)
+        z.internals[iu].len = 0u32
+        iid
+    } else {
+        let iid = z.internals.len().to_u32() | ZINTERNAL_BIT
+        z.internals.push(ZInternal {})
+        iid
+    }
+}
+
+priv fn zinternal_free(mut z: ZSetVal, iid: u32) {
+    let iu = znode_idx(iid)
+    z.internals[iu].len = 0u32
+    z.free_internals.push(iid)
 }
 
 priv fn znode_subtree_count(z: ZSetVal, nid: u32) -> u32 {
-    let nd = z.nodes[nid.to_u64()]
-    if nd.is_leaf { return nd.len }
+    if znode_is_leaf(nid) { return z.leaves[znode_idx(nid)].len }
+    let iu = znode_idx(nid)
+    let n_ch = z.internals[iu].len.to_u64() + 1
     let sum: u32 = 0u32
-    for c in nd.children {
-        sum += c.count
+    for k in 0..n_ch {
+        sum += z.internals[iu].children[k].count
     }
     sum
 }
 
 @inline
+priv fn zscores_eq_range(scores: [f64], n: u64, score: f64) -> (u64, u64) {
+    let target = std.simd.f64x4.splat(score)
+    let lt_mask: u32 = 0u32
+    let eq_mask: u32 = 0u32
+    let i: u64 = 0
+    while i < 32 && i < n {
+        let v = std.simd.f64x4.load_slice(scores, i)
+        let sh = i.to_u32()
+        lt_mask = lt_mask | (std.simd.boolx4.bitmask(v < target) << sh)
+        eq_mask = eq_mask | (std.simd.boolx4.bitmask(v == target) << sh)
+        i += 4
+    }
+    let valid_mask: u32 = if n >= 32 { 0xffffffffu32 } else { (1u32 << n.to_u32()) - 1u32 }
+    let lo = std.u32.popcount(lt_mask & valid_mask).to_u64()
+    let eq_n = std.u32.popcount(eq_mask & valid_mask).to_u64()
+    (lo, lo + eq_n)
+}
+
+@inline
 priv fn znode_find_child(z: ZSetVal, nid: u32, score: f64, member: [u8]) -> u64 {
-    let n = z.nodes[nid.to_u64()].len.to_u64()
-    let lo: u64 = 0
-    let hi = n
+    let iu = znode_idx(nid)
+    let n = z.internals[iu].len.to_u64()
+    let (lo, hi) = zscores_eq_range(z.internals[iu].scores, n, score)
     while lo < hi {
         let mid = lo + (hi - lo) / 2
-        let cmp = zcmp_sep(z, z.nodes[nid.to_u64()].scores[mid], z.nodes[nid.to_u64()].ids[mid], score, member)
-        match cmp {
+        match std.bytes.cmp(zmember_bytes(z, z.internals[iu].ids[mid].to_u64()), member) {
             .Less | .Equal => lo = mid + 1,
             .Greater => hi = mid,
         }
@@ -334,11 +400,12 @@ priv fn znode_find_child(z: ZSetVal, nid: u32, score: f64, member: [u8]) -> u64 
 
 @inline
 priv fn znode_leaf_bsearch(z: ZSetVal, nid: u32, score: f64, member: [u8]) -> u64 {
-    let lo: u64 = 0
-    let hi = z.nodes[nid.to_u64()].len.to_u64()
+    let lu = znode_idx(nid)
+    let n = z.leaves[lu].len.to_u64()
+    let (lo, hi) = zscores_eq_range(z.leaves[lu].scores, n, score)
     while lo < hi {
         let mid = lo + (hi - lo) / 2
-        match zcmp_sep(z, z.nodes[nid.to_u64()].scores[mid], z.nodes[nid.to_u64()].ids[mid], score, member) {
+        match std.bytes.cmp(zmember_bytes(z, z.leaves[lu].ids[mid].to_u64()), member) {
             .Less => lo = mid + 1,
             .Equal | .Greater => hi = mid,
         }
@@ -347,12 +414,12 @@ priv fn znode_leaf_bsearch(z: ZSetVal, nid: u32, score: f64, member: [u8]) -> u6
 }
 
 priv fn znode_split_child(mut z: ZSetVal, parent_id: u32, ci: u64) {
-    let child_id = z.nodes[parent_id.to_u64()].children[ci].id
-    let child_u = child_id.to_u64()
-    let is_leaf = z.nodes[child_u].is_leaf
-    let right_id = znode_alloc(mut z, is_leaf)
-    let right_u = right_id.to_u64()
+    let pu = znode_idx(parent_id)
+    let child_id = z.internals[pu].children[ci].id
+    let child_u = znode_idx(child_id)
+    let is_leaf = znode_is_leaf(child_id)
 
+    let right_id: u32 = 0u32
     let sep_score: f64 = 0.0
     let sep_id: u32 = 0u32
     let left_count: u32 = 0u32
@@ -360,112 +427,119 @@ priv fn znode_split_child(mut z: ZSetVal, parent_id: u32, ci: u64) {
 
     if is_leaf {
         // Leaf has len == ZSET_CAP (32): split 16 | 16, promote right[0] as separator.
+        right_id = zleaf_alloc(mut z)
+        let right_u = znode_idx(right_id)
         for k in 0..ZSET_HALF {
             let src = ZSET_HALF + k
-            z.nodes[right_u].scores[k] = z.nodes[child_u].scores[src]
-            z.nodes[right_u].ids[k] = z.nodes[child_u].ids[src]
+            z.leaves[right_u].scores[k] = z.leaves[child_u].scores[src]
+            z.leaves[right_u].ids[k] = z.leaves[child_u].ids[src]
         }
-        z.nodes[child_u].len = ZSET_HALF.to_u32()
-        z.nodes[right_u].len = ZSET_HALF.to_u32()
-        let old_next = z.nodes[child_u].next
-        z.nodes[right_u].prev = child_id
-        z.nodes[right_u].next = old_next
-        z.nodes[child_u].next = right_id
+        z.leaves[child_u].len = ZSET_HALF.to_u32()
+        z.leaves[right_u].len = ZSET_HALF.to_u32()
+        let old_next = z.leaves[child_u].next
+        z.leaves[right_u].prev = child_id
+        z.leaves[right_u].next = old_next
+        z.leaves[child_u].next = right_id
         if old_next != ZNO_NODE {
-            z.nodes[old_next.to_u64()].prev = right_id
+            z.leaves[znode_idx(old_next)].prev = right_id
         } else {
             z.last_leaf = right_id
         }
-        sep_score = z.nodes[right_u].scores[0]
-        sep_id = z.nodes[right_u].ids[0]
+        sep_score = z.leaves[right_u].scores[0]
+        sep_id = z.leaves[right_u].ids[0]
         left_count = ZSET_HALF.to_u32()
         right_count = ZSET_HALF.to_u32()
     } else {
         // Internal has len == ZSET_CAP - 1 (31) and 32 children: split 15 | promote[15] | 15, children 16 | 16.
+        right_id = zinternal_alloc(mut z)
+        let right_u = znode_idx(right_id)
         let mid: u64 = ZSET_HALF - 1
-        sep_score = z.nodes[child_u].scores[mid]
-        sep_id = z.nodes[child_u].ids[mid]
+        sep_score = z.internals[child_u].scores[mid]
+        sep_id = z.internals[child_u].ids[mid]
         for k in 0..mid {
             let src = mid + 1 + k
-            z.nodes[right_u].scores[k] = z.nodes[child_u].scores[src]
-            z.nodes[right_u].ids[k] = z.nodes[child_u].ids[src]
+            z.internals[right_u].scores[k] = z.internals[child_u].scores[src]
+            z.internals[right_u].ids[k] = z.internals[child_u].ids[src]
         }
-        let rchildren: Vec<ZChild> = Vec.with_capacity(ZSET_CAP)
-        for k in ZSET_HALF..ZSET_CAP {
-            let ch = z.nodes[child_u].children[k]
-            right_count += ch.count
-            rchildren.push(ch)
+        for k in 0..ZSET_HALF {
+            let lch = z.internals[child_u].children[k]
+            left_count += lch.count
+            let rch = z.internals[child_u].children[ZSET_HALF + k]
+            right_count += rch.count
+            z.internals[right_u].children[k] = rch
         }
-        z.nodes[child_u].children.truncate(ZSET_HALF)
-        for ch in z.nodes[child_u].children {
-            left_count += ch.count
-        }
-        z.nodes[child_u].len = mid.to_u32()
-        z.nodes[right_u].len = mid.to_u32()
-        z.nodes[right_u].children = move rchildren
+        z.internals[child_u].len = mid.to_u32()
+        z.internals[right_u].len = mid.to_u32()
     }
 
-    let pu = parent_id.to_u64()
-    let plen = z.nodes[pu].len.to_u64()
+    let plen = z.internals[pu].len.to_u64()
     let j = plen
     while j > ci {
-        z.nodes[pu].scores[j] = z.nodes[pu].scores[j - 1]
-        z.nodes[pu].ids[j] = z.nodes[pu].ids[j - 1]
+        z.internals[pu].scores[j] = z.internals[pu].scores[j - 1]
+        z.internals[pu].ids[j] = z.internals[pu].ids[j - 1]
         j -= 1
     }
-    z.nodes[pu].scores[ci] = sep_score
-    z.nodes[pu].ids[ci] = sep_id
-    z.nodes[pu].len = (plen + 1).to_u32()
-    z.nodes[pu].children[ci].count = left_count
-    try {
-        z.nodes[pu].children.insert(ci + 1, ZChild { id: right_id, count: right_count })?
-    } catch {
-        std.NotFound {} => z.nodes[pu].children.push(ZChild { id: right_id, count: right_count }),
+    let cj = plen + 1
+    while cj > ci + 1 {
+        z.internals[pu].children[cj] = z.internals[pu].children[cj - 1]
+        cj -= 1
     }
+    z.internals[pu].scores[ci] = sep_score
+    z.internals[pu].ids[ci] = sep_id
+    z.internals[pu].len = (plen + 1).to_u32()
+    z.internals[pu].children[ci].count = left_count
+    z.internals[pu].children[ci + 1] = ZChild { id: right_id, count: right_count }
 }
 
 priv fn znode_insert_nonfull(mut z: ZSetVal, nid: u32, id: u32, score: f64, member: [u8]) {
     let cur = nid
     while true {
-        let cu = cur.to_u64()
-        if z.nodes[cu].is_leaf {
-            let len = z.nodes[cu].len.to_u64()
+        if znode_is_leaf(cur) {
+            let cu = znode_idx(cur)
+            let len = z.leaves[cu].len.to_u64()
             let pos = znode_leaf_bsearch(z, cur, score, member)
             let j = len
             while j > pos {
-                z.nodes[cu].scores[j] = z.nodes[cu].scores[j - 1]
-                z.nodes[cu].ids[j] = z.nodes[cu].ids[j - 1]
+                z.leaves[cu].scores[j] = z.leaves[cu].scores[j - 1]
+                z.leaves[cu].ids[j] = z.leaves[cu].ids[j - 1]
                 j -= 1
             }
-            z.nodes[cu].scores[pos] = score
-            z.nodes[cu].ids[pos] = id
-            z.nodes[cu].len = (len + 1).to_u32()
+            z.leaves[cu].scores[pos] = score
+            z.leaves[cu].ids[pos] = id
+            z.leaves[cu].len = (len + 1).to_u32()
             return
         }
+        let cu = znode_idx(cur)
         let ci = znode_find_child(z, cur, score, member)
-        let ch_id = z.nodes[cu].children[ci].id
-        let ch_u = ch_id.to_u64()
-        let full_at: u64 = if z.nodes[ch_u].is_leaf { ZSET_CAP } else { ZSET_CAP - 1 }
-        if z.nodes[ch_u].len.to_u64() == full_at {
+        let ch_id = z.internals[cu].children[ci].id
+        let is_full = if znode_is_leaf(ch_id) {
+            z.leaves[znode_idx(ch_id)].len.to_u64() == ZSET_CAP
+        } else {
+            z.internals[znode_idx(ch_id)].len.to_u64() == ZSET_CAP - 1
+        }
+        if is_full {
             znode_split_child(mut z, cur, ci)
-            match zcmp_sep(z, z.nodes[cu].scores[ci], z.nodes[cu].ids[ci], score, member) {
+            match zcmp_sep(z, z.internals[cu].scores[ci], z.internals[cu].ids[ci], score, member) {
                 .Less | .Equal => ci += 1,
                 .Greater => {},
             }
         }
-        z.nodes[cu].children[ci].count += 1u32
-        cur = z.nodes[cu].children[ci].id
+        z.internals[cu].children[ci].count += 1u32
+        cur = z.internals[cu].children[ci].id
     }
 }
 
 priv fn zset_tree_insert(mut z: ZSetVal, id: u32, score: f64, member: [u8]) {
-    let ru = z.root.to_u64()
-    let full_at: u64 = if z.nodes[ru].is_leaf { ZSET_CAP } else { ZSET_CAP - 1 }
-    if z.nodes[ru].len.to_u64() == full_at {
+    let root_full = if znode_is_leaf(z.root) {
+        z.leaves[znode_idx(z.root)].len.to_u64() == ZSET_CAP
+    } else {
+        z.internals[znode_idx(z.root)].len.to_u64() == ZSET_CAP - 1
+    }
+    if root_full {
         let old_root = z.root
         let old_count = znode_subtree_count(z, old_root)
-        let new_root = znode_alloc(mut z, false)
-        z.nodes[new_root.to_u64()].children = [ZChild { id: old_root, count: old_count }]
+        let new_root = zinternal_alloc(mut z)
+        z.internals[znode_idx(new_root)].children[0] = ZChild { id: old_root, count: old_count }
         z.root = new_root
         znode_split_child(mut z, new_root, 0)
     }
@@ -474,9 +548,11 @@ priv fn zset_tree_insert(mut z: ZSetVal, id: u32, score: f64, member: [u8]) {
 
 priv fn zset_promote_to_tree(mut z: ZSetVal) {
     let items = std.mem.replace(mut z.small, [])
-    z.nodes = []
-    z.free_nodes = []
-    let leaf = znode_alloc(mut z, true)
+    z.leaves = []
+    z.free_leaves = []
+    z.internals = []
+    z.free_internals = []
+    let leaf = zleaf_alloc(mut z)
     z.root = leaf
     z.first_leaf = leaf
     z.last_leaf = leaf
@@ -491,15 +567,17 @@ priv fn zset_demote_to_small(mut z: ZSetVal) {
     let small: Vec<u32> = Vec.with_capacity(z.members.len())
     let leaf = z.first_leaf
     while leaf != ZNO_NODE {
-        let lu = leaf.to_u64()
-        for j in 0..z.nodes[lu].len.to_u64() {
-            small.push(z.nodes[lu].ids[j])
+        let lu = znode_idx(leaf)
+        for j in 0..z.leaves[lu].len.to_u64() {
+            small.push(z.leaves[lu].ids[j])
         }
-        leaf = z.nodes[lu].next
+        leaf = z.leaves[lu].next
     }
     z.small = move small
-    z.nodes = []
-    z.free_nodes = []
+    z.leaves = []
+    z.free_leaves = []
+    z.internals = []
+    z.free_internals = []
     z.root = ZNO_NODE
     z.first_leaf = ZNO_NODE
     z.last_leaf = ZNO_NODE
@@ -513,187 +591,194 @@ priv struct ZMinUpdate {
 }
 
 priv fn znode_rebalance_child(mut z: ZSetVal, parent_id: u32, ci: u64) {
-    let pu = parent_id.to_u64()
-    let ch_id = z.nodes[pu].children[ci].id
-    let ch_u = ch_id.to_u64()
-    let is_leaf = z.nodes[ch_u].is_leaf
+    let pu = znode_idx(parent_id)
+    let ch_id = z.internals[pu].children[ci].id
+    let ch_u = znode_idx(ch_id)
+    let is_leaf = znode_is_leaf(ch_id)
     let min_keys: u64 = if is_leaf { ZSET_HALF - 1 } else { ZSET_HALF - 2 }
-    if z.nodes[ch_u].len.to_u64() >= min_keys { return }
+    let ch_len = if is_leaf { z.leaves[ch_u].len.to_u64() } else { z.internals[ch_u].len.to_u64() }
+    if ch_len >= min_keys { return }
 
-    let num_children = z.nodes[pu].children.len()
+    let plen = z.internals[pu].len.to_u64()
+    let num_children = plen + 1
     // Try borrow from right sibling.
     if ci + 1 < num_children {
-        let r_id = z.nodes[pu].children[ci + 1].id
-        let r_u = r_id.to_u64()
-        if z.nodes[r_u].len.to_u64() > min_keys {
+        let r_id = z.internals[pu].children[ci + 1].id
+        let r_u = znode_idx(r_id)
+        let r_len = if is_leaf { z.leaves[r_u].len.to_u64() } else { z.internals[r_u].len.to_u64() }
+        if r_len > min_keys {
             if is_leaf {
-                let c_len = z.nodes[ch_u].len.to_u64()
-                z.nodes[ch_u].scores[c_len] = z.nodes[r_u].scores[0]
-                z.nodes[ch_u].ids[c_len] = z.nodes[r_u].ids[0]
-                z.nodes[ch_u].len = (c_len + 1).to_u32()
-                let r_len = z.nodes[r_u].len.to_u64()
+                z.leaves[ch_u].scores[ch_len] = z.leaves[r_u].scores[0]
+                z.leaves[ch_u].ids[ch_len] = z.leaves[r_u].ids[0]
+                z.leaves[ch_u].len = (ch_len + 1).to_u32()
                 for k in 0..r_len - 1 {
-                    z.nodes[r_u].scores[k] = z.nodes[r_u].scores[k + 1]
-                    z.nodes[r_u].ids[k] = z.nodes[r_u].ids[k + 1]
+                    z.leaves[r_u].scores[k] = z.leaves[r_u].scores[k + 1]
+                    z.leaves[r_u].ids[k] = z.leaves[r_u].ids[k + 1]
                 }
-                z.nodes[r_u].len = (r_len - 1).to_u32()
-                z.nodes[pu].scores[ci] = z.nodes[r_u].scores[0]
-                z.nodes[pu].ids[ci] = z.nodes[r_u].ids[0]
-                z.nodes[pu].children[ci].count += 1u32
-                z.nodes[pu].children[ci + 1].count -= 1u32
+                z.leaves[r_u].len = (r_len - 1).to_u32()
+                z.internals[pu].scores[ci] = z.leaves[r_u].scores[0]
+                z.internals[pu].ids[ci] = z.leaves[r_u].ids[0]
+                z.internals[pu].children[ci].count += 1u32
+                z.internals[pu].children[ci + 1].count -= 1u32
             } else {
-                let c_len = z.nodes[ch_u].len.to_u64()
-                z.nodes[ch_u].scores[c_len] = z.nodes[pu].scores[ci]
-                z.nodes[ch_u].ids[c_len] = z.nodes[pu].ids[ci]
-                z.nodes[ch_u].len = (c_len + 1).to_u32()
-                let moved_ch = try { z.nodes[r_u].children.remove(0)? } catch { std.NotFound {} => return }
-                z.nodes[ch_u].children.push(moved_ch)
-                z.nodes[pu].scores[ci] = z.nodes[r_u].scores[0]
-                z.nodes[pu].ids[ci] = z.nodes[r_u].ids[0]
-                let r_len = z.nodes[r_u].len.to_u64()
+                let moved_ch = z.internals[r_u].children[0]
+                z.internals[ch_u].scores[ch_len] = z.internals[pu].scores[ci]
+                z.internals[ch_u].ids[ch_len] = z.internals[pu].ids[ci]
+                z.internals[ch_u].children[ch_len + 1] = moved_ch
+                z.internals[ch_u].len = (ch_len + 1).to_u32()
+                z.internals[pu].scores[ci] = z.internals[r_u].scores[0]
+                z.internals[pu].ids[ci] = z.internals[r_u].ids[0]
                 for k in 0..r_len - 1 {
-                    z.nodes[r_u].scores[k] = z.nodes[r_u].scores[k + 1]
-                    z.nodes[r_u].ids[k] = z.nodes[r_u].ids[k + 1]
+                    z.internals[r_u].scores[k] = z.internals[r_u].scores[k + 1]
+                    z.internals[r_u].ids[k] = z.internals[r_u].ids[k + 1]
                 }
-                z.nodes[r_u].len = (r_len - 1).to_u32()
-                z.nodes[pu].children[ci].count += moved_ch.count
-                z.nodes[pu].children[ci + 1].count -= moved_ch.count
+                for k in 0..r_len {
+                    z.internals[r_u].children[k] = z.internals[r_u].children[k + 1]
+                }
+                z.internals[r_u].len = (r_len - 1).to_u32()
+                z.internals[pu].children[ci].count += moved_ch.count
+                z.internals[pu].children[ci + 1].count -= moved_ch.count
             }
             return
         }
     }
     // Try borrow from left sibling.
     if ci > 0 {
-        let l_id = z.nodes[pu].children[ci - 1].id
-        let l_u = l_id.to_u64()
-        if z.nodes[l_u].len.to_u64() > min_keys {
+        let l_id = z.internals[pu].children[ci - 1].id
+        let l_u = znode_idx(l_id)
+        let l_len = if is_leaf { z.leaves[l_u].len.to_u64() } else { z.internals[l_u].len.to_u64() }
+        if l_len > min_keys {
             if is_leaf {
-                let c_len = z.nodes[ch_u].len.to_u64()
-                let j = c_len
+                let j = ch_len
                 while j > 0 {
-                    z.nodes[ch_u].scores[j] = z.nodes[ch_u].scores[j - 1]
-                    z.nodes[ch_u].ids[j] = z.nodes[ch_u].ids[j - 1]
+                    z.leaves[ch_u].scores[j] = z.leaves[ch_u].scores[j - 1]
+                    z.leaves[ch_u].ids[j] = z.leaves[ch_u].ids[j - 1]
                     j -= 1
                 }
-                let l_last = z.nodes[l_u].len.to_u64() - 1
-                z.nodes[ch_u].scores[0] = z.nodes[l_u].scores[l_last]
-                z.nodes[ch_u].ids[0] = z.nodes[l_u].ids[l_last]
-                z.nodes[ch_u].len = (c_len + 1).to_u32()
-                z.nodes[l_u].len = l_last.to_u32()
-                z.nodes[pu].scores[ci - 1] = z.nodes[ch_u].scores[0]
-                z.nodes[pu].ids[ci - 1] = z.nodes[ch_u].ids[0]
-                z.nodes[pu].children[ci].count += 1u32
-                z.nodes[pu].children[ci - 1].count -= 1u32
+                let l_last = l_len - 1
+                z.leaves[ch_u].scores[0] = z.leaves[l_u].scores[l_last]
+                z.leaves[ch_u].ids[0] = z.leaves[l_u].ids[l_last]
+                z.leaves[ch_u].len = (ch_len + 1).to_u32()
+                z.leaves[l_u].len = l_last.to_u32()
+                z.internals[pu].scores[ci - 1] = z.leaves[ch_u].scores[0]
+                z.internals[pu].ids[ci - 1] = z.leaves[ch_u].ids[0]
+                z.internals[pu].children[ci].count += 1u32
+                z.internals[pu].children[ci - 1].count -= 1u32
             } else {
-                let c_len = z.nodes[ch_u].len.to_u64()
-                let j = c_len
+                let j = ch_len
                 while j > 0 {
-                    z.nodes[ch_u].scores[j] = z.nodes[ch_u].scores[j - 1]
-                    z.nodes[ch_u].ids[j] = z.nodes[ch_u].ids[j - 1]
+                    z.internals[ch_u].scores[j] = z.internals[ch_u].scores[j - 1]
+                    z.internals[ch_u].ids[j] = z.internals[ch_u].ids[j - 1]
                     j -= 1
                 }
-                z.nodes[ch_u].scores[0] = z.nodes[pu].scores[ci - 1]
-                z.nodes[ch_u].ids[0] = z.nodes[pu].ids[ci - 1]
-                z.nodes[ch_u].len = (c_len + 1).to_u32()
-                let l_last = z.nodes[l_u].len.to_u64() - 1
-                z.nodes[pu].scores[ci - 1] = z.nodes[l_u].scores[l_last]
-                z.nodes[pu].ids[ci - 1] = z.nodes[l_u].ids[l_last]
-                z.nodes[l_u].len = l_last.to_u32()
-                let moved_ch = try { z.nodes[l_u].children.pop()? } catch { std.NotFound {} => return }
-                try {
-                    z.nodes[ch_u].children.insert(0, moved_ch)?
-                } catch {
-                    std.NotFound {} => z.nodes[ch_u].children.push(moved_ch),
+                let cj = ch_len + 1
+                while cj > 0 {
+                    z.internals[ch_u].children[cj] = z.internals[ch_u].children[cj - 1]
+                    cj -= 1
                 }
-                z.nodes[pu].children[ci].count += moved_ch.count
-                z.nodes[pu].children[ci - 1].count -= moved_ch.count
+                let l_last = l_len - 1
+                let moved_ch = z.internals[l_u].children[l_len]
+                z.internals[ch_u].scores[0] = z.internals[pu].scores[ci - 1]
+                z.internals[ch_u].ids[0] = z.internals[pu].ids[ci - 1]
+                z.internals[ch_u].children[0] = moved_ch
+                z.internals[ch_u].len = (ch_len + 1).to_u32()
+                z.internals[pu].scores[ci - 1] = z.internals[l_u].scores[l_last]
+                z.internals[pu].ids[ci - 1] = z.internals[l_u].ids[l_last]
+                z.internals[l_u].len = l_last.to_u32()
+                z.internals[pu].children[ci].count += moved_ch.count
+                z.internals[pu].children[ci - 1].count -= moved_ch.count
             }
             return
         }
     }
     // Merge with right sibling (or left sibling if rightmost).
     let left_ci: u64 = if ci + 1 < num_children { ci } else { ci - 1 }
-    let l_id = z.nodes[pu].children[left_ci].id
-    let r_id = z.nodes[pu].children[left_ci + 1].id
-    let l_u = l_id.to_u64()
-    let r_u = r_id.to_u64()
-    let r_count = z.nodes[pu].children[left_ci + 1].count
+    let l_id = z.internals[pu].children[left_ci].id
+    let r_id = z.internals[pu].children[left_ci + 1].id
+    let l_u = znode_idx(l_id)
+    let r_u = znode_idx(r_id)
+    let r_count = z.internals[pu].children[left_ci + 1].count
     if is_leaf {
-        let l_len = z.nodes[l_u].len.to_u64()
-        let r_len = z.nodes[r_u].len.to_u64()
+        let l_len = z.leaves[l_u].len.to_u64()
+        let r_len = z.leaves[r_u].len.to_u64()
         for k in 0..r_len {
-            z.nodes[l_u].scores[l_len + k] = z.nodes[r_u].scores[k]
-            z.nodes[l_u].ids[l_len + k] = z.nodes[r_u].ids[k]
+            z.leaves[l_u].scores[l_len + k] = z.leaves[r_u].scores[k]
+            z.leaves[l_u].ids[l_len + k] = z.leaves[r_u].ids[k]
         }
-        z.nodes[l_u].len = (l_len + r_len).to_u32()
-        let r_next = z.nodes[r_u].next
-        z.nodes[l_u].next = r_next
+        z.leaves[l_u].len = (l_len + r_len).to_u32()
+        let r_next = z.leaves[r_u].next
+        z.leaves[l_u].next = r_next
         if r_next != ZNO_NODE {
-            z.nodes[r_next.to_u64()].prev = l_id
+            z.leaves[znode_idx(r_next)].prev = l_id
         } else {
             z.last_leaf = l_id
         }
     } else {
-        let l_len = z.nodes[l_u].len.to_u64()
-        z.nodes[l_u].scores[l_len] = z.nodes[pu].scores[left_ci]
-        z.nodes[l_u].ids[l_len] = z.nodes[pu].ids[left_ci]
-        let r_len = z.nodes[r_u].len.to_u64()
+        let l_len = z.internals[l_u].len.to_u64()
+        let r_len = z.internals[r_u].len.to_u64()
+        z.internals[l_u].scores[l_len] = z.internals[pu].scores[left_ci]
+        z.internals[l_u].ids[l_len] = z.internals[pu].ids[left_ci]
         for k in 0..r_len {
-            z.nodes[l_u].scores[l_len + 1 + k] = z.nodes[r_u].scores[k]
-            z.nodes[l_u].ids[l_len + 1 + k] = z.nodes[r_u].ids[k]
+            z.internals[l_u].scores[l_len + 1 + k] = z.internals[r_u].scores[k]
+            z.internals[l_u].ids[l_len + 1 + k] = z.internals[r_u].ids[k]
         }
-        z.nodes[l_u].len = (l_len + 1 + r_len).to_u32()
-        let rchildren = std.mem.replace(mut z.nodes[r_u].children, [])
-        for rc in rchildren {
-            z.nodes[l_u].children.push(rc)
+        for k in 0..(r_len + 1) {
+            z.internals[l_u].children[l_len + 1 + k] = z.internals[r_u].children[k]
         }
+        z.internals[l_u].len = (l_len + 1 + r_len).to_u32()
     }
-    let plen = z.nodes[pu].len.to_u64()
     for k in left_ci..plen - 1 {
-        z.nodes[pu].scores[k] = z.nodes[pu].scores[k + 1]
-        z.nodes[pu].ids[k] = z.nodes[pu].ids[k + 1]
+        z.internals[pu].scores[k] = z.internals[pu].scores[k + 1]
+        z.internals[pu].ids[k] = z.internals[pu].ids[k + 1]
     }
-    z.nodes[pu].len = (plen - 1).to_u32()
-    z.nodes[pu].children[left_ci].count += r_count
-    let _ = try { z.nodes[pu].children.remove(left_ci + 1)? } catch { std.NotFound {} => ZChild { id: ZNO_NODE, count: 0u32 } }
-    znode_free(mut z, r_id)
+    z.internals[pu].children[left_ci].count += r_count
+    for k in (left_ci + 1)..plen {
+        z.internals[pu].children[k] = z.internals[pu].children[k + 1]
+    }
+    z.internals[pu].len = (plen - 1).to_u32()
+    if is_leaf {
+        zleaf_free(mut z, r_id)
+    } else {
+        zinternal_free(mut z, r_id)
+    }
 }
 
 priv fn znode_remove_rec(mut z: ZSetVal, nid: u32, id: u32, score: f64, member: [u8]) -> (bool, ZMinUpdate) {
-    let nu = nid.to_u64()
-    if z.nodes[nu].is_leaf {
-        let len = z.nodes[nu].len.to_u64()
+    if znode_is_leaf(nid) {
+        let nu = znode_idx(nid)
+        let len = z.leaves[nu].len.to_u64()
         let pos = znode_leaf_bsearch(z, nid, score, member)
-        if pos >= len || z.nodes[nu].ids[pos] != id {
+        if pos >= len || z.leaves[nu].ids[pos] != id {
             return (false, ZMinUpdate {})
         }
         for k in pos..len - 1 {
-            z.nodes[nu].scores[k] = z.nodes[nu].scores[k + 1]
-            z.nodes[nu].ids[k] = z.nodes[nu].ids[k + 1]
+            z.leaves[nu].scores[k] = z.leaves[nu].scores[k + 1]
+            z.leaves[nu].ids[k] = z.leaves[nu].ids[k + 1]
         }
-        z.nodes[nu].len = (len - 1).to_u32()
+        z.leaves[nu].len = (len - 1).to_u32()
         let min_upd = if pos == 0 && len > 1 {
-            ZMinUpdate { changed: true, score: z.nodes[nu].scores[0], id: z.nodes[nu].ids[0] }
+            ZMinUpdate { changed: true, score: z.leaves[nu].scores[0], id: z.leaves[nu].ids[0] }
         } else {
             ZMinUpdate {}
         }
         return (true, min_upd)
     }
+    let nu = znode_idx(nid)
     let ci = znode_find_child(z, nid, score, member)
-    let ch_id = z.nodes[nu].children[ci].id
+    let ch_id = z.internals[nu].children[ci].id
     let (removed, min_upd) = znode_remove_rec(mut z, ch_id, id, score, member)
     if !removed { return (false, ZMinUpdate {}) }
-    z.nodes[nu].children[ci].count -= 1u32
+    z.internals[nu].children[ci].count -= 1u32
     let prop = ZMinUpdate {}
     if min_upd.changed {
         if ci > 0 {
-            z.nodes[nu].scores[ci - 1] = min_upd.score
-            z.nodes[nu].ids[ci - 1] = min_upd.id
+            z.internals[nu].scores[ci - 1] = min_upd.score
+            z.internals[nu].ids[ci - 1] = min_upd.id
         } else {
             prop = min_upd
         }
     }
-    if z.nodes[nu].children.len() > 1 {
+    if z.internals[nu].len > 0u32 {
         znode_rebalance_child(mut z, nid, ci)
     }
     (true, prop)

@@ -226,20 +226,19 @@ priv fn exec_vset_cmd(
                     let improved = true
                     while improved {
                         improved = false
-                        if l < vs.nodes[ep.to_u64()].links.len() {
-                            for nb in vs.nodes[ep.to_u64()].links[l] {
-                                let ns = v_sim_to_node(vs, nb.to_u64(), query_vec, qq, qs, qb)
-                                if ns > cur_sim { cur_sim = ns; ep = nb; improved = true }
-                            }
+                        for nb in v_node_links(vs, ep.to_u64(), l) {
+                            let ns = v_sim_to_node(vs, nb.to_u64(), query_vec, qq, qs, qb)
+                            if ns > cur_sim { cur_sim = ns; ep = nb; improved = true }
                         }
                     }
                     l -= 1
                 }
                 let eff_ef = if filter_ef > ef_search { filter_ef } else { ef_search }
                 let search_ef = if want_count > eff_ef { want_count } else { eff_ef }
-                let raw_cands = v_search_layer(mut store.vsets[store.entries[idx].val_word], query_vec, qq, qs, qb, ep, search_ef, 0)
-                vs = store.vsets[store.entries[idx].val_word]
-                for rc in raw_cands {
+                let vid = store.entries[idx].val_word
+                v_search_layer(mut store.vsets[vid], query_vec, qq, qs, qb, ep, search_ef, 0)
+                vs = store.vsets[vid]
+                for rc in vs.search_results {
                     if vs.nodes[rc.id.to_u64()].deleted { continue }
                     if rc.sim < min_sim { continue }
                     if has_filter && !v_eval_filter(filter_expr, v_node_attr(vs, rc.id.to_u64())) { continue }
@@ -372,10 +371,10 @@ priv fn exec_vset_cmd(
             let .Some(nid) = v_find_node(vs, store.sip_key, arg(bytes, spans, 2)) else { write_null(mut out, session.proto); return }
             let nu = nid.to_u64()
             let out_start = out.len()
-            let lvls = vs.nodes[nu].links.len()
+            let lvls = vs.nodes[nu].level.to_u64() + 1
             out.push_str("*$lvls\r\n")
             for l in 0..lvls {
-                let nbs = vs.nodes[nu].links[l]
+                let nbs = v_node_links(vs, nu, l)
                 let live_nbs: Vec<u32> = []
                 for nb in nbs { if !vs.nodes[nb.to_u64()].deleted { live_nbs.push(nb) } }
                 if withscores {

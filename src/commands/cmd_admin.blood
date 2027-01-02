@@ -111,6 +111,7 @@ priv fn exec_move_cmd(
     if wrap_tx { aof_tx_begin(mut aof) }
     defer if wrap_tx { aof_tx_commit(mut aof) }
     aof_select(mut aof, dst_db)
+    defer if aof.current_db != session.db { aof_select(mut aof, session.db) }
     if ctrl.extra_dbs[dslot].max_memory > 0 {
         let need_bytes = entry_bytes_in_store(store, sidx)
         ensure_memory(mut ctrl.extra_dbs[dslot], mut aof, need_bytes, now_ms, false, key)?
@@ -122,34 +123,21 @@ priv fn exec_move_cmd(
     let se = store.entries[sidx_live]
     let skind = se.meta.kind()
     let sexp = entry_expiry(store, sidx_live)
-    aof_del(mut aof, key)
-    match skind {
+    let dest_opt: Option<u64> = match skind {
         .StrInt => {
             let v = entry_int(store, sidx_live)
             set_int(mut ctrl.extra_dbs[dslot], key, v, sexp, now_ms)
-            aof_put_i64(mut aof, key, v, wall_expiry(sexp, wall_offset_ms))
+            lookup_no_touch(mut ctrl.extra_dbs[dslot], key, now_ms)
         },
         .StrBytes => {
             let v = entry_bytes_val(store, sidx_live).to_vec()
             set(mut ctrl.extra_dbs[dslot], key, v, sexp, now_ms)
-            aof_put(mut aof, key, v, wall_expiry(sexp, wall_offset_ms))
+            lookup_no_touch(mut ctrl.extra_dbs[dslot], key, now_ms)
         },
         .HashPacked => {
             let packed = pool_slice(store.pool, ref_from_word(se.val_word)).to_vec()
             let pref = pool_alloc(mut ctrl.extra_dbs[dslot].pool, packed)
-            let _ = insert_raw_entry(mut ctrl.extra_dbs[dslot], key, .HashPacked, pref.raw, pref.len(), sexp, now_ms)
-            let n = hash_packed_count(packed)
-            let pos: u64 = 2
-            for _ in 0..n {
-                let fl = std.bytes.load_u16_le(packed, pos).to_u64()
-                let vl = std.bytes.load_u16_le(packed, pos + 2).to_u64()
-                let fs = pos + 4
-                let vs = fs + fl
-                let nx = vs + vl
-                aof_hset(mut aof, key, packed[fs..vs], packed[vs..nx])
-                pos = nx
-            }
-            if sexp != NO_EXPIRY { aof_expire(mut aof, key, wall_expiry(sexp, wall_offset_ms)) }
+            .Some(insert_raw_entry(mut ctrl.extra_dbs[dslot], key, .HashPacked, pref.raw, pref.len(), sexp, now_ms))
         },
         .Hash => {
             let src_h = store.hashes[se.val_word]
@@ -160,11 +148,9 @@ priv fn exec_move_cmd(
                 let fb = src_h.data[fe.f_off.to_u64()..fe.f_off.to_u64() + fe.f_len.to_u64()]
                 let vb = src_h.data[fe.v_off.to_u64()..fe.v_off.to_u64() + fe.v_len.to_u64()]
                 let _ = hash_val_set(mut nh, ctrl.extra_dbs[dslot].sip_key, fb, vb)?
-                aof_hset(mut aof, key, fb, vb)
                 let fexp = hash_val_field_expiry(src_h, hi)
                 if fexp != NO_EXPIRY {
                     hash_val_set_field_expiry(mut nh, nh.fields.len() - 1, fexp)
-                    aof_hexpire(mut aof, key, fb, wall_expiry(fexp, wall_offset_ms))
                 }
             }
             if !nh.fields.is_empty() {
@@ -172,24 +158,15 @@ priv fn exec_move_cmd(
                 let fexp_cnt = nh.field_exp_count
                 let hid_dst = alloc_hash_slot(mut ctrl.extra_dbs[dslot], move nh)
                 note_hash_exp_transition(mut ctrl.extra_dbs[dslot], 0, fexp_cnt)
-                let _ = insert_raw_entry(mut ctrl.extra_dbs[dslot], key, .Hash, hid_dst.to_u64(), cost, sexp, now_ms)
-                if sexp != NO_EXPIRY { aof_expire(mut aof, key, wall_expiry(sexp, wall_offset_ms)) }
+                .Some(insert_raw_entry(mut ctrl.extra_dbs[dslot], key, .Hash, hid_dst.to_u64(), cost, sexp, now_ms))
+            } else {
+                .None
             }
         },
         .ListPacked => {
             let packed = pool_slice(store.pool, ref_from_word(se.val_word)).to_vec()
             let pref = pool_alloc(mut ctrl.extra_dbs[dslot].pool, packed)
-            let _ = insert_raw_entry(mut ctrl.extra_dbs[dslot], key, .ListPacked, pref.raw, pref.len(), sexp, now_ms)
-            let n = list_packed_count(packed)
-            let pos: u64 = 2
-            for _ in 0..n {
-                let len = std.bytes.load_u16_le(packed, pos).to_u64()
-                let s = pos + 2
-                let nx = s + len
-                aof_rpush(mut aof, key, packed[s..nx])
-                pos = nx
-            }
-            if sexp != NO_EXPIRY { aof_expire(mut aof, key, wall_expiry(sexp, wall_offset_ms)) }
+            .Some(insert_raw_entry(mut ctrl.extra_dbs[dslot], key, .ListPacked, pref.raw, pref.len(), sexp, now_ms))
         },
         .List => {
             let src_l = store.lists[se.val_word]
@@ -198,12 +175,10 @@ priv fn exec_move_cmd(
             for li in 0..list_val_len(src_l) {
                 let elem = list_val_next(src_l, mut cursor, li, false)
                 list_val_push_back(mut nl, elem)?
-                aof_rpush(mut aof, key, elem)
             }
             let cost = nl.byte_cost
             let lid_dst = alloc_list_slot(mut ctrl.extra_dbs[dslot], move nl)
-            let _ = insert_raw_entry(mut ctrl.extra_dbs[dslot], key, .List, lid_dst.to_u64(), cost, sexp, now_ms)
-            if sexp != NO_EXPIRY { aof_expire(mut aof, key, wall_expiry(sexp, wall_offset_ms)) }
+            .Some(insert_raw_entry(mut ctrl.extra_dbs[dslot], key, .List, lid_dst.to_u64(), cost, sexp, now_ms))
         },
         .Set => {
             let src_s = store.sets[se.val_word]
@@ -216,13 +191,10 @@ priv fn exec_move_cmd(
                 let mexp = set_val_member_expiry(src_s, si)
                 if mexp != NO_EXPIRY && ns.is_intset { set_val_promote(mut ns, dst_sip)? }
                 let _ = set_val_add(mut ns, dst_sip, m)?
-                aof_sadd(mut aof, key, m)
                 if mexp != NO_EXPIRY {
-                    if ns.is_intset { set_val_promote(mut ns, dst_sip)? }
                     if set_val_find_bytes(ns, m, hash_key(dst_sip, m)) is .Some((mi, _)) {
                         set_val_set_member_expiry(mut ns, mi, mexp)
                     }
-                    aof_sexpire(mut aof, key, m, wall_expiry(mexp, wall_offset_ms))
                 }
             }
             if set_val_len(ns) > 0 {
@@ -230,8 +202,9 @@ priv fn exec_move_cmd(
                 let mexp_cnt = ns.member_exp_count
                 let sid_dst = alloc_set_slot(mut ctrl.extra_dbs[dslot], move ns)
                 note_set_exp_transition(mut ctrl.extra_dbs[dslot], 0, mexp_cnt)
-                let _ = insert_raw_entry(mut ctrl.extra_dbs[dslot], key, .Set, sid_dst.to_u64(), cost, sexp, now_ms)
-                if sexp != NO_EXPIRY { aof_expire(mut aof, key, wall_expiry(sexp, wall_offset_ms)) }
+                .Some(insert_raw_entry(mut ctrl.extra_dbs[dslot], key, .Set, sid_dst.to_u64(), cost, sexp, now_ms))
+            } else {
+                .None
             }
         },
         .ZSet => {
@@ -241,88 +214,39 @@ priv fn exec_move_cmd(
                 let m = zmember_bytes(src_z, zi)
                 let sc = src_z.members[zi].score
                 let _ = zset_val_add(mut nz, ctrl.extra_dbs[dslot].sip_key, m, sc, ZAddFlags {})?
-                aof_zadd(mut aof, key, m, sc)
             }
             let cost = nz.byte_cost
             let zid_dst = alloc_zset_slot(mut ctrl.extra_dbs[dslot], move nz)
-            let _ = insert_raw_entry(mut ctrl.extra_dbs[dslot], key, .ZSet, zid_dst.to_u64(), cost, sexp, now_ms)
-            if sexp != NO_EXPIRY { aof_expire(mut aof, key, wall_expiry(sexp, wall_offset_ms)) }
+            .Some(insert_raw_entry(mut ctrl.extra_dbs[dslot], key, .ZSet, zid_dst.to_u64(), cost, sexp, now_ms))
         },
         .Hll => {
             let src_hll = store.hlls[se.val_word]
             let nhll = hll_clone(src_hll)
-            let payload = std.bytes.Bytes.new()
-            hll_encode_payload(nhll, mut payload)
             let cost = nhll.byte_cost
             let hid_dst = alloc_hll_slot(mut ctrl.extra_dbs[dslot], move nhll)
-            let _ = insert_raw_entry(mut ctrl.extra_dbs[dslot], key, .Hll, hid_dst.to_u64(), cost, sexp, now_ms)
-            aof_pfset(mut aof, key, src_hll.is_dense, payload)
-            if sexp != NO_EXPIRY { aof_expire(mut aof, key, wall_expiry(sexp, wall_offset_ms)) }
+            .Some(insert_raw_entry(mut ctrl.extra_dbs[dslot], key, .Hll, hid_dst.to_u64(), cost, sexp, now_ms))
         },
         .Stream => {
             let ns = stream_clone(store.streams[se.val_word])
             let cost = ns.byte_cost
             let sid_dst = alloc_stream_slot(mut ctrl.extra_dbs[dslot], move ns)
-            let _ = insert_raw_entry(mut ctrl.extra_dbs[dslot], key, .Stream, sid_dst.to_u64(), cost, sexp, now_ms)
-            let s = ctrl.extra_dbs[dslot].streams[sid_dst.to_u64()]
-            for blk in s.blocks {
-                for sl in blk.entries {
-                    if sl.deleted { continue }
-                    let fields: Vec<Vec<u8>> = []
-                    let vals: Vec<Vec<u8>> = []
-                    let pos = sl.pay_off.to_u64()
-                    for _ in 0..sl.field_count.to_u64() {
-                        let fidx = std.bytes.load_u16_le(blk.payload, pos).to_u64()
-                        let vlen = std.bytes.load_u32_le(blk.payload, pos + 2).to_u64()
-                        let foff = blk.field_offs[fidx].to_u64()
-                        let flen = blk.field_lens[fidx].to_u64()
-                        fields.push(blk.field_dict[foff..foff + flen].to_vec())
-                        vals.push(blk.payload[pos + 6..pos + 6 + vlen].to_vec())
-                        pos += 6 + vlen
-                    }
-                    aof_xadd(mut aof, key, sl.id, fields, vals)
-                }
-            }
-            aof_xsetid(mut aof, key, s.last_id, true, s.entries_added, true, s.max_deleted_id)
-            for g in s.groups {
-                aof_xgroup(mut aof, 0u8, true, key, g.name, "", g.last_id, g.entries_read)
-                for c in g.consumers {
-                    aof_xgroup(mut aof, 3u8, false, key, g.name, c.name, sid_zero(), 0)
-                }
-                for pe in g.pel {
-                    let ci = pe.consumer_idx.to_u64()
-                    if ci < g.consumers.len() {
-                        aof_xgroup_deliver(mut aof, false, key, g.name, g.consumers[ci].name, pe.id, pe.delivery_ms, pe.delivery_count)
-                    }
-                }
-            }
-            if sexp != NO_EXPIRY { aof_expire(mut aof, key, wall_expiry(sexp, wall_offset_ms)) }
+            .Some(insert_raw_entry(mut ctrl.extra_dbs[dslot], key, .Stream, sid_dst.to_u64(), cost, sexp, now_ms))
         },
         .VectorSet => {
             let nvs = vset_clone(store.vsets[se.val_word])
             let cost = nvs.byte_cost
             let vid_dst = alloc_vset_slot(mut ctrl.extra_dbs[dslot], move nvs)
-            let _ = insert_raw_entry(mut ctrl.extra_dbs[dslot], key, .VectorSet, vid_dst.to_u64(), cost, sexp, now_ms)
-            let vs = ctrl.extra_dbs[dslot].vsets[vid_dst.to_u64()]
-            for ni in 0..vs.nodes.len() {
-                if vs.nodes[ni].deleted { continue }
-                let fv = v_decode_node_f32(vs, ni)
-                let raw = v_f32_to_le_bytes(fv)
-                aof_vadd(mut aof, key, v_node_name(vs, ni), v_node_attr(vs, ni), vs.quant, vs.m, vs.ef_construction, vs.dim, raw)
-            }
-            if sexp != NO_EXPIRY { aof_expire(mut aof, key, wall_expiry(sexp, wall_offset_ms)) }
+            .Some(insert_raw_entry(mut ctrl.extra_dbs[dslot], key, .VectorSet, vid_dst.to_u64(), cost, sexp, now_ms))
         },
         .Array => {
             let na = array_clone(store.arrays[se.val_word])
             let cost = na.byte_cost
-            let cur = na.cursor
             let aid_dst = alloc_array_slot(mut ctrl.extra_dbs[dslot], move na)
-            let _ = insert_raw_entry(mut ctrl.extra_dbs[dslot], key, .Array, aid_dst.to_u64(), cost, sexp, now_ms)
-            let items = array_collect_all(ctrl.extra_dbs[dslot].arrays[aid_dst.to_u64()])
-            for (i, v) in items { aof_arset(mut aof, key, i, v) }
-            if cur != 0 { aof_arcursor(mut aof, key, cur) }
-            if sexp != NO_EXPIRY { aof_expire(mut aof, key, wall_expiry(sexp, wall_offset_ms)) }
+            .Some(insert_raw_entry(mut ctrl.extra_dbs[dslot], key, .Array, aid_dst.to_u64(), cost, sexp, now_ms))
         },
+    }
+    if dest_opt is .Some(dest_idx) {
+        aof_replace_entry(mut aof, ctrl.extra_dbs[dslot], dest_idx, now_ms, now_ms + wall_offset_ms)
     }
     aof_select(mut aof, session.db)
     let _ = remove_key(mut store, key)
@@ -635,6 +559,16 @@ priv fn format_info_latencystats(ctrl: ServerControl, mut info: std.bytes.Bytes)
 }
 
 @cold
+priv fn record_peak_allocated(mut ctrl: ServerControl, store: Store) -> u64 {
+    let total = store_allocated_bytes(store)
+    for i in 0..ctrl.extra_dbs.len() {
+        total += store_allocated_bytes(ctrl.extra_dbs[i])
+    }
+    if total > ctrl.peak_allocated { ctrl.peak_allocated = total }
+    total
+}
+
+@cold
 priv fn exec_memory_cmd(
     mut store: Store,
     session: Session,
@@ -657,16 +591,15 @@ priv fn exec_memory_cmd(
     } else if eq_letters(sub, "stats") {
         if count != 2 { return wrong_arity(mut out, "memory|stats") }
         let total_used = total_used_bytes(store, ctrl.extra_dbs)
-        let total_alloc = store_allocated_bytes(store)
+        let total_alloc = record_peak_allocated(mut ctrl, store)
         let total_keys = live_key_count(store, now_ms)
         for i in 0..ctrl.extra_dbs.len() {
-            total_alloc += store_allocated_bytes(ctrl.extra_dbs[i])
             total_keys += live_key_count(ctrl.extra_dbs[i], now_ms)
         }
         let frag = if total_used > 0 { total_alloc.to_f64() / total_used.to_f64() } else { 1.0 }
         let avg_per_key = if total_keys > 0 { total_used / total_keys } else { 0 }
         write_map_header(mut out, 8, session.proto)
-        bulk(mut out, "peak.allocated"); number(mut out, total_alloc.to_i64())
+        bulk(mut out, "peak.allocated"); number(mut out, ctrl.peak_allocated.to_i64())
         bulk(mut out, "total.allocated"); number(mut out, total_used.to_i64())
         bulk(mut out, "pool.allocated"); number(mut out, total_alloc.to_i64())
         bulk(mut out, "keys.count"); number(mut out, total_keys.to_i64())
@@ -677,10 +610,7 @@ priv fn exec_memory_cmd(
     } else if eq_letters(sub, "doctor") {
         if count != 2 { return wrong_arity(mut out, "memory|doctor") }
         let total_used = total_used_bytes(store, ctrl.extra_dbs)
-        let total_alloc = store_allocated_bytes(store)
-        for i in 0..ctrl.extra_dbs.len() {
-            total_alloc += store_allocated_bytes(ctrl.extra_dbs[i])
-        }
+        let total_alloc = record_peak_allocated(mut ctrl, store)
         let report = if total_used == 0 || total_alloc <= total_used * 2 + 524288 {
             "Sam, I have no memory problems\n"
         } else {
@@ -689,10 +619,12 @@ priv fn exec_memory_cmd(
         bulk(mut out, report)
     } else if eq_letters(sub, "purge") {
         if count != 2 { return wrong_arity(mut out, "memory|purge") }
+        let _ = record_peak_allocated(mut ctrl, store)
         let _ = store_compact_memory(mut store)
         for i in 0..ctrl.extra_dbs.len() {
             let _ = store_compact_memory(mut ctrl.extra_dbs[i])
         }
+        let _ = std.mem.trim_heap()
         out.push_str("+OK\r\n")
     } else if short_label(sub) is .Some(raw_sub) {
         out.push_str("-ERR unknown subcommand '$raw_sub'. Try MEMORY HELP.\r\n")

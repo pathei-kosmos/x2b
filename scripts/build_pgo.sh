@@ -31,8 +31,13 @@ if [[ "$READY" -ne 1 ]]; then
     exit 1
 fi
 
-redis-benchmark -q -h 127.0.0.1 -p "$PORT" -c 16 -P 16 -n 50000 -r 10000 -t set,get,incr,hset,lpush >/dev/null
-redis-benchmark -q -h 127.0.0.1 -p "$PORT" -c 16 -P 16 -n 20000 ZADD zbench __rand_int__ m:__rand_int__ >/dev/null
+redis-benchmark -q -h 127.0.0.1 -p "$PORT" -c 16 -P 16 -n 50000 -r 10000 -t set,get,incr,hset,lpush,sadd,lpop,mset,mget >/dev/null
+redis-benchmark -q -h 127.0.0.1 -p "$PORT" -c 1 -P 1 -n 20000 -r 10000 -t get,set,incr >/dev/null
+redis-benchmark -q -h 127.0.0.1 -p "$PORT" -c 16 -P 16 -n 20000 -r 100000 GET miss:__rand_int__ >/dev/null
+redis-benchmark -q -h 127.0.0.1 -p "$PORT" -c 16 -P 16 -n 20000 -r 50000 SET ex:__rand_int__ value EX 60 >/dev/null
+redis-benchmark -q -h 127.0.0.1 -p "$PORT" -c 16 -P 16 -n 20000 -r 50000 GET ex:__rand_int__ >/dev/null
+redis-benchmark -q -h 127.0.0.1 -p "$PORT" -c 16 -P 16 -n 50000 -r 250000 -t set,get >/dev/null
+redis-benchmark -q -h 127.0.0.1 -p "$PORT" -c 16 -P 16 -n 20000 -r 250000 ZADD zbench __rand_int__ m:__rand_int__ >/dev/null
 
 kill -TERM "$SRV_PID"
 wait "$SRV_PID"

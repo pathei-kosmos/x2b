@@ -2,6 +2,69 @@ namespace x2b
 
 // Process entrypoint, listener setup, recovery, and shutdown.
 
+priv fn stdout_is_tty() -> bool needs { std.os.Libc, std.sys.Fs } {
+    let fd = std.os.from_raw(1i32)
+    let mode: u16 = try { std.sys.Fs.stat_fd(fd)?.mode } catch { std.sys.IoError { .. } => 0u16 }
+    let _ = std.os.into_raw(move fd)
+    if (mode & 0xf000u16) != 0x2000u16 { return false }
+    let link = try { std.sys.Fs.read_link("/proc/self/fd/1")? } catch { std.sys.IoError { .. } => return true }
+    link != "/dev/null"
+}
+
+priv fn stdout_use_color() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("NO_COLOR") is .Some(_) { return false }
+    if std.sys.Env.var("TERM") is .Some(t) && t == "dumb" { return false }
+    true
+}
+
+priv fn push_ansi(mut out: std.bytes.Bytes, code: str) {
+    out.push_byte(27u8)
+    out.push_byte('[')
+    out.push_str(code)
+    out.push_byte('m')
+}
+
+priv fn format_startup_banner(
+    addr: str,
+    tls_port: u16,
+    aof_on: bool,
+    cluster: bool,
+    use_uring: bool,
+    pid: u64,
+    color: bool,
+) -> std.bytes.Bytes {
+    let io_mode = if use_uring { "io_uring" } else { "poll" }
+    let run_mode = if cluster { "cluster" } else { "standalone" }
+    let out = std.bytes.Bytes.with_capacity(192)
+    if color { push_ansi(mut out, "31") }
+    out.push_str("╭───────╮")
+    if color { push_ansi(mut out, "0") }
+    out.push_str("  v0.10.0 · $io_mode · $run_mode\n")
+    if color { push_ansi(mut out, "31") }
+    out.push_str("│  ")
+    if color { push_ansi(mut out, "1;31") }
+    out.push_str("x2b")
+    if color { push_ansi(mut out, "0;31") }
+    out.push_str("  │")
+    if color { push_ansi(mut out, "0") }
+    out.push_str("  $addr")
+    if tls_port > 0u16 { out.push_str(" · tls :$tls_port") }
+    if aof_on { out.push_str(" · aof") }
+    out.push_str(" · pid $pid\n")
+    if color { push_ansi(mut out, "31") }
+    out.push_str("╰───────╯")
+    if color { push_ansi(mut out, "0") }
+    out.push_str("  Ready to accept connections\n")
+    out
+}
+
+priv fn maybe_print_banner(boot: BootOpts, aof_on: bool, use_uring: bool) needs { std.sys.Fs, std.sys.Stdio } {
+    if !boot.banner { return }
+    let (pid, _) = std.sys.Fs.temp_seed("x2b")
+    let buf = format_startup_banner(boot.primary_addr, boot.tls_port, aof_on, boot.cluster_boot.enabled, use_uring, pid.to_u64(), boot.banner_color)
+    std.sys.Stdio.write_out(buf) ?? ()
+}
+
 pub fn main() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Unix } {
     try {
         let args = std.os.args()
@@ -182,6 +245,8 @@ pub fn main() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs,
                 store.cluster_slot_counts[sl] += 1u32
             }
         }
+        let show_banner = stdout_is_tty()
+        let color_banner = show_banner && stdout_use_color()
         let boot = BootOpts {
             config_path: cfg.config_path.clone(),
             aof_path: cfg.aof_path.clone(),
@@ -208,6 +273,8 @@ pub fn main() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs,
             unixsocketperm: cfg.unixsocketperm,
             backup_dirname: cfg.backup_dirname.clone(),
             backup_sealed_ttl_s: cfg.backup_sealed_ttl_s,
+            banner: show_banner,
+            banner_color: color_banner,
             cluster_boot: move cluster_boot,
         }
         serve(listener, tls_listen_raw, mut tls_server, move store, move extra_dbs, mut aof, mut bg, cfg.max_clients, signals, cfg.force_poll, cfg.password, cfg.limits, cfg.idle_timeout_ms, cfg.rdb_dir, cfg.rdb_filename, move cfg.rdb_save_rules, move boot)?

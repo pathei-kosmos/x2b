@@ -104,7 +104,7 @@ test "SHA-1 known vectors, EVAL/EVALSHA/SCRIPT, EVAL_RO, redis.pcall, cjson, ACL
         let sp: Vec<Span> = []
         // EVAL with KEYS, ARGV, redis.call('INCR', ...)
         b.clear(); sp.clear(); out.clear()
-        for p in ["EVAL", "return redis.call('INCR', KEYS[1]) + tonumber(ARGV[1])", "1", "cnt", "9"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["EVAL", "return redis.call('INCR', KEYS[1]) + tonumber(ARGV[1])", "1", "cnt", "9"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 0, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()? == ":10\r\n"
         // SCRIPT LOAD + EXISTS + EVALSHA
@@ -112,62 +112,62 @@ test "SHA-1 known vectors, EVAL/EVALSHA/SCRIPT, EVAL_RO, redis.pcall, cjson, ACL
         let sha_bytes = sha1_hex(script_src.clone())
         let sha_s = std.bytes.to_str(sha_bytes)?.clone()
         b.clear(); sp.clear(); out.clear()
-        for p in ["SCRIPT", "LOAD", script_src] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["SCRIPT", "LOAD", script_src] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 0, ServerStats {}, mut ctrl, mut out)
         let sha_rep = out.to_str()?
         assert sha_rep.starts_with("$40\r\n") && sha_rep.contains(sha_s)
         b.clear(); sp.clear(); out.clear()
-        for p in ["EVALSHA", "a9993e364706816aba3e25717850c26c9cd0d89d", "0"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["EVALSHA", "a9993e364706816aba3e25717850c26c9cd0d89d", "0"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 0, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()?.starts_with("-NOSCRIPT")
         b.clear(); sp.clear(); out.clear()
-        for p in ["EVALSHA", sha_s.clone(), "0"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["EVALSHA", sha_s.clone(), "0"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 0, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()?.contains("a9993e364706816aba3e25717850c26c9cd0d89d")
         b.clear(); sp.clear(); out.clear()
-        for p in ["SCRIPT", "EXISTS", sha_s.clone(), "0000000000000000000000000000000000000000"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["SCRIPT", "EXISTS", sha_s.clone(), "0000000000000000000000000000000000000000"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 0, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()? == "*2\r\n:1\r\n:0\r\n"
         // redis.pcall catching WRONGTYPE + status_reply + error_reply + cjson
         b.clear(); sp.clear(); out.clear()
-        for p in ["EVAL", "local r = redis.pcall('LPUSH', KEYS[1], 'x') return r.err", "1", "cnt"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["EVAL", "local r = redis.pcall('LPUSH', KEYS[1], 'x') return r.err", "1", "cnt"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 0, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()?.contains("WRONGTYPE")
         b.clear(); sp.clear(); out.clear()
-        for p in ["EVAL", "return redis.status_reply('FINE')", "0"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["EVAL", "return redis.status_reply('FINE')", "0"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 0, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()? == "+FINE\r\n"
         b.clear(); sp.clear(); out.clear()
-        for p in ["EVAL", "return redis.error_reply('BAD')", "0"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["EVAL", "return redis.error_reply('BAD')", "0"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 0, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()? == "-BAD\r\n"
         b.clear(); sp.clear(); out.clear()
-        for p in ["EVAL", "local o = cjson.decode(ARGV[1]) return o.k", "0", "{\"k\":\"v\"}"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["EVAL", "local o = cjson.decode(ARGV[1]) return o.k", "0", "{\"k\":\"v\"}"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 0, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()? == "$1\r\nv\r\n"
         // EVAL_RO rejects writes
         b.clear(); sp.clear(); out.clear()
-        for p in ["EVAL_RO", "return redis.call('SET', KEYS[1], 'v')", "1", "rk"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["EVAL_RO", "return redis.call('SET', KEYS[1], 'v')", "1", "rk"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 0, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()?.contains("read-only")
         // SCRIPT FLUSH & KILL
         b.clear(); sp.clear(); out.clear()
-        for p in ["SCRIPT", "FLUSH"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["SCRIPT", "FLUSH"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 0, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()? == "+OK\r\n"
         b.clear(); sp.clear(); out.clear()
-        for p in ["SCRIPT", "KILL"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["SCRIPT", "KILL"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 0, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()?.starts_with("-NOTBUSY")
         // ACL enforced inside redis.call
         b.clear(); sp.clear(); out.clear()
-        for p in ["ACL", "SETUSER", "scu", "on", ">pw", "+eval", "+@read", "-@write", "~ok:*"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["ACL", "SETUSER", "scu", "on", ">pw", "+eval", "+@read", "-@write", "~ok:*"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 0, ServerStats {}, mut ctrl, mut out)
         b.clear(); sp.clear(); out.clear()
-        for p in ["AUTH", "scu", "pw"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["AUTH", "scu", "pw"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 0, ServerStats {}, mut ctrl, mut out)
         b.clear(); sp.clear(); out.clear()
-        for p in ["EVAL", "return redis.call('SET', KEYS[1], 'x')", "1", "ok:1"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["EVAL", "return redis.call('SET', KEYS[1], 'x')", "1", "ok:1"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 0, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()?.contains("NOPERM")
     }
@@ -187,7 +187,7 @@ test "FUNCTION LOAD/LIST/DELETE/FLUSH, FCALL/FCALL_RO, AOF replay and compaction
             let aof = aof_open_dbs("funcs.aof", .Always, 0, mut store, mut ctrl.extra_dbs, 0, 1000)?
             defer aof_close(move aof)
             b.clear(); sp.clear(); out.clear()
-            for p in ["FUNCTION", "LOAD", lib_code.clone()] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            for p in ["FUNCTION", "LOAD", lib_code.clone()] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
             execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 1000, ServerStats {}, mut ctrl, mut out)
             assert out.to_str()? == "$5\r\nmylib\r\n"
             // Duplicate rejected without REPLACE.
@@ -196,24 +196,24 @@ test "FUNCTION LOAD/LIST/DELETE/FLUSH, FCALL/FCALL_RO, AOF replay and compaction
             assert out.to_str()?.starts_with("-ERR")
             // REPLACE succeeds.
             b.clear(); sp.clear(); out.clear()
-            for p in ["FUNCTION", "LOAD", "REPLACE", lib_code] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            for p in ["FUNCTION", "LOAD", "REPLACE", lib_code] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
             execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 1000, ServerStats {}, mut ctrl, mut out)
             assert out.to_str()? == "$5\r\nmylib\r\n"
             // FCALL + FCALL_RO.
             b.clear(); sp.clear(); out.clear()
-            for p in ["FCALL", "myadd", "1", "k", "7"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            for p in ["FCALL", "myadd", "1", "k", "7"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
             execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 1000, ServerStats {}, mut ctrl, mut out)
             assert out.to_str()? == ":7\r\n"
             b.clear(); sp.clear(); out.clear()
-            for p in ["FCALL_RO", "myget", "1", "k"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            for p in ["FCALL_RO", "myget", "1", "k"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
             execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 1000, ServerStats {}, mut ctrl, mut out)
             assert out.to_str()? == "$1\r\n7\r\n"
             b.clear(); sp.clear(); out.clear()
-            for p in ["FCALL_RO", "myadd", "1", "k", "1"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            for p in ["FCALL_RO", "myadd", "1", "k", "1"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
             execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 1000, ServerStats {}, mut ctrl, mut out)
             assert out.to_str()?.contains("read-only")
             b.clear(); sp.clear(); out.clear()
-            for p in ["FUNCTION", "LIST", "WITHCODE"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            for p in ["FUNCTION", "LIST", "WITHCODE"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
             execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 1000, ServerStats {}, mut ctrl, mut out)
             assert out.to_str()?.contains("mylib") && out.to_str()?.contains("library_code")
             aof_flush(mut aof, 20)?
@@ -229,15 +229,15 @@ test "FUNCTION LOAD/LIST/DELETE/FLUSH, FCALL/FCALL_RO, AOF replay and compaction
         assert errs.is_empty()
         assert ctrl2.scripts.libs.len() == 1
         b.clear(); sp.clear(); out.clear()
-        for p in ["FCALL", "myadd", "1", "k", "5"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["FCALL", "myadd", "1", "k", "5"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut s2, mut s, mut aof2, mut pubsub, b, sp, 30, 1000, ServerStats {}, mut ctrl2, mut out)
         assert out.to_str()? == ":12\r\n"
         b.clear(); sp.clear(); out.clear()
-        for p in ["FUNCTION", "DELETE", "mylib"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["FUNCTION", "DELETE", "mylib"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut s2, mut s, mut aof2, mut pubsub, b, sp, 30, 1000, ServerStats {}, mut ctrl2, mut out)
         assert out.to_str()? == "+OK\r\n" && ctrl2.scripts.libs.is_empty()
         b.clear(); sp.clear(); out.clear()
-        for p in ["FUNCTION", "FLUSH"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["FUNCTION", "FLUSH"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut s2, mut s, mut aof2, mut pubsub, b, sp, 30, 1000, ServerStats {}, mut ctrl2, mut out)
         assert out.to_str()? == "+OK\r\n"
     }
@@ -256,30 +256,30 @@ test "Lua sandbox hardening: ReDoS, format width, RESP sanitize, cjson escapes a
         let sp: Vec<Span> = []
         // ReDoS pattern aborts cleanly.
         b.clear(); sp.clear(); out.clear()
-        for p in ["EVAL", "return string.find(string.rep('a', 40) .. 'b', 'a*a*a*a*a*a*c')", "0"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["EVAL", "return string.find(string.rep('a', 40) .. 'b', 'a*a*a*a*a*a*c')", "0"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 0, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()?.contains("complex")
         // Excessive format width rejected.
         b.clear(); sp.clear(); out.clear()
-        for p in ["EVAL", "return string.format('%9999999s', 'a')", "0"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["EVAL", "return string.format('%9999999s', 'a')", "0"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 0, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()?.starts_with("-ERR")
         // CRLF sanitized in status_reply.
         b.clear(); sp.clear(); out.clear()
-        for p in ["EVAL", "return redis.status_reply('OK\\r\\n+INJ')", "0"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["EVAL", "return redis.status_reply('OK\\r\\n+INJ')", "0"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 0, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()? == "+OK  +INJ\r\n"
         // cjson.encode escapes control chars in object keys, cjson.decode rejects +1 and NaN.
         b.clear(); sp.clear(); out.clear()
-        for p in ["EVAL", "local t = {} t['a\\nb\\tc'] = 1 return cjson.encode(t)", "0"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["EVAL", "local t = {} t['a\\nb\\tc'] = 1 return cjson.encode(t)", "0"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 0, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()?.contains("a\\nb\\tc")
         b.clear(); sp.clear(); out.clear()
-        for p in ["EVAL", "return pcall(cjson.decode, '+1')", "0"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["EVAL", "return pcall(cjson.decode, '+1')", "0"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 0, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()? == "$-1\r\n"
         b.clear(); sp.clear(); out.clear()
-        for p in ["EVAL", "return pcall(cjson.decode, 'NaN')", "0"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["EVAL", "return pcall(cjson.decode, 'NaN')", "0"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 0, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()? == "$-1\r\n"
     }
@@ -298,76 +298,76 @@ test "Lua precedence, captured for-loop var, gmatch/gsub/random, and cjson confo
         let sp: Vec<Span> = []
         // Left-associative arithmetic vs right-associative power/concat.
         b.clear(); sp.clear(); out.clear()
-        for p in ["EVAL", "return (10-3-2)*1000 + (20/5/2)*100 + (8/2*2)*10 + (2^3^2 == 512 and 1 or 0)", "0"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["EVAL", "return (10-3-2)*1000 + (20/5/2)*100 + (8/2*2)*10 + (2^3^2 == 512 and 1 or 0)", "0"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 0, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()? == ":5281\r\n"
         // Captured loop variable keeps per-iteration value and bounds see outer name.
         b.clear(); sp.clear(); out.clear()
-        for p in ["EVAL", "local t={} for i=1,3 do t[i]=function() return i end end local i=2 local s=0 for i=i,3 do s=s+i end return t[1]()*1000+t[2]()*100+t[3]()*10+s", "0"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["EVAL", "local t={} for i=1,3 do t[i]=function() return i end end local i=2 local s=0 for i=i,3 do s=s+i end return t[1]()*1000+t[2]()*100+t[3]()*10+s", "0"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 0, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()? == ":1235\r\n"
         // Standalone gmatch iterator, gsub implicit %1 and table replacement, random bounds.
         b.clear(); sp.clear(); out.clear()
-        for p in ["EVAL", "local it=string.gmatch('ab','.') return it()..it()..':'..string.gsub('a','a','%1')..':'..string.gsub('xy','.',{x='1',y='2'})", "0"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["EVAL", "local it=string.gmatch('ab','.') return it()..it()..':'..string.gsub('a','a','%1')..':'..string.gsub('xy','.',{x='1',y='2'})", "0"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 0, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()? == "$7\r\nab:a:12\r\n"
         b.clear(); sp.clear(); out.clear()
-        for p in ["EVAL", "local a=pcall(math.random,0) local b=pcall(math.random,5,2) return (a or b) and 1 or 0", "0"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["EVAL", "local a=pcall(math.random,0) local b=pcall(math.random,5,2) return (a or b) and 1 or 0", "0"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 0, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()? == ":0\r\n"
         // UTF-16 surrogate pair decoding and strict JSON validation.
         b.clear(); sp.clear(); out.clear()
-        for p in ["EVAL", "local s=cjson.decode('\"\\\\uD83D\\\\uDE00\"') return string.byte(s,1)*16777216+string.byte(s,2)*65536+string.byte(s,3)*256+string.byte(s,4)", "0"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["EVAL", "local s=cjson.decode('\"\\\\uD83D\\\\uDE00\"') return string.byte(s,1)*16777216+string.byte(s,2)*65536+string.byte(s,3)*256+string.byte(s,4)", "0"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 0, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()? == ":4036991104\r\n"
         b.clear(); sp.clear(); out.clear()
-        for p in ["EVAL", "local bad = pcall(cjson.decode,'\"\\\\uD83D\"') or pcall(cjson.decode,'01') or pcall(cjson.decode,'1.') or pcall(cjson.decode,'\"\\\\x\"') return bad and 1 or 0", "0"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["EVAL", "local bad = pcall(cjson.decode,'\"\\\\uD83D\"') or pcall(cjson.decode,'01') or pcall(cjson.decode,'1.') or pcall(cjson.decode,'\"\\\\x\"') return bad and 1 or 0", "0"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 0, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()? == ":0\r\n"
         // Empty object round-trip and table.remove array length.
         b.clear(); sp.clear(); out.clear()
-        for p in ["EVAL", "local t={1,2} table.remove(t) return cjson.encode(cjson.decode('{}'))..':'..cjson.encode(t)", "0"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["EVAL", "local t={1,2} table.remove(t) return cjson.encode(cjson.decode('{}'))..':'..cjson.encode(t)", "0"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 0, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()? == "$6\r\n{}:[1]\r\n"
 
         // cmsgpack and struct round-trips.
         b.clear(); sp.clear(); out.clear()
-        for p in ["EVAL", "local p=cmsgpack.pack({a=42,b='hi'}) local u=cmsgpack.unpack(p) return u.a..':'..u.b", "0"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["EVAL", "local p=cmsgpack.pack({a=42,b='hi'}) local u=cmsgpack.unpack(p) return u.a..':'..u.b", "0"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 0, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()? == "$5\r\n42:hi\r\n"
 
         b.clear(); sp.clear(); out.clear()
-        for p in ["EVAL", "local p=struct.pack('<I4c2',1234,'ok') local n,t=struct.unpack('<I4c2',p) return n..':'..t", "0"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["EVAL", "local p=struct.pack('<I4c2',1234,'ok') local n,t=struct.unpack('<I4c2',p) return n..':'..t", "0"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 0, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()? == "$7\r\n1234:ok\r\n"
 
         // FUNCTION DUMP and RESTORE (REPLACE / FLUSH).
         b.clear(); sp.clear(); out.clear()
-        for p in ["FUNCTION", "LOAD", "#!lua name=mylib\nredis.register_function('fadd', function(k,a) return tonumber(a[1])+1 end)"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["FUNCTION", "LOAD", "#!lua name=mylib\nredis.register_function('fadd', function(k,a) return tonumber(a[1])+1 end)"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 0, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()? == "$5\r\nmylib\r\n"
 
         b.clear(); sp.clear(); out.clear()
-        for p in ["FUNCTION", "DUMP"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["FUNCTION", "DUMP"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 0, ServerStats {}, mut ctrl, mut out)
         let dump_resp = out.view_of().to_vec()
         let nl = for i in 0..dump_resp.len() { if dump_resp[i] == '\n' { break i } } else { 0 }
         let dump_payload = dump_resp[nl + 1..dump_resp.len() - 2]
 
         b.clear(); sp.clear(); out.clear()
-        for p in ["FUNCTION", "FLUSH"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["FUNCTION", "FLUSH"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 0, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()? == "+OK\r\n"
 
         b.clear(); sp.clear(); out.clear()
-        let p0 = b.len(); b.push_str("FUNCTION"); sp.push(Span { start: p0, end: b.len() })
-        let p1 = b.len(); b.push_str("RESTORE"); sp.push(Span { start: p1, end: b.len() })
-        let p2 = b.len(); b.push_bytes(dump_payload); sp.push(Span { start: p2, end: b.len() })
+        let p0 = b.len(); b.push_str("FUNCTION"); sp.push(Span.of(p0, b.len()))
+        let p1 = b.len(); b.push_str("RESTORE"); sp.push(Span.of(p1, b.len()))
+        let p2 = b.len(); b.push_bytes(dump_payload); sp.push(Span.of(p2, b.len()))
         execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 0, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()? == "+OK\r\n"
 
         b.clear(); sp.clear(); out.clear()
-        for p in ["FCALL", "fadd", "0", "9"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["FCALL", "fadd", "0", "9"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 0, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()? == ":10\r\n"
 

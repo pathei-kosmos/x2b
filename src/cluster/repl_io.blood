@@ -530,23 +530,23 @@ test "replication: read-only enforcement, from_master bypass, PSYNC CONTINUE, RO
 
         // Master ROLE and PSYNC partial resync.
         b.clear(); sp.clear(); out.clear()
-        for p in ["SET", "k1", "v1"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["SET", "k1", "v1"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 1000, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()? == "+OK\r\n" && s.last_write_offset > 0
         let rep_s = Session { id: 2 }
         b.clear(); sp.clear(); out.clear()
-        for p in ["PSYNC", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "0"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["PSYNC", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "0"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut rep_s, mut aof, mut pubsub, b, sp, 10, 1000, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()? == "+CONTINUE aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n"
 
         // WAIT wakes immediately on REPLCONF ACK.
         b.clear(); sp.clear(); out.clear()
-        for p in ["WAIT", "1", "500"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["WAIT", "1", "500"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 1000, ServerStats {}, mut ctrl, mut out)
         assert s.blocked && ctrl.repl.waiters.len() == 1
         let ack_s = "${s.last_write_offset}"
         b.clear(); sp.clear(); out.clear()
-        for p in ["REPLCONF", "ACK", ack_s] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["REPLCONF", "ACK", ack_s] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut rep_s, mut aof, mut pubsub, b, sp, 15, 1000, ServerStats {}, mut ctrl, mut out)
         assert ctrl.repl.waiters.is_empty() && ctrl.blocked.wake_replies.len() == 1
         assert std.bytes.eq(ctrl.blocked.wake_replies[0].payload, ":1\r\n")
@@ -557,7 +557,7 @@ test "replication: read-only enforcement, from_master bypass, PSYNC CONTINUE, RO
         ctrl.repl.master_port = 6379u16
         s.blocked = false
         b.clear(); sp.clear(); out.clear()
-        for p in ["SET", "ro", "fail"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["SET", "ro", "fail"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut s, mut aof, mut pubsub, b, sp, 20, 1000, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()?.starts_with("-READONLY")
         ctrl.repl.link_rx.clear()

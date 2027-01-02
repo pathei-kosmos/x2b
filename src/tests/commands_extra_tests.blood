@@ -232,7 +232,7 @@ test "regression: COPY swap-remove and same-key, HSETEX/HDEL/HSET expired fields
         let buf1 = std.bytes.Bytes.new()
         let sp1: Vec<Span> = []
         for part in ["HGETDEL", "hl", "FIELDS", "1", "f1"] {
-            let st = buf1.len(); buf1.push_str(part); sp1.push(Span { start: st, end: buf1.len() })
+            let st = buf1.len(); buf1.push_str(part); sp1.push(Span.of(st, buf1.len()))
         }
         execute(mut store, mut s, mut aof, mut pubsub, buf1, sp1, 0, 0, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()? == "-ERR reply exceeds limit\r\n"
@@ -241,7 +241,7 @@ test "regression: COPY swap-remove and same-key, HSETEX/HDEL/HSET expired fields
         let buf2 = std.bytes.Bytes.new()
         let sp2: Vec<Span> = []
         for part in ["HGETEX", "hl", "PX", "5000", "FIELDS", "1", "f1"] {
-            let st = buf2.len(); buf2.push_str(part); sp2.push(Span { start: st, end: buf2.len() })
+            let st = buf2.len(); buf2.push_str(part); sp2.push(Span.of(st, buf2.len()))
         }
         execute(mut store, mut s, mut aof, mut pubsub, buf2, sp2, 0, 0, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()? == "-ERR reply exceeds limit\r\n"
@@ -335,7 +335,7 @@ test "regression: ZRANGESTORE bounds, EXEC reply_limit atomicity, HINCRBY* field
             let b = std.bytes.Bytes.new()
             let sp: Vec<Span> = []
             for p in ec {
-                let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() })
+                let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len()))
             }
             out.clear()
             execute(mut store, mut s, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
@@ -448,7 +448,7 @@ test "regression: SMOVE expired dst, HINCRBY eviction, expired hash consistency,
             let cmd_parts = watch_update[wi]
             let b = std.bytes.Bytes.new()
             let sp: Vec<Span> = []
-            for p in cmd_parts { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            for p in cmd_parts { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
             out.clear()
             execute(mut ws, mut sess, mut aof, mut pubsub, b, sp, if wi == 0 { 100 } else { 200 }, 0, ServerStats {}, mut ctrl, mut out)
         }
@@ -462,7 +462,7 @@ test "regression: SMOVE expired dst, HINCRBY eviction, expired hash consistency,
             let cmd_parts = watch_delete[wi]
             let b = std.bytes.Bytes.new()
             let sp: Vec<Span> = []
-            for p in cmd_parts { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            for p in cmd_parts { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
             out.clear()
             execute(mut ws, mut sess, mut aof, mut pubsub, b, sp, if wi == 0 { 200 } else { 300 }, 0, ServerStats {}, mut ctrl, mut out)
         }
@@ -493,7 +493,7 @@ test "regression: SMOVE expired dst, HINCRBY eviction, expired hash consistency,
         for cmd_parts in a1 {
             let b = std.bytes.Bytes.new()
             let sp: Vec<Span> = []
-            for p in cmd_parts { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            for p in cmd_parts { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
             out.clear()
             execute(mut ws, mut msess, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
         }
@@ -502,7 +502,7 @@ test "regression: SMOVE expired dst, HINCRBY eviction, expired hash consistency,
         for cmd_parts in a2 {
             let b = std.bytes.Bytes.new()
             let sp: Vec<Span> = []
-            for p in cmd_parts { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            for p in cmd_parts { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
             out.clear()
             execute(mut ws, mut msess, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
         }
@@ -514,12 +514,12 @@ test "regression: SMOVE expired dst, HINCRBY eviction, expired hash consistency,
         let small_ctrl = ServerControl { limits: Limits { reply_limit: 8, ..Limits {} } }
         let gb = std.bytes.Bytes.new()
         let gsp: Vec<Span> = []
-        for p in ["GEOPOS", "gl", "p"] { let st = gb.len(); gb.push_str(p); gsp.push(Span { start: st, end: gb.len() }) }
+        for p in ["GEOPOS", "gl", "p"] { let st = gb.len(); gb.push_str(p); gsp.push(Span.of(st, gb.len())) }
         out.clear()
         execute(mut ws, mut msess, mut aof, mut pubsub, gb, gsp, 0, 0, ServerStats {}, mut small_ctrl, mut out)
         assert out.to_str()? == "-ERR reply exceeds limit\r\n"
         gb.clear(); gsp.clear()
-        for p in ["GEOHASH", "gl", "p"] { let st = gb.len(); gb.push_str(p); gsp.push(Span { start: st, end: gb.len() }) }
+        for p in ["GEOHASH", "gl", "p"] { let st = gb.len(); gb.push_str(p); gsp.push(Span.of(st, gb.len())) }
         out.clear()
         execute(mut ws, mut msess, mut aof, mut pubsub, gb, gsp, 0, 0, ServerStats {}, mut small_ctrl, mut out)
         assert out.to_str()? == "-ERR reply exceeds limit\r\n"
@@ -579,7 +579,7 @@ test "regression: PFMERGE expired src, no spurious eviction on XX/GT, exact maxm
         for cp in wcmds {
             let b = std.bytes.Bytes.new()
             let sp: Vec<Span> = []
-            for p in cp { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            for p in cp { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
             out.clear()
             execute(mut ws, mut sess, mut aof, mut pubsub, b, sp, 100, 0, ServerStats {}, mut ctrl, mut out)
         }
@@ -590,7 +590,7 @@ test "regression: PFMERGE expired src, no spurious eviction on XX/GT, exact maxm
         let lim26 = ServerControl { limits: Limits { reply_limit: 26, ..Limits {} } }
         let hdb = std.bytes.Bytes.new()
         let hdsp: Vec<Span> = []
-        for p in ["HGETDEL", "hd", "FIELDS", "2", "a", "a"] { let st = hdb.len(); hdb.push_str(p); hdsp.push(Span { start: st, end: hdb.len() }) }
+        for p in ["HGETDEL", "hd", "FIELDS", "2", "a", "a"] { let st = hdb.len(); hdb.push_str(p); hdsp.push(Span.of(st, hdb.len())) }
         out.clear()
         execute(mut ws, mut sess, mut aof, mut pubsub, hdb, hdsp, 0, 0, ServerStats {}, mut lim26, mut out)
         assert out.to_str()? == "*2\r\n$10\r\n0123456789\r\n$-1\r\n"
@@ -606,14 +606,14 @@ test "regression: PFMERGE expired src, no spurious eviction on XX/GT, exact maxm
         let lim10 = ServerControl { limits: Limits { reply_limit: 10, ..Limits {} } }
         let pb = std.bytes.Bytes.new()
         let psp: Vec<Span> = []
-        for p in ["SUBSCRIBE", "long_channel_name"] { let st = pb.len(); pb.push_str(p); psp.push(Span { start: st, end: pb.len() }) }
+        for p in ["SUBSCRIBE", "long_channel_name"] { let st = pb.len(); pb.push_str(p); psp.push(Span.of(st, pb.len())) }
         let ps = Session {}
         out.clear()
         execute(mut ws, mut ps, mut aof, mut pubsub, pb, psp, 0, 0, ServerStats {}, mut lim10, mut out)
         assert out.to_str()? == "-ERR reply exceeds limit\r\n"
         assert ps.sub_count == 0
         pb.clear(); psp.clear()
-        for p in ["HPEXPIRETIME", "hd", "FIELDS", "2", "a", "b"] { let st = pb.len(); pb.push_str(p); psp.push(Span { start: st, end: pb.len() }) }
+        for p in ["HPEXPIRETIME", "hd", "FIELDS", "2", "a", "b"] { let st = pb.len(); pb.push_str(p); psp.push(Span.of(st, pb.len())) }
         out.clear()
         execute(mut ws, mut sess, mut aof, mut pubsub, pb, psp, 0, 0, ServerStats {}, mut lim10, mut out)
         assert out.to_str()? == "-ERR reply exceeds limit\r\n"
@@ -783,20 +783,20 @@ test "Shard Pub/Sub: SSUBSCRIBE, SUNSUBSCRIBE, SPUBLISH, PUBSUB SHARD*, and repl
         let sp: Vec<Span> = []
 
         b.clear(); sp.clear(); out.clear()
-        for p in ["SSUBSCRIBE", "sh1"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["SSUBSCRIBE", "sh1"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut sess, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()? == "*3\r\n$10\r\nssubscribe\r\n$3\r\nsh1\r\n:1\r\n"
         assert sess.sub_count == 1
 
         // Disallowed command in RESP2 subscribed mode is rejected.
         b.clear(); sp.clear(); out.clear()
-        for p in ["GET", "k"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["GET", "k"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut sess, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()?.starts_with("-ERR Can't execute 'get'")
 
         // SPUBLISH from a second plain session.
         b.clear(); sp.clear(); out.clear()
-        for p in ["SPUBLISH", "sh1", "hi"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["SPUBLISH", "sh1", "hi"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut pub_sess, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()? == ":1\r\n"
         assert pubsub.pending.len() == 1
@@ -807,17 +807,17 @@ test "Shard Pub/Sub: SSUBSCRIBE, SUNSUBSCRIBE, SPUBLISH, PUBSUB SHARD*, and repl
         assert deliv.to_str()? == "*3\r\n$8\r\nsmessage\r\n$3\r\nsh1\r\n$2\r\nhi\r\n"
 
         b.clear(); sp.clear(); out.clear()
-        for p in ["PUBSUB", "SHARDCHANNELS", "sh*"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["PUBSUB", "SHARDCHANNELS", "sh*"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut pub_sess, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()? == "*1\r\n$3\r\nsh1\r\n"
 
         b.clear(); sp.clear(); out.clear()
-        for p in ["PUBSUB", "SHARDNUMSUB", "sh1", "none"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["PUBSUB", "SHARDNUMSUB", "sh1", "none"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut pub_sess, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()? == "*4\r\n$3\r\nsh1\r\n:1\r\n$4\r\nnone\r\n:0\r\n"
 
         b.clear(); sp.clear(); out.clear()
-        for p in ["SUNSUBSCRIBE", "sh1"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["SUNSUBSCRIBE", "sh1"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut sess, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
         assert out.to_str()? == "*3\r\n$12\r\nsunsubscribe\r\n$3\r\nsh1\r\n:0\r\n"
         assert sess.sub_count == 0
@@ -825,7 +825,7 @@ test "Shard Pub/Sub: SSUBSCRIBE, SUNSUBSCRIBE, SPUBLISH, PUBSUB SHARD*, and repl
         // reply_limit is enforced before mutating shard subscriptions.
         let lim10 = ServerControl { limits: Limits { reply_limit: 10, ..Limits {} } }
         b.clear(); sp.clear(); out.clear()
-        for p in ["SSUBSCRIBE", "long_shard_channel"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        for p in ["SSUBSCRIBE", "long_shard_channel"] { let st = b.len(); b.push_str(p); sp.push(Span.of(st, b.len())) }
         execute(mut store, mut sess, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut lim10, mut out)
         assert out.to_str()? == "-ERR reply exceeds limit\r\n"
         assert sess.sub_count == 0

@@ -185,6 +185,8 @@ struct Store {
     rehash_idx: u64 = 0,
     exp_heap: Vec<ExpNode> = [],
     exp_pos: Map<u64, u64> = Map.new(),
+    exp_pos_dense: Vec<u32> = [],
+    exp_dense: bool = false,
     pool: BytePool = BytePool {},
     hashes: Vec<HashVal> = [],
     free_hashes: Vec<u32> = [],
