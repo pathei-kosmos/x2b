@@ -1,0 +1,539 @@
+namespace x2b
+
+// Lua standard library helpers, pattern matching, and math/string utilities.
+
+priv const CJSON_MAX_DEPTH: u64 = 64
+
+priv fn lua_set_global_fn(mut vm: LuaVm, name: str, nid: u16) fails { LuaError } {
+    let k = lua_str_val(mut vm, name)?
+    lua_table_set(mut vm, vm.globals_tid, k, .Native(nid))?
+}
+
+priv fn lua_set_tbl_fn(mut vm: LuaVm, tid: u32, name: str, nid: u16) fails { LuaError } {
+    let k = lua_str_val(mut vm, name)?
+    lua_table_set(mut vm, tid, k, .Native(nid))?
+}
+
+priv fn lua_set_tbl_val(mut vm: LuaVm, tid: u32, name: str, v: LuaVal) fails { LuaError } {
+    let k = lua_str_val(mut vm, name)?
+    lua_table_set(mut vm, tid, k, v)?
+}
+
+priv fn lua_register_stdlib(mut vm: LuaVm) fails { LuaError } {
+    // Base.
+    lua_set_global_fn(mut vm, "type", LUA_NAT_TYPE)?
+    lua_set_global_fn(mut vm, "tostring", LUA_NAT_TOSTRING)?
+    lua_set_global_fn(mut vm, "tonumber", LUA_NAT_TONUMBER)?
+    lua_set_global_fn(mut vm, "pairs", LUA_NAT_PAIRS)?
+    lua_set_global_fn(mut vm, "ipairs", LUA_NAT_IPAIRS)?
+    lua_set_global_fn(mut vm, "next", LUA_NAT_NEXT)?
+    lua_set_global_fn(mut vm, "select", LUA_NAT_SELECT)?
+    lua_set_global_fn(mut vm, "unpack", LUA_NAT_UNPACK)?
+    lua_set_global_fn(mut vm, "pcall", LUA_NAT_PCALL)?
+    lua_set_global_fn(mut vm, "error", LUA_NAT_ERROR)?
+    lua_set_global_fn(mut vm, "assert", LUA_NAT_ASSERT)?
+    lua_set_global_fn(mut vm, "rawget", LUA_NAT_RAWGET)?
+    lua_set_global_fn(mut vm, "rawset", LUA_NAT_RAWSET)?
+    lua_set_global_fn(mut vm, "rawequal", LUA_NAT_RAWEQUAL)?
+    lua_set_global_fn(mut vm, "getmetatable", LUA_NAT_GETMT)?
+    lua_set_global_fn(mut vm, "setmetatable", LUA_NAT_SETMT)?
+
+    // string + string metatable (__index = string).
+    let str_tid = lua_new_table(mut vm)?
+    lua_set_tbl_fn(mut vm, str_tid, "len", LUA_NAT_STR_LEN)?
+    lua_set_tbl_fn(mut vm, str_tid, "sub", LUA_NAT_STR_SUB)?
+    lua_set_tbl_fn(mut vm, str_tid, "byte", LUA_NAT_STR_BYTE)?
+    lua_set_tbl_fn(mut vm, str_tid, "char", LUA_NAT_STR_CHAR)?
+    lua_set_tbl_fn(mut vm, str_tid, "upper", LUA_NAT_STR_UPPER)?
+    lua_set_tbl_fn(mut vm, str_tid, "lower", LUA_NAT_STR_LOWER)?
+    lua_set_tbl_fn(mut vm, str_tid, "rep", LUA_NAT_STR_REP)?
+    lua_set_tbl_fn(mut vm, str_tid, "reverse", LUA_NAT_STR_REV)?
+    lua_set_tbl_fn(mut vm, str_tid, "find", LUA_NAT_STR_FIND)?
+    lua_set_tbl_fn(mut vm, str_tid, "match", LUA_NAT_STR_MATCH)?
+    lua_set_tbl_fn(mut vm, str_tid, "gmatch", LUA_NAT_STR_GMATCH)?
+    lua_set_tbl_fn(mut vm, str_tid, "gsub", LUA_NAT_STR_GSUB)?
+    lua_set_tbl_fn(mut vm, str_tid, "format", LUA_NAT_STR_FORMAT)?
+    lua_set_tbl_val(mut vm, vm.globals_tid, "string", .Table(str_tid))?
+    let str_mt = lua_new_table(mut vm)?
+    lua_set_tbl_val(mut vm, str_mt, "__index", .Table(str_tid))?
+    vm.str_mt_tid = str_mt
+
+    // table.
+    let tbl_tid = lua_new_table(mut vm)?
+    lua_set_tbl_fn(mut vm, tbl_tid, "insert", LUA_NAT_TBL_INSERT)?
+    lua_set_tbl_fn(mut vm, tbl_tid, "remove", LUA_NAT_TBL_REMOVE)?
+    lua_set_tbl_fn(mut vm, tbl_tid, "concat", LUA_NAT_TBL_CONCAT)?
+    lua_set_tbl_fn(mut vm, tbl_tid, "sort", LUA_NAT_TBL_SORT)?
+    lua_set_tbl_fn(mut vm, tbl_tid, "maxn", LUA_NAT_TBL_MAXN)?
+    lua_set_tbl_fn(mut vm, tbl_tid, "unpack", LUA_NAT_UNPACK)?
+    lua_set_tbl_val(mut vm, vm.globals_tid, "table", .Table(tbl_tid))?
+
+    // math.
+    let math_tid = lua_new_table(mut vm)?
+    lua_set_tbl_fn(mut vm, math_tid, "abs", LUA_NAT_MATH_ABS)?
+    lua_set_tbl_fn(mut vm, math_tid, "floor", LUA_NAT_MATH_FLOOR)?
+    lua_set_tbl_fn(mut vm, math_tid, "ceil", LUA_NAT_MATH_CEIL)?
+    lua_set_tbl_fn(mut vm, math_tid, "min", LUA_NAT_MATH_MIN)?
+    lua_set_tbl_fn(mut vm, math_tid, "max", LUA_NAT_MATH_MAX)?
+    lua_set_tbl_fn(mut vm, math_tid, "sqrt", LUA_NAT_MATH_SQRT)?
+    lua_set_tbl_fn(mut vm, math_tid, "pow", LUA_NAT_MATH_POW)?
+    lua_set_tbl_fn(mut vm, math_tid, "log", LUA_NAT_MATH_LOG)?
+    lua_set_tbl_fn(mut vm, math_tid, "log10", LUA_NAT_MATH_LOG10)?
+    lua_set_tbl_fn(mut vm, math_tid, "exp", LUA_NAT_MATH_EXP)?
+    lua_set_tbl_fn(mut vm, math_tid, "sin", LUA_NAT_MATH_SIN)?
+    lua_set_tbl_fn(mut vm, math_tid, "cos", LUA_NAT_MATH_COS)?
+    lua_set_tbl_fn(mut vm, math_tid, "tan", LUA_NAT_MATH_TAN)?
+    lua_set_tbl_fn(mut vm, math_tid, "fmod", LUA_NAT_MATH_FMOD)?
+    lua_set_tbl_fn(mut vm, math_tid, "modf", LUA_NAT_MATH_MODF)?
+    lua_set_tbl_fn(mut vm, math_tid, "random", LUA_NAT_MATH_RANDOM)?
+    lua_set_tbl_fn(mut vm, math_tid, "randomseed", LUA_NAT_MATH_RANDOMSEED)?
+    lua_set_tbl_val(mut vm, math_tid, "huge", .Num(std.f64.from_bits(0x7ff0000000000000u64)))?
+    lua_set_tbl_val(mut vm, math_tid, "pi", .Num(3.141592653589793))?
+    lua_set_tbl_val(mut vm, vm.globals_tid, "math", .Table(math_tid))?
+
+    // bit.
+    let bit_tid = lua_new_table(mut vm)?
+    lua_set_tbl_fn(mut vm, bit_tid, "tobit", LUA_NAT_BIT_TOBIT)?
+    lua_set_tbl_fn(mut vm, bit_tid, "bnot", LUA_NAT_BIT_BNOT)?
+    lua_set_tbl_fn(mut vm, bit_tid, "band", LUA_NAT_BIT_BAND)?
+    lua_set_tbl_fn(mut vm, bit_tid, "bor", LUA_NAT_BIT_BOR)?
+    lua_set_tbl_fn(mut vm, bit_tid, "bxor", LUA_NAT_BIT_BXOR)?
+    lua_set_tbl_fn(mut vm, bit_tid, "lshift", LUA_NAT_BIT_LSHIFT)?
+    lua_set_tbl_fn(mut vm, bit_tid, "rshift", LUA_NAT_BIT_RSHIFT)?
+    lua_set_tbl_fn(mut vm, bit_tid, "arshift", LUA_NAT_BIT_ARSHIFT)?
+    lua_set_tbl_fn(mut vm, bit_tid, "rol", LUA_NAT_BIT_ROL)?
+    lua_set_tbl_fn(mut vm, bit_tid, "ror", LUA_NAT_BIT_ROR)?
+    lua_set_tbl_fn(mut vm, bit_tid, "bswap", LUA_NAT_BIT_BSWAP)?
+    lua_set_tbl_fn(mut vm, bit_tid, "tohex", LUA_NAT_BIT_TOHEX)?
+    lua_set_tbl_val(mut vm, vm.globals_tid, "bit", .Table(bit_tid))?
+
+    // cjson.
+    let cj_tid = lua_new_table(mut vm)?
+    lua_set_tbl_fn(mut vm, cj_tid, "encode", LUA_NAT_CJSON_ENCODE)?
+    lua_set_tbl_fn(mut vm, cj_tid, "decode", LUA_NAT_CJSON_DECODE)?
+    lua_set_tbl_val(mut vm, cj_tid, "null", .NullMarker)?
+    lua_set_tbl_val(mut vm, vm.globals_tid, "cjson", .Table(cj_tid))?
+
+    // cmsgpack.
+    let mp_tid = lua_new_table(mut vm)?
+    lua_set_tbl_fn(mut vm, mp_tid, "pack", LUA_NAT_MSGPACK_PACK)?
+    lua_set_tbl_fn(mut vm, mp_tid, "unpack", LUA_NAT_MSGPACK_UNPACK)?
+    lua_set_tbl_val(mut vm, vm.globals_tid, "cmsgpack", .Table(mp_tid))?
+
+    // struct.
+    let st_tid = lua_new_table(mut vm)?
+    lua_set_tbl_fn(mut vm, st_tid, "pack", LUA_NAT_STRUCT_PACK)?
+    lua_set_tbl_fn(mut vm, st_tid, "unpack", LUA_NAT_STRUCT_UNPACK)?
+    lua_set_tbl_fn(mut vm, st_tid, "size", LUA_NAT_STRUCT_SIZE)?
+    lua_set_tbl_val(mut vm, vm.globals_tid, "struct", .Table(st_tid))?
+}
+
+priv fn lua_arg(args: [LuaVal], i: u64) -> LuaVal {
+    if i < args.len() { args[i] } else { .Nil }
+}
+
+priv fn lua_req_str(vm: LuaVm, v: LuaVal, fname: str) -> Vec<u8> fails { LuaError } {
+    match v {
+        .Str(sid) => vm.strings[sid.to_u64()].clone(),
+        .Num(n) => { let s = lua_num_to_str(n); let b: [u8] = s; b.to_vec() },
+        _ => fail LuaError { message: "bad argument to '$fname' (string expected, got ${lua_type_name(v)})" },
+    }
+}
+
+priv fn lua_req_num(vm: LuaVm, v: LuaVal, fname: str) -> f64 fails { LuaError } {
+    match lua_to_number(vm, v) {
+        .Some(n) => n,
+        .None => fail LuaError { message: "bad argument to '$fname' (number expected, got ${lua_type_name(v)})" },
+    }
+}
+
+priv fn lua_req_tbl(v: LuaVal, fname: str) -> u32 fails { LuaError } {
+    match v {
+        .Table(tid) => tid,
+        _ => fail LuaError { message: "bad argument to '$fname' (table expected, got ${lua_type_name(v)})" },
+    }
+}
+
+priv fn lua_rel_idx(idx: i64, len: u64) -> i64 {
+    if idx < 0 { len.to_i64() + 1 + idx } else { idx }
+}
+
+@overflow(wrap)
+priv fn lua_to_u32_bit(n: f64) -> u32 {
+    if !std.f64.is_finite(n) { return 0u32 }
+    n.to_i64().to_u32()
+}
+
+// Lua 5.1 pattern engine.
+priv fn lp_is_alpha(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+priv fn lp_is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn lp_is_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 12u8 || c == 11u8 }
+priv fn lp_is_hex(c: u8) -> bool { lp_is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') }
+priv fn lp_is_ctrl(c: u8) -> bool { c < 32u8 || c == 127u8 }
+priv fn lp_is_punct(c: u8) -> bool { c >= 33u8 && c <= 126u8 && !lp_is_alpha(c) && !lp_is_digit(c) }
+
+priv fn lp_match_class(c: u8, cl: u8) -> bool {
+    let low = if cl >= 'A' && cl <= 'Z' { cl + 32u8 } else { cl }
+    let res = if low == 'a' { lp_is_alpha(c) }
+        else if low == 'c' { lp_is_ctrl(c) }
+        else if low == 'd' { lp_is_digit(c) }
+        else if low == 'l' { c >= 'a' && c <= 'z' }
+        else if low == 'p' { lp_is_punct(c) }
+        else if low == 's' { lp_is_space(c) }
+        else if low == 'u' { c >= 'A' && c <= 'Z' }
+        else if low == 'w' { lp_is_alpha(c) || lp_is_digit(c) }
+        else if low == 'x' { lp_is_hex(c) }
+        else if low == 'z' { c == 0u8 }
+        else { c == cl }
+    if cl >= 'A' && cl <= 'Z' { !res } else { res }
+}
+
+priv fn lp_class_end(pat: [u8], p: u64) -> u64 {
+    if p >= pat.len() { return p }
+    let c = pat[p]
+    if c == '%' { if p + 1 < pat.len() { p + 2 } else { pat.len() } }
+    else if c == '[' {
+        let q = p + 1
+        if q < pat.len() && pat[q] == '^' { q += 1 }
+        if q < pat.len() && pat[q] == ']' { q += 1 }
+        while q < pat.len() && pat[q] != ']' {
+            if pat[q] == '%' && q + 1 < pat.len() { q += 2 } else { q += 1 }
+        }
+        if q < pat.len() { q + 1 } else { pat.len() }
+    } else {
+        p + 1
+    }
+}
+
+priv fn lp_match_bracket(c: u8, pat: [u8], p: u64, ep: u64) -> bool {
+    let sig = true
+    let q = p + 1
+    if q < ep && pat[q] == '^' { sig = false; q += 1 }
+    let limit = if ep > 0 && pat[ep - 1] == ']' { ep - 1 } else { ep }
+    while q < limit {
+        if pat[q] == '%' && q + 1 < limit {
+            if lp_match_class(c, pat[q + 1]) { return sig }
+            q += 2
+        } else if q + 2 < limit && pat[q + 1] == '-' {
+            if c >= pat[q] && c <= pat[q + 2] { return sig }
+            q += 3
+        } else {
+            if c == pat[q] { return sig }
+            q += 1
+        }
+    }
+    !sig
+}
+
+priv fn lp_single_match(c: u8, pat: [u8], p: u64, ep: u64) -> bool {
+    let ch = pat[p]
+    if ch == '.' { true }
+    else if ch == '%' { p + 1 < pat.len() && lp_match_class(c, pat[p + 1]) }
+    else if ch == '[' { lp_match_bracket(c, pat, p, ep) }
+    else { c == ch }
+}
+
+priv const LP_MAX_STEPS: u64 = 100000
+priv const LUA_STR_MAX_BYTES: u64 = 16777216
+priv const LUA_FMT_MAX_WIDTH: u64 = 1048576
+
+priv struct PatState {
+    cap_starts: Vec<u64> = [],
+    cap_ends: Vec<i64> = [],
+    depth: u64 = 0,
+    steps: u64 = 0,
+    aborted: bool = false,
+}
+
+priv fn lp_match_at(src: [u8], si: u64, pat: [u8], pi: u64, mut st: PatState) -> Option<u64> {
+    if st.aborted { return .None }
+    st.depth += 1
+    if st.depth > 200 { st.depth -= 1; return .None }
+    let res = lp_match_loop(src, si, pat, pi, mut st)
+    st.depth -= 1
+    res
+}
+
+priv fn lp_match_loop(src: [u8], si: u64, pat: [u8], pi: u64, mut st: PatState) -> Option<u64> {
+    let s = si
+    let p = pi
+    while p < pat.len() {
+        st.steps += 1
+        if st.steps > LP_MAX_STEPS {
+            st.aborted = true
+            return .None
+        }
+        let ch = pat[p]
+        if ch == '(' {
+            let cid = st.cap_starts.len()
+            st.cap_starts.push(s)
+            st.cap_ends.push(-1)
+            if lp_match_at(src, s, pat, p + 1, mut st) is .Some(end_s) {
+                return .Some(end_s)
+            }
+            st.cap_starts.truncate(cid)
+            st.cap_ends.truncate(cid)
+            return .None
+        }
+        if ch == ')' {
+            let i = st.cap_ends.len()
+            while i > 0 {
+                i -= 1
+                if st.cap_ends[i] == -1 {
+                    st.cap_ends[i] = s.to_i64()
+                    if lp_match_at(src, s, pat, p + 1, mut st) is .Some(end_s) {
+                        return .Some(end_s)
+                    }
+                    st.cap_ends[i] = -1
+                    return .None
+                }
+            }
+            return .None
+        }
+        if ch == '$' && p + 1 == pat.len() {
+            return if s == src.len() { .Some(s) } else { .None }
+        }
+        let ep = lp_class_end(pat, p)
+        let m = s < src.len() && lp_single_match(src[s], pat, p, ep)
+        let q: u8 = if ep < pat.len() { pat[ep] } else { 0u8 }
+        if q == '?' {
+            if m {
+                if lp_match_at(src, s + 1, pat, ep + 1, mut st) is .Some(end_s) { return .Some(end_s) }
+            }
+            p = ep + 1
+        } else if q == '*' || q == '+' {
+            let min_n: u64 = if q == '+' { 1 } else { 0 }
+            let cnt: u64 = 0
+            while s + cnt < src.len() && lp_single_match(src[s + cnt], pat, p, ep) {
+                cnt += 1
+            }
+            while true {
+                if cnt >= min_n {
+                    if lp_match_at(src, s + cnt, pat, ep + 1, mut st) is .Some(end_s) { return .Some(end_s) }
+                }
+                if cnt <= min_n { return .None }
+                cnt -= 1
+            }
+        } else if q == '-' {
+            let cnt: u64 = 0
+            while true {
+                if lp_match_at(src, s + cnt, pat, ep + 1, mut st) is .Some(end_s) { return .Some(end_s) }
+                if s + cnt >= src.len() || !lp_single_match(src[s + cnt], pat, p, ep) { return .None }
+                cnt += 1
+            }
+        } else {
+            if !m { return .None }
+            s += 1
+            p = ep
+        }
+    }
+    .Some(s)
+}
+
+priv fn lp_find(src: [u8], pat: [u8], start: u64) -> Option<(u64, u64, PatState)> fails { LuaError } {
+    let anchored = !pat.is_empty() && pat[0] == '^'
+    let p0: u64 = if anchored { 1 } else { 0 }
+    let total_steps: u64 = 0
+    let s = start
+    while s <= src.len() {
+        let st = PatState { steps: total_steps }
+        if lp_match_at(src, s, pat, p0, mut st) is .Some(end_s) {
+            return .Some((s, end_s, move st))
+        }
+        if st.aborted {
+            fail LuaError { message: "pattern too complex" }
+        }
+        total_steps = st.steps + 1
+        if total_steps > LP_MAX_STEPS {
+            fail LuaError { message: "pattern too complex" }
+        }
+        if anchored || s == src.len() { break }
+        s += 1
+    }
+    .None
+}
+
+// string.format helpers.
+priv fn lua_fmt_hex(val: u64, upper: bool) -> str {
+    if val == 0u64 { return "0" }
+    let digs: Vec<u8> = []
+    let v = val
+    while v > 0u64 {
+        let n = (v & 0xfu64).to_u8()
+        let ch: u8 = if n < 10u8 { '0' + n } else if upper { 'A' + (n - 10u8) } else { 'a' + (n - 10u8) }
+        digs.push(ch)
+        v = v >> 4
+    }
+    let out = std.bytes.Bytes.new()
+    let i = digs.len()
+    while i > 0 { i -= 1; out.push_byte(digs[i]) }
+    try { out.to_str()?.clone() } catch { std.Malformed { .. } => "0" }
+}
+
+priv fn lua_fmt_oct(val: u64) -> str {
+    if val == 0u64 { return "0" }
+    let digs: Vec<u8> = []
+    let v = val
+    while v > 0u64 {
+        digs.push('0' + (v & 7u64).to_u8())
+        v = v >> 3
+    }
+    let out = std.bytes.Bytes.new()
+    let i = digs.len()
+    while i > 0 { i -= 1; out.push_byte(digs[i]) }
+    try { out.to_str()?.clone() } catch { std.Malformed { .. } => "0" }
+}
+
+priv fn lua_format(mut vm: LuaVm, fmt: [u8], args: [LuaVal]) -> Vec<u8> fails { LuaError } {
+    let out = std.bytes.Bytes.new()
+    let p: u64 = 0
+    let ai: u64 = 1
+    while p < fmt.len() {
+        vm.steps += 1
+        if vm.steps > vm.max_steps { fail LuaError { message: "script execution limit exceeded" } }
+        if out.len() > LUA_STR_MAX_BYTES { fail LuaError { message: "formatted string exceeds limit" } }
+        if fmt[p] != '%' {
+            out.push_byte(fmt[p])
+            p += 1
+            continue
+        }
+        p += 1
+        if p >= fmt.len() { fail LuaError { message: "invalid option '%' to 'format'" } }
+        if fmt[p] == '%' { out.push_byte('%'); p += 1; continue }
+        let left = false
+        let zero = false
+        while p < fmt.len() && (fmt[p] == '-' || fmt[p] == '0' || fmt[p] == '+' || fmt[p] == ' ' || fmt[p] == '#') {
+            if fmt[p] == '-' { left = true }
+            if fmt[p] == '0' { zero = true }
+            p += 1
+        }
+        let width: u64 = 0
+        while p < fmt.len() && fmt[p] >= '0' && fmt[p] <= '9' {
+            if width <= LUA_FMT_MAX_WIDTH {
+                width = width * 10 + (fmt[p] - '0').to_u64()
+            }
+            p += 1
+        }
+        if width > LUA_FMT_MAX_WIDTH { fail LuaError { message: "format width exceeds limit" } }
+        if p < fmt.len() && fmt[p] == '.' {
+            p += 1
+            while p < fmt.len() && fmt[p] >= '0' && fmt[p] <= '9' { p += 1 }
+        }
+        if p >= fmt.len() { fail LuaError { message: "invalid option to 'format'" } }
+        let spec = fmt[p]
+        p += 1
+        let av = lua_arg(args, ai)
+        ai += 1
+        let piece = std.bytes.Bytes.new()
+        if spec == 's' {
+            piece.push_bytes(lua_to_string_bytes(vm, av))
+        } else if spec == 'd' || spec == 'i' {
+            let n = lua_req_num(vm, av, "format")?.to_i64()
+            piece.push_str("$n")
+        } else if spec == 'u' {
+            let n = lua_req_num(vm, av, "format")?.to_i64().to_u64()
+            piece.push_str("$n")
+        } else if spec == 'x' || spec == 'X' {
+            let n = lua_req_num(vm, av, "format")?.to_i64().to_u64()
+            piece.push_str(lua_fmt_hex(n, spec == 'X'))
+        } else if spec == 'o' {
+            let n = lua_req_num(vm, av, "format")?.to_i64().to_u64()
+            piece.push_str(lua_fmt_oct(n))
+        } else if spec == 'f' || spec == 'e' || spec == 'g' || spec == 'G' || spec == 'E' {
+            let n = lua_req_num(vm, av, "format")?
+            piece.push_str(format_zscore(n))
+        } else if spec == 'c' {
+            let n = lua_req_num(vm, av, "format")?.to_i64()
+            piece.push_byte((n & 0xff).to_u8())
+        } else if spec == 'q' {
+            let sb = lua_req_str(vm, av, "format")?
+            piece.push_byte('"')
+            for ch in sb {
+                if ch == '"' { piece.push_str("\\\"") }
+                else if ch == '\\' { piece.push_str("\\\\") }
+                else if ch == '\n' { piece.push_str("\\\n") }
+                else { piece.push_byte(ch) }
+            }
+            piece.push_byte('"')
+        } else {
+            fail LuaError { message: "invalid option '%$spec' to 'format'" }
+        }
+        let pad = if width > piece.len() { width - piece.len() } else { 0 }
+        if out.len() + pad + piece.len() > LUA_STR_MAX_BYTES { fail LuaError { message: "formatted string exceeds limit" } }
+        let pch: u8 = if zero && !left { '0' } else { ' ' }
+        if !left { for _ in 0..pad { out.push_byte(pch) } }
+        out.push_bytes(piece)
+        if left { for _ in 0..pad { out.push_byte(' ') } }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// cjson encoder & decoder.
+priv fn cj_write_escaped_str(mut out: std.bytes.Bytes, bytes: [u8]) {
+    out.push_byte('"')
+    for ch in bytes {
+        if ch == '"' { out.push_str("\\\"") }
+        else if ch == '\\' { out.push_str("\\\\") }
+        else if ch == '\n' { out.push_str("\\n") }
+        else if ch == '\r' { out.push_str("\\r") }
+        else if ch == '\t' { out.push_str("\\t") }
+        else if ch < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(acl_hex_nibble(ch >> 4))
+            out.push_byte(acl_hex_nibble(ch & 0x0fu8))
+        } else {
+            out.push_byte(ch)
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn cj_encode_val(vm: LuaVm, v: LuaVal, mut out: std.bytes.Bytes, depth: u64) fails { LuaError } {
+    if depth > CJSON_MAX_DEPTH { fail LuaError { message: "Cannot serialise, excessive nesting" } }
+    match v {
+        .Nil | .NullMarker => out.push_str("null"),
+        .Bool(true) => out.push_str("true"),
+        .Bool(false) => out.push_str("false"),
+        .Num(n) => {
+            if !std.f64.is_finite(n) { fail LuaError { message: "Cannot serialise number: must not be NaN or Infinity" } }
+            out.push_str(lua_num_to_str(n))
+        },
+        .Str(sid) => {
+            cj_write_escaped_str(mut out, vm.strings[sid.to_u64()])
+        },
+        .Table(tid) => {
+            let t = vm.tables[tid.to_u64()]
+            let is_obj = !t.hash.is_empty() || (t.arr.is_empty() && t.json_is_object)
+            if !is_obj {
+                let n = lua_table_len(vm, tid)
+                out.push_byte('[')
+                for i in 0..n {
+                    if i > 0 { out.push_byte(',') }
+                    cj_encode_val(vm, t.arr[i], mut out, depth + 1)?
+                }
+                out.push_byte(']')
+            } else {
+                out.push_byte('{')
+                let first = true
+                for i in 0..t.arr.len() {
+                    if t.arr[i] is .Nil { continue }
+                    if !first { out.push_byte(',') }
+                    first = false
+                    out.push_str("\"${i + 1}\":")
+                    cj_encode_val(vm, t.arr[i], mut out, depth + 1)?
+                }
+                for kv in t.hash {
+                    if kv.val is .Nil { continue }
+                    if !first { out.push_byte(',') }
+                    first = false
+                    let kb = lua_to_string_bytes(vm, kv.key)
+                    cj_write_escaped_str(mut out, kb)
+                    out.push_byte(':')
+                    cj_encode_val(vm, kv.val, mut out, depth + 1)?
+                }
+                out.push_byte('}')
+            }
+        },
+        _ => fail LuaError { message: "Cannot serialise ${lua_type_name(v)}" },
+    }
+}

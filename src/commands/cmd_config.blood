@@ -1,0 +1,564 @@
+namespace x2b
+
+// CONFIG GET, SET, RESETSTAT, and REWRITE command handling.
+
+@cold
+priv fn exec_config_cmd(
+    mut store: Store,
+    session: Session,
+    mut aof: Aof,
+    mut ctrl: ServerControl,
+    bytes: [u8],
+    spans: [Span],
+    mut out: std.bytes.Bytes,
+) fails { InvalidInteger } {
+    let count = spans.len()
+    if count < 2 { return wrong_arity(mut out, "config") }
+    let sub = arg(bytes, spans, 1)
+    if eq_letters(sub, "get") {
+        if count < 3 { return wrong_arity(mut out, "config|get") }
+        let items = std.bytes.Bytes.new()
+        let matched: u64 = 0
+        let names: [str; 42] = [
+            "protected-mode",
+            "latency-monitor-threshold",
+            "maxmemory",
+            "maxmemory-policy",
+            "appendonly",
+            "appendfilename",
+            "appendfsync",
+            "auto-aof-rewrite-min-size",
+            "timeout",
+            "requirepass",
+            "aclfile",
+            "notify-keyspace-events",
+            "maxclients",
+            "slowlog-log-slower-than",
+            "slowlog-max-len",
+            "dir",
+            "dbfilename",
+            "save",
+            "proto-max-bulk-len",
+            "tls-cert-file",
+            "tls-key-file",
+            "backupdirname",
+            "backup-sealed-ttl",
+            "masterauth",
+            "masteruser",
+            "repl-backlog-size",
+            "repl-timeout",
+            "replica-read-only",
+            "replica-announce-port",
+            "tls-replication",
+            "tls-ca-cert-file",
+            "cluster-enabled",
+            "cluster-port",
+            "cluster-config-file",
+            "cluster-node-timeout",
+            "cluster-require-full-coverage",
+            "cluster-allow-reads-when-down",
+            "cluster-bus-port-protected-mode",
+            "tls-cluster",
+            "cluster-migration-barrier",
+            "cluster-allow-replica-migration",
+            "cluster-slot-stats-enabled",
+        ]
+        for nm in names {
+            let hit = for i in 2..count {
+                let pat = arg(bytes, spans, i)
+                let pat_low = std.bytes.Bytes.new()
+                for ch in pat {
+                    pat_low.push_byte(if ch >= 'A' && ch <= 'Z' { ch + 32u8 } else { ch })
+                }
+                if glob_match(pat_low, nm) { break true }
+            } else { false }
+            if !hit { continue }
+            let val: str = if nm == "protected-mode" { if ctrl.protected_mode { "yes" } else { "no" } }
+                else if nm == "latency-monitor-threshold" { "${ctrl.latency_threshold_ms}" }
+                else if nm == "maxmemory" { "${store.max_memory}" }
+                else if nm == "maxmemory-policy" { eviction_policy_name(store.eviction) }
+                else if nm == "appendonly" { if aof_enabled(aof) { "yes" } else { "no" } }
+                else if nm == "appendfilename" { ctrl.aof_filename.clone() }
+                else if nm == "appendfsync" {
+                    match aof.sync { .Always => "always", .EverySec => "everysec", .No => "no" }
+                }
+                else if nm == "auto-aof-rewrite-min-size" { "${aof.auto_compact_min_bytes}" }
+                else if nm == "timeout" { "${ctrl.idle_timeout_ms / 1000}" }
+                else if nm == "requirepass" { ctrl.requirepass.clone() }
+                else if nm == "aclfile" { ctrl.acl_file.clone() }
+                else if nm == "notify-keyspace-events" { format_notify_flags(ctrl.notify_flags) }
+                else if nm == "maxclients" { "${ctrl.max_clients}" }
+                else if nm == "slowlog-log-slower-than" { "${ctrl.slowlog_threshold_us}" }
+                else if nm == "slowlog-max-len" { "${ctrl.slowlog_max_len}" }
+                else if nm == "dir" { ctrl.rdb_dir.clone() }
+                else if nm == "dbfilename" { ctrl.rdb_filename.clone() }
+                else if nm == "proto-max-bulk-len" { "${ctrl.limits.bulk_limit}" }
+                else if nm == "tls-cert-file" { ctrl.tls_cert_file.clone() }
+                else if nm == "tls-key-file" { ctrl.tls_key_file.clone() }
+                else if nm == "backupdirname" { ctrl.backup_dirname.clone() }
+                else if nm == "backup-sealed-ttl" { "${ctrl.backup_sealed_ttl_s}" }
+                else if nm == "masterauth" { ctrl.repl.masterauth.clone() }
+                else if nm == "masteruser" { ctrl.repl.masteruser.clone() }
+                else if nm == "repl-backlog-size" { "${ctrl.repl.backlog.max_bytes}" }
+                else if nm == "repl-timeout" { "${ctrl.repl.repl_timeout_s}" }
+                else if nm == "replica-read-only" { if ctrl.repl.replica_read_only { "yes" } else { "no" } }
+                else if nm == "replica-announce-port" { "${ctrl.repl.replica_announce_port}" }
+                else if nm == "tls-replication" { if ctrl.repl.tls_replication { "yes" } else { "no" } }
+                else if nm == "tls-ca-cert-file" { ctrl.repl.tls_ca_cert_file.clone() }
+                else if nm == "cluster-enabled" { if ctrl.cluster.enabled { "yes" } else { "no" } }
+                else if nm == "cluster-port" { "${ctrl.cluster.bus_port}" }
+                else if nm == "cluster-config-file" { ctrl.cluster.config_file.clone() }
+                else if nm == "cluster-node-timeout" { "${ctrl.cluster.node_timeout_ms}" }
+                else if nm == "cluster-require-full-coverage" { if ctrl.cluster.require_full_coverage { "yes" } else { "no" } }
+                else if nm == "cluster-allow-reads-when-down" { if ctrl.cluster.allow_reads_when_down { "yes" } else { "no" } }
+                else if nm == "cluster-bus-port-protected-mode" { if ctrl.cluster.bus_protected_mode { "yes" } else { "no" } }
+                else if nm == "tls-cluster" { if ctrl.cluster.tls_cluster { "yes" } else { "no" } }
+                else if nm == "cluster-migration-barrier" { "${ctrl.cluster.migration_barrier}" }
+                else if nm == "cluster-allow-replica-migration" { if ctrl.cluster.allow_replica_migration { "yes" } else { "no" } }
+                else if nm == "cluster-slot-stats-enabled" { if ctrl.cluster.slot_stats_enabled { "yes" } else { "no" } }
+                else { rdb_format_save_rules(ctrl.rdb_save_rules) }
+            config_append_entry(mut items, nm, val, mut matched)
+        }
+        write_map_header(mut out, matched, session.proto)
+        out.push_bytes(items)
+    } else if eq_letters(sub, "set") {
+        if count < 4 || count % 2 != 0 { return wrong_arity(mut out, "config|set") }
+        // Validate all pairs before mutating any runtime setting.
+        let p: u64 = 2
+        while p < count {
+            let k = arg(bytes, spans, p)
+            let v = arg(bytes, spans, p + 1)
+            if eq_ascii_ci(k, "protected-mode") {
+                if !eq_letters(v, "yes") && !eq_letters(v, "no") {
+                    out.push_str("-ERR Invalid argument for CONFIG SET 'protected-mode'\r\n")
+                    return
+                }
+            } else if eq_ascii_ci(k, "latency-monitor-threshold") {
+                let n = try { integer(v)? } catch { InvalidInteger {} => { out.push_str("-ERR Invalid argument for CONFIG SET 'latency-monitor-threshold'\r\n"); return } }
+                if n < 0 { out.push_str("-ERR Invalid argument for CONFIG SET 'latency-monitor-threshold'\r\n"); return }
+            } else if eq_ascii_ci(k, "maxmemory") {
+                let s = try { std.bytes.to_str(v)? } catch { std.Malformed { .. } => { out.push_str("-ERR Invalid argument for CONFIG SET 'maxmemory'\r\n"); return } }
+                let _ = try { parse_memory_bytes(s)? } catch {
+                    std.Malformed { .. } => { out.push_str("-ERR Invalid argument for CONFIG SET 'maxmemory'\r\n"); return },
+                    std.Overflow {} => { out.push_str("-ERR Invalid argument for CONFIG SET 'maxmemory'\r\n"); return },
+                }
+            } else if eq_ascii_ci(k, "maxmemory-policy") {
+                let s = try { std.bytes.to_str(v)? } catch { std.Malformed { .. } => { out.push_str("-ERR Invalid argument for CONFIG SET 'maxmemory-policy'\r\n"); return } }
+                if parse_eviction_policy(s) is .None {
+                    out.push_str("-ERR Invalid argument for CONFIG SET 'maxmemory-policy'\r\n")
+                    return
+                }
+            } else if eq_ascii_ci(k, "appendonly") {
+                if eq_letters(v, "no") && backup_is_active(ctrl.backup) {
+                    out.push_str("-ERR backup in progress\r\n")
+                    return
+                }
+                if !eq_letters(v, "yes") && !eq_letters(v, "no") {
+                    out.push_str("-ERR Invalid argument for CONFIG SET 'appendonly'\r\n")
+                    return
+                }
+            } else if eq_ascii_ci(k, "appendfilename") {
+                let ok_s = try {
+                    let s = std.bytes.to_str(v)?
+                    !s.is_empty() && rdb_valid_filename(s)
+                } catch { std.Malformed { .. } => false }
+                if !ok_s {
+                    out.push_str("-ERR Invalid argument for CONFIG SET 'appendfilename'\r\n")
+                    return
+                }
+            } else if eq_ascii_ci(k, "auto-aof-rewrite-min-size") {
+                let s = try { std.bytes.to_str(v)? } catch { std.Malformed { .. } => { out.push_str("-ERR Invalid argument for CONFIG SET 'auto-aof-rewrite-min-size'\r\n"); return } }
+                let _ = try { parse_memory_bytes(s)? } catch {
+                    std.Malformed { .. } => { out.push_str("-ERR Invalid argument for CONFIG SET 'auto-aof-rewrite-min-size'\r\n"); return },
+                    std.Overflow {} => { out.push_str("-ERR Invalid argument for CONFIG SET 'auto-aof-rewrite-min-size'\r\n"); return },
+                }
+            } else if eq_ascii_ci(k, "aclfile") {
+                let ok_s = try { let s = std.bytes.to_str(v)?; s.len() >= 0 } catch { std.Malformed { .. } => false }
+                if !ok_s {
+                    out.push_str("-ERR Invalid argument for CONFIG SET 'aclfile'\r\n")
+                    return
+                }
+            } else if eq_ascii_ci(k, "appendfsync") {
+                let s = try { std.bytes.to_str(v)? } catch { std.Malformed { .. } => { out.push_str("-ERR Invalid argument for CONFIG SET 'appendfsync'\r\n"); return } }
+                if parse_sync_policy(s) is .None {
+                    out.push_str("-ERR Invalid argument for CONFIG SET 'appendfsync'\r\n")
+                    return
+                }
+            } else if eq_ascii_ci(k, "timeout") {
+                let n = try { integer(v)? } catch { InvalidInteger {} => { out.push_str("-ERR Invalid argument for CONFIG SET 'timeout'\r\n"); return } }
+                if n < 0 || n > 86400 {
+                    out.push_str("-ERR Invalid argument for CONFIG SET 'timeout'\r\n")
+                    return
+                }
+            } else if eq_ascii_ci(k, "requirepass") {
+                let valid_pw = try {
+                    let s = std.bytes.to_str(v)?
+                    s.len() >= 0
+                } catch {
+                    std.Malformed { .. } => false,
+                }
+                if !valid_pw {
+                    out.push_str("-ERR Invalid argument for CONFIG SET 'requirepass'\r\n")
+                    return
+                }
+            } else if eq_ascii_ci(k, "notify-keyspace-events") {
+                if parse_notify_flags(v) is .None {
+                    out.push_str("-ERR Invalid argument for CONFIG SET 'notify-keyspace-events'\r\n")
+                    return
+                }
+            } else if eq_ascii_ci(k, "maxclients") {
+                let n = try { integer(v)? } catch { InvalidInteger {} => { out.push_str("-ERR Invalid argument for CONFIG SET 'maxclients'\r\n"); return } }
+                if n < 1 || n.to_u64() > MAX_CLIENTS_CAP {
+                    out.push_str("-ERR Invalid argument for CONFIG SET 'maxclients'\r\n")
+                    return
+                }
+            } else if eq_ascii_ci(k, "slowlog-log-slower-than") {
+                let _ = try { integer(v)? } catch { InvalidInteger {} => { out.push_str("-ERR Invalid argument for CONFIG SET 'slowlog-log-slower-than'\r\n"); return } }
+            } else if eq_ascii_ci(k, "slowlog-max-len") {
+                let n = try { integer(v)? } catch { InvalidInteger {} => { out.push_str("-ERR Invalid argument for CONFIG SET 'slowlog-max-len'\r\n"); return } }
+                if n < 0 || n > 4096 {
+                    out.push_str("-ERR Invalid argument for CONFIG SET 'slowlog-max-len'\r\n")
+                    return
+                }
+            } else if eq_ascii_ci(k, "dir") {
+                let ok_s = try { let s = std.bytes.to_str(v)?; s.len() >= 0 } catch { std.Malformed { .. } => false }
+                if !ok_s {
+                    out.push_str("-ERR Invalid argument for CONFIG SET\r\n")
+                    return
+                }
+            } else if eq_ascii_ci(k, "dbfilename") {
+                let ok_s = try { rdb_valid_filename(std.bytes.to_str(v)?) } catch { std.Malformed { .. } => false }
+                if !ok_s {
+                    out.push_str("-ERR Invalid argument for CONFIG SET 'dbfilename'\r\n")
+                    return
+                }
+            } else if eq_ascii_ci(k, "save") {
+                let s = try { std.bytes.to_str(v)? } catch { std.Malformed { .. } => { out.push_str("-ERR Invalid argument for CONFIG SET 'save'\r\n"); return } }
+                if rdb_parse_save_rules(s) is .None {
+                    out.push_str("-ERR Invalid argument for CONFIG SET 'save'\r\n")
+                    return
+                }
+            } else if eq_ascii_ci(k, "proto-max-bulk-len") {
+                let s = try { std.bytes.to_str(v)? } catch { std.Malformed { .. } => { out.push_str("-ERR Invalid argument for CONFIG SET 'proto-max-bulk-len'\r\n"); return } }
+                let ok_b = try {
+                    let n = parse_memory_bytes(s)?
+                    n >= 1024 && n <= MAX_BULK_CAP
+                } catch { std.Malformed { .. } => false, std.Overflow {} => false }
+                if !ok_b {
+                    out.push_str("-ERR proto-max-bulk-len must be between 1024 and 536870912\r\n")
+                    return
+                }
+            } else if eq_ascii_ci(k, "tls-cert-file") || eq_ascii_ci(k, "tls-key-file") || eq_ascii_ci(k, "backupdirname") {
+                let ok_s = try { !std.bytes.to_str(v)?.is_empty() || eq_ascii_ci(k, "tls-cert-file") || eq_ascii_ci(k, "tls-key-file") || eq_ascii_ci(k, "backupdirname") } catch { std.Malformed { .. } => false }
+                if !ok_s {
+                    out.push_str("-ERR Invalid UTF-8 argument for CONFIG SET\r\n")
+                    return
+                }
+            } else if eq_ascii_ci(k, "backup-sealed-ttl") {
+                let tv = integer(v)?
+                if tv < 0 {
+                    out.push_str("-ERR backup-sealed-ttl must be >= 0\r\n")
+                    return
+                }
+            } else if eq_ascii_ci(k, "masterauth") || eq_ascii_ci(k, "masteruser") || eq_ascii_ci(k, "tls-ca-cert-file") {
+                let ok_s = try { std.bytes.to_str(v)?.len() >= 0 } catch { std.Malformed { .. } => false }
+                if !ok_s { out.push_str("-ERR Invalid UTF-8 argument for CONFIG SET\r\n"); return }
+            } else if eq_ascii_ci(k, "repl-backlog-size") {
+                let s = try { std.bytes.to_str(v)? } catch { std.Malformed { .. } => { out.push_str("-ERR Invalid repl-backlog-size\r\n"); return } }
+                let ok_b = try { let _ = parse_memory_bytes(s)?; true } catch { std.Malformed { .. } => false, std.Overflow {} => false }
+                if !ok_b { out.push_str("-ERR Invalid repl-backlog-size\r\n"); return }
+            } else if eq_ascii_ci(k, "repl-timeout") {
+                let tv = integer(v)?
+                if tv < 1 || tv > 86400 { out.push_str("-ERR Invalid repl-timeout\r\n"); return }
+            } else if eq_ascii_ci(k, "replica-read-only") || eq_ascii_ci(k, "tls-replication") {
+                if !eq_letters(v, "yes") && !eq_letters(v, "no") { out.push_str("-ERR argument must be yes or no\r\n"); return }
+            } else if eq_ascii_ci(k, "replica-announce-port") {
+                let pv = integer(v)?
+                if pv < 0 || pv > 65535 { out.push_str("-ERR Invalid replica-announce-port\r\n"); return }
+            } else if eq_ascii_ci(k, "cluster-require-full-coverage") || eq_ascii_ci(k, "cluster-allow-reads-when-down") || eq_ascii_ci(k, "cluster-allow-replica-migration") || eq_ascii_ci(k, "cluster-slot-stats-enabled") || eq_ascii_ci(k, "cluster-bus-port-protected-mode") || eq_ascii_ci(k, "tls-cluster") {
+                if !eq_letters(v, "yes") && !eq_letters(v, "no") { out.push_str("-ERR argument must be yes or no\r\n"); return }
+            } else if eq_ascii_ci(k, "cluster-node-timeout") {
+                let tv = integer(v)?
+                if tv < 100 || tv > 86400000 { out.push_str("-ERR Invalid cluster-node-timeout\r\n"); return }
+            } else if eq_ascii_ci(k, "cluster-migration-barrier") {
+                let mv = integer(v)?
+                if mv < 0 { out.push_str("-ERR Invalid cluster-migration-barrier\r\n"); return }
+            } else if eq_ascii_ci(k, "cluster-config-file") {
+                let ok_s = try { let s = std.bytes.to_str(v)?; !s.is_empty() && rdb_valid_filename(s) } catch { std.Malformed { .. } => false }
+                if !ok_s { out.push_str("-ERR Invalid cluster-config-file\r\n"); return }
+            } else {
+                if short_label(k) is .Some(kl) {
+                    out.push_str("-ERR Unknown option or number of arguments for CONFIG SET - '$kl'\r\n")
+                } else {
+                    out.push_str("-ERR Unknown option for CONFIG SET\r\n")
+                }
+                return
+            }
+            p += 2
+        }
+        p = 2
+        while p < count {
+            let k = arg(bytes, spans, p)
+            let v = arg(bytes, spans, p + 1)
+            if eq_ascii_ci(k, "protected-mode") {
+                ctrl.protected_mode = eq_letters(v, "yes")
+            } else if eq_ascii_ci(k, "cluster-require-full-coverage") {
+                ctrl.cluster.require_full_coverage = eq_letters(v, "yes")
+                cluster_recompute_state(mut ctrl.cluster)
+            } else if eq_ascii_ci(k, "cluster-allow-reads-when-down") {
+                ctrl.cluster.allow_reads_when_down = eq_letters(v, "yes")
+            } else if eq_ascii_ci(k, "cluster-allow-replica-migration") {
+                ctrl.cluster.allow_replica_migration = eq_letters(v, "yes")
+            } else if eq_ascii_ci(k, "cluster-slot-stats-enabled") {
+                ctrl.cluster.slot_stats_enabled = eq_letters(v, "yes")
+            } else if eq_ascii_ci(k, "cluster-bus-port-protected-mode") {
+                ctrl.cluster.bus_protected_mode = eq_letters(v, "yes")
+            } else if eq_ascii_ci(k, "tls-cluster") {
+                ctrl.cluster.tls_cluster = eq_letters(v, "yes")
+            } else if eq_ascii_ci(k, "cluster-node-timeout") {
+                ctrl.cluster.node_timeout_ms = integer(v)?
+            } else if eq_ascii_ci(k, "cluster-migration-barrier") {
+                ctrl.cluster.migration_barrier = integer(v)?.to_u64()
+            } else if eq_ascii_ci(k, "cluster-config-file") {
+                ctrl.cluster.config_file = try { std.bytes.to_str(v)?.clone() } catch { std.Malformed { .. } => ctrl.cluster.config_file }
+            } else if eq_ascii_ci(k, "latency-monitor-threshold") {
+                ctrl.latency_threshold_ms = integer(v)?
+            } else if eq_ascii_ci(k, "maxmemory") {
+                let s = try { std.bytes.to_str(v)? } catch { std.Malformed { .. } => "0" }
+                let n = try { parse_memory_bytes(s)? } catch {
+                    std.Malformed { .. } => 0,
+                    std.Overflow {} => 0,
+                }
+                store.max_memory = n
+                for i in 0..ctrl.extra_dbs.len() { ctrl.extra_dbs[i].max_memory = n }
+            } else if eq_ascii_ci(k, "maxmemory-policy") {
+                let s = try { std.bytes.to_str(v)? } catch { std.Malformed { .. } => "noeviction" }
+                if parse_eviction_policy(s) is .Some(pol) {
+                    store.eviction = pol
+                    for i in 0..ctrl.extra_dbs.len() { ctrl.extra_dbs[i].eviction = pol }
+                }
+            } else if eq_ascii_ci(k, "appendonly") {
+                ctrl.appendonly_toggle = .Some(eq_letters(v, "yes"))
+            } else if eq_ascii_ci(k, "appendfilename") {
+                try { ctrl.aof_filename = std.bytes.to_str(v)?.clone() } catch {
+                    std.Malformed { .. } => {
+                        out.push_str("-ERR Invalid argument for CONFIG SET 'appendfilename'\r\n")
+                        return
+                    },
+                }
+            } else if eq_ascii_ci(k, "auto-aof-rewrite-min-size") {
+                let s = try { std.bytes.to_str(v)? } catch { std.Malformed { .. } => "0" }
+                aof.auto_compact_min_bytes = try { parse_memory_bytes(s)? } catch {
+                    std.Malformed { .. } => 0,
+                    std.Overflow {} => 0,
+                }
+            } else if eq_ascii_ci(k, "aclfile") {
+                try { ctrl.acl_file = std.bytes.to_str(v)?.clone() } catch {
+                    std.Malformed { .. } => {
+                        out.push_str("-ERR Invalid argument for CONFIG SET 'aclfile'\r\n")
+                        return
+                    },
+                }
+            } else if eq_ascii_ci(k, "appendfsync") {
+                let s = try { std.bytes.to_str(v)? } catch { std.Malformed { .. } => "everysec" }
+                if parse_sync_policy(s) is .Some(sp) { aof.sync = sp }
+            } else if eq_ascii_ci(k, "timeout") {
+                let n = integer(v)?
+                ctrl.idle_timeout_ms = n * 1000
+            } else if eq_ascii_ci(k, "requirepass") {
+                try {
+                    ctrl.requirepass = std.bytes.to_str(v)?.clone()
+                    acl_sync_default_password(mut ctrl.acl, ctrl.requirepass)
+                } catch {
+                    std.Malformed { .. } => {
+                        out.push_str("-ERR Invalid argument for CONFIG SET 'requirepass'\r\n")
+                        return
+                    },
+                }
+            } else if eq_ascii_ci(k, "notify-keyspace-events") {
+                if parse_notify_flags(v) is .Some(nf) { ctrl.notify_flags = nf }
+            } else if eq_ascii_ci(k, "maxclients") {
+                ctrl.max_clients = integer(v)?.to_u64()
+            } else if eq_ascii_ci(k, "slowlog-log-slower-than") {
+                ctrl.slowlog_threshold_us = integer(v)?
+            } else if eq_ascii_ci(k, "slowlog-max-len") {
+                let mlen = integer(v)?.to_u64()
+                ctrl.slowlog_max_len = mlen
+                if ctrl.slowlog.len() > mlen || ctrl.slowlog_head != 0 {
+                    let total = ctrl.slowlog.len()
+                    let drop = if total > mlen { total - mlen } else { 0 }
+                    let kept: Vec<SlowLogEntry> = []
+                    for pos in drop..total {
+                        let i = (ctrl.slowlog_head + pos) % total
+                        kept.push(SlowLogEntry {
+                            id: ctrl.slowlog[i].id,
+                            ts_sec: ctrl.slowlog[i].ts_sec,
+                            dur_us: ctrl.slowlog[i].dur_us,
+                            args: ctrl.slowlog[i].args.clone(),
+                            client_name: ctrl.slowlog[i].client_name.clone(),
+                        })
+                    }
+                    ctrl.slowlog = move kept
+                    ctrl.slowlog_head = 0
+                }
+            } else if eq_ascii_ci(k, "dir") {
+                try { ctrl.rdb_dir = std.bytes.to_str(v)?.clone() } catch {
+                    std.Malformed { .. } => {
+                        out.push_str("-ERR Invalid argument for CONFIG SET 'dir'\r\n")
+                        return
+                    },
+                }
+            } else if eq_ascii_ci(k, "dbfilename") {
+                try { ctrl.rdb_filename = std.bytes.to_str(v)?.clone() } catch {
+                    std.Malformed { .. } => {
+                        out.push_str("-ERR Invalid argument for CONFIG SET 'dbfilename'\r\n")
+                        return
+                    },
+                }
+            } else if eq_ascii_ci(k, "save") {
+                let s = try { std.bytes.to_str(v)? } catch {
+                    std.Malformed { .. } => {
+                        out.push_str("-ERR Invalid argument for CONFIG SET 'save'\r\n")
+                        return
+                    },
+                }
+                if rdb_parse_save_rules(s) is .Some(rules) {
+                    ctrl.rdb_save_rules = move rules
+                }
+            } else if eq_ascii_ci(k, "proto-max-bulk-len") {
+                let s = try { std.bytes.to_str(v)? } catch { std.Malformed { .. } => "1048576" }
+                let n = try { parse_memory_bytes(s)? } catch { std.Malformed { .. } => DEFAULT_BULK_LIMIT, std.Overflow {} => DEFAULT_BULK_LIMIT }
+                if n >= 1024 && n <= MAX_BULK_CAP {
+                    ctrl.limits.bulk_limit = n
+                }
+            } else if eq_ascii_ci(k, "tls-cert-file") {
+                try { ctrl.tls_cert_file = std.bytes.to_str(v)?.clone() } catch { std.Malformed { .. } => { out.push_str("-ERR Invalid UTF-8\r\n"); return } }
+                ctrl.tls_reload_pending = true
+            } else if eq_ascii_ci(k, "tls-key-file") {
+                try { ctrl.tls_key_file = std.bytes.to_str(v)?.clone() } catch { std.Malformed { .. } => { out.push_str("-ERR Invalid UTF-8\r\n"); return } }
+                ctrl.tls_reload_pending = true
+            } else if eq_ascii_ci(k, "backupdirname") {
+                try { ctrl.backup_dirname = std.bytes.to_str(v)?.clone() } catch { std.Malformed { .. } => { out.push_str("-ERR Invalid UTF-8\r\n"); return } }
+            } else if eq_ascii_ci(k, "backup-sealed-ttl") {
+                ctrl.backup_sealed_ttl_s = integer(v)?
+            } else if eq_ascii_ci(k, "masterauth") {
+                try { ctrl.repl.masterauth = std.bytes.to_str(v)?.clone() } catch { std.Malformed { .. } => { out.push_str("-ERR Invalid UTF-8\r\n"); return } }
+            } else if eq_ascii_ci(k, "masteruser") {
+                try { ctrl.repl.masteruser = std.bytes.to_str(v)?.clone() } catch { std.Malformed { .. } => { out.push_str("-ERR Invalid UTF-8\r\n"); return } }
+            } else if eq_ascii_ci(k, "tls-ca-cert-file") {
+                try { ctrl.repl.tls_ca_cert_file = std.bytes.to_str(v)?.clone() } catch { std.Malformed { .. } => { out.push_str("-ERR Invalid UTF-8\r\n"); return } }
+            } else if eq_ascii_ci(k, "repl-backlog-size") {
+                let s = try { std.bytes.to_str(v)? } catch { std.Malformed { .. } => "1048576" }
+                let n = try { parse_memory_bytes(s)? } catch { std.Malformed { .. } => REPL_BACKLOG_DEFAULT_BYTES, std.Overflow {} => REPL_BACKLOG_DEFAULT_BYTES }
+                ctrl.repl.backlog.max_bytes = n
+                backlog_trim(mut ctrl.repl.backlog)
+            } else if eq_ascii_ci(k, "repl-timeout") {
+                ctrl.repl.repl_timeout_s = integer(v)?.to_u64()
+            } else if eq_ascii_ci(k, "replica-read-only") {
+                ctrl.repl.replica_read_only = eq_letters(v, "yes")
+            } else if eq_ascii_ci(k, "tls-replication") {
+                ctrl.repl.tls_replication = eq_letters(v, "yes")
+            } else if eq_ascii_ci(k, "replica-announce-port") {
+                ctrl.repl.replica_announce_port = integer(v)?.to_u16()
+            }
+            p += 2
+        }
+        out.push_str("+OK\r\n")
+    } else if eq_letters(sub, "rewrite") {
+        if count != 2 { return wrong_arity(mut out, "config|rewrite") }
+        if ctrl.config_path.is_empty() {
+            out.push_str("-ERR The server is running without a config file\r\n")
+            return
+        }
+        ctrl.config_rewrite_pending = true
+        out.push_str("+OK\r\n")
+    } else if eq_letters(sub, "resetstat") {
+        if count != 2 { return wrong_arity(mut out, "config|resetstat") }
+        store.evicted_keys = 0
+        store.expired_keys_active = 0
+        store.expired_subkeys = 0
+        store.keyspace_hits = 0
+        store.keyspace_misses = 0
+        for i in 0..ctrl.extra_dbs.len() {
+            ctrl.extra_dbs[i].evicted_keys = 0
+            ctrl.extra_dbs[i].expired_keys_active = 0
+            ctrl.extra_dbs[i].expired_subkeys = 0
+            ctrl.extra_dbs[i].keyspace_hits = 0
+            ctrl.extra_dbs[i].keyspace_misses = 0
+        }
+        out.push_str("+OK\r\n")
+    } else if short_label(sub) is .Some(raw_sub) {
+        out.push_str("-ERR unknown subcommand '$raw_sub'. Try CONFIG HELP.\r\n")
+    } else {
+        out.push_str("-ERR unknown subcommand. Try CONFIG HELP.\r\n")
+    }
+}
+
+priv fn config_quote_str(s: str) -> str {
+    let out = "\""
+    for ch in s.chars() {
+        if ch == '\\' { out.push("\\\\") }
+        else if ch == '"' { out.push("\\\"") }
+        else if ch == '\n' { out.push("\\n") }
+        else if ch == '\r' { out.push("\\r") }
+        else if ch == '\t' { out.push("\\t") }
+        else { out.push_char(ch) }
+    }
+    out.push("\"")
+    out
+}
+
+@cold
+priv fn config_format_rewrite(store: Store, aof: Aof, ctrl: ServerControl) -> str {
+    let out = "# x2b configuration\n"
+    out.push("bind ${config_quote_str(ctrl.bind_host)}")
+    for eb in ctrl.extra_binds { out.push(" ${config_quote_str(eb)}") }
+    out.push("\nport ${ctrl.listen_port}\n")
+    if ctrl.tls_port > 0u16 {
+        out.push("tls-port ${ctrl.tls_port}\n")
+        if !ctrl.tls_cert_file.is_empty() {
+            out.push("tls-cert-file ${config_quote_str(ctrl.tls_cert_file)}\n")
+        }
+        if !ctrl.tls_key_file.is_empty() {
+            out.push("tls-key-file ${config_quote_str(ctrl.tls_key_file)}\n")
+        }
+    }
+    if !ctrl.unixsocket.is_empty() {
+        out.push("unixsocket ${config_quote_str(ctrl.unixsocket)}\n")
+        let mode = ctrl.unixsocketperm
+        out.push("unixsocketperm ${mode >> 6}${(mode >> 3) & 7u32}${mode & 7u32}\n")
+    }
+    out.push("protected-mode ${if ctrl.protected_mode { "yes" } else { "no" }}\n")
+    out.push("latency-monitor-threshold ${ctrl.latency_threshold_ms}\n")
+    out.push("maxmemory ${store.max_memory}\n")
+    out.push("maxmemory-policy ${eviction_policy_name(store.eviction)}\n")
+    out.push("maxclients ${ctrl.max_clients}\n")
+    out.push("proto-max-bulk-len ${ctrl.limits.bulk_limit}\n")
+    out.push("timeout ${ctrl.idle_timeout_ms / 1000}\n")
+    out.push("slowlog-log-slower-than ${ctrl.slowlog_threshold_us}\n")
+    out.push("slowlog-max-len ${ctrl.slowlog_max_len}\n")
+    out.push("notify-keyspace-events ${config_quote_str(format_notify_flags(ctrl.notify_flags))}\n")
+    if !ctrl.requirepass.is_empty() {
+        out.push("requirepass ${config_quote_str(ctrl.requirepass)}\n")
+    }
+    if !ctrl.acl_file.is_empty() {
+        out.push("aclfile ${config_quote_str(ctrl.acl_file)}\n")
+    }
+    out.push("dir ${config_quote_str(ctrl.rdb_dir)}\n")
+    out.push("dbfilename ${config_quote_str(ctrl.rdb_filename)}\n")
+    out.push("backupdirname ${config_quote_str(ctrl.backup_dirname)}\n")
+    out.push("backup-sealed-ttl ${ctrl.backup_sealed_ttl_s}\n")
+    if ctrl.rdb_save_rules.is_empty() {
+        out.push("save \"\"\n")
+    } else {
+        for r in ctrl.rdb_save_rules {
+            out.push("save ${r.secs} ${r.changes}\n")
+        }
+    }
+    out.push("appendonly ${if aof_enabled(aof) { "yes" } else { "no" }}\n")
+    out.push("appendfilename ${config_quote_str(ctrl.aof_filename)}\n")
+    let sp = match aof.sync { .Always => "always", .EverySec => "everysec", .No => "no" }
+    out.push("appendfsync $sp\n")
+    out.push("auto-aof-rewrite-min-size ${aof.auto_compact_min_bytes}\n")
+    out
+}

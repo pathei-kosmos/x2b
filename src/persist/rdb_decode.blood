@@ -1,0 +1,702 @@
+namespace x2b
+
+// RDB value decoding, RESTORE insertion, and DUMP/SAVE/BGSAVE commands.
+
+priv fn rdb_decode_and_insert(
+    mut store: Store,
+    mut aof: Aof,
+    key: [u8],
+    vtype: u8,
+    src: [u8],
+    mut pos: u64,
+    exp_mono: i64,
+    mono_now_ms: i64,
+    wall_now_ms: i64,
+    wall_offset_ms: i64,
+    require_eof: bool,
+) fails { RdbError, OutOfMemory } {
+    let emit_aof = aof_enabled(aof)
+    if vtype == RDB_TYPE_STRING {
+        let val = rdb_read_str(src, mut pos)?
+        if require_eof && pos != src.len() { fail RdbError { message: "trailing bytes in RDB payload" } }
+        if mono_now_ms != NO_EXPIRY && exp_mono != NO_EXPIRY && exp_mono <= mono_now_ms { return }
+        set(mut store, key, val, exp_mono, mono_now_ms)
+        if emit_aof {
+            let wrap = rdb_aof_commit_begin(mut aof, key)
+            defer if wrap { aof_tx_commit(mut aof) }
+            aof_put(mut aof, key, val, wall_expiry(exp_mono, wall_offset_ms))
+        }
+    } else if vtype == RDB_TYPE_LIST {
+        let n = rdb_read_len(src, mut pos)?
+        let nl = ListVal {}
+        let aof_items: Vec<Vec<u8>> = []
+        for _ in 0..n {
+            let elem = rdb_read_str(src, mut pos)?
+            list_val_push_back(mut nl, elem)?
+            if emit_aof { aof_items.push(elem.clone()) }
+        }
+        if require_eof && pos != src.len() { fail RdbError { message: "trailing bytes in RDB payload" } }
+        if n > 0 {
+            let cost = nl.byte_cost
+            let lid = alloc_list_slot(mut store, move nl)
+            let _ = remove_key(mut store, key)
+            let _ = insert_raw_entry(mut store, key, .List, lid.to_u64(), cost, exp_mono, mono_now_ms)
+            if emit_aof {
+                let wrap = rdb_aof_commit_begin(mut aof, key)
+                defer if wrap { aof_tx_commit(mut aof) }
+                for it in aof_items { aof_rpush(mut aof, key, it) }
+                if exp_mono != NO_EXPIRY { aof_expire(mut aof, key, wall_expiry(exp_mono, wall_offset_ms)) }
+            }
+        }
+    } else if vtype == RDB_TYPE_LIST_QUICKLIST_2 {
+        let nodes = rdb_read_len(src, mut pos)?
+        let nl = ListVal {}
+        let aof_items: Vec<Vec<u8>> = []
+        for _ in 0..nodes {
+            let cont = rdb_read_len(src, mut pos)?
+            let data = rdb_read_str(src, mut pos)?
+            if cont == 1 {
+                list_val_push_back(mut nl, data)?
+                if emit_aof { aof_items.push(data.clone()) }
+            } else if cont == 2 {
+                let elems = rdb_decode_listpack(data)?
+                for el in elems {
+                    list_val_push_back(mut nl, el)?
+                    if emit_aof { aof_items.push(el.clone()) }
+                }
+            } else {
+                fail RdbError { message: "invalid quicklist2 container" }
+            }
+        }
+        if require_eof && pos != src.len() { fail RdbError { message: "trailing bytes in RDB payload" } }
+        if list_val_len(nl) > 0 {
+            let cost = nl.byte_cost
+            let lid = alloc_list_slot(mut store, move nl)
+            let _ = remove_key(mut store, key)
+            let _ = insert_raw_entry(mut store, key, .List, lid.to_u64(), cost, exp_mono, mono_now_ms)
+            if emit_aof {
+                let wrap = rdb_aof_commit_begin(mut aof, key)
+                defer if wrap { aof_tx_commit(mut aof) }
+                for it in aof_items { aof_rpush(mut aof, key, it) }
+                if exp_mono != NO_EXPIRY { aof_expire(mut aof, key, wall_expiry(exp_mono, wall_offset_ms)) }
+            }
+        }
+    } else if vtype == RDB_TYPE_SET {
+        let n = rdb_read_len(src, mut pos)?
+        let ns = SetVal {}
+        let aof_items: Vec<Vec<u8>> = []
+        for _ in 0..n {
+            let m = rdb_read_str(src, mut pos)?
+            let _ = set_val_add(mut ns, store.sip_key, m)?
+            if emit_aof { aof_items.push(m.clone()) }
+        }
+        if require_eof && pos != src.len() { fail RdbError { message: "trailing bytes in RDB payload" } }
+        if set_val_len(ns) > 0 {
+            let cost = ns.byte_cost
+            let sid = alloc_set_slot(mut store, move ns)
+            let _ = remove_key(mut store, key)
+            let _ = insert_raw_entry(mut store, key, .Set, sid.to_u64(), cost, exp_mono, mono_now_ms)
+            if emit_aof {
+                let wrap = rdb_aof_commit_begin(mut aof, key)
+                defer if wrap { aof_tx_commit(mut aof) }
+                for it in aof_items { aof_sadd(mut aof, key, it) }
+                if exp_mono != NO_EXPIRY { aof_expire(mut aof, key, wall_expiry(exp_mono, wall_offset_ms)) }
+            }
+        }
+    } else if vtype == RDB_TYPE_SET_INTSET {
+        let raw = rdb_read_str(src, mut pos)?
+        if require_eof && pos != src.len() { fail RdbError { message: "trailing bytes in RDB payload" } }
+        if raw.len() < 8 { fail RdbError { message: "corrupt intset in RDB" } }
+        let enc = std.bytes.load_u32_le(raw, 0)
+        let n = std.bytes.load_u32_le(raw, 4).to_u64()
+        let width = enc.to_u64()
+        if (width != 2 && width != 4 && width != 8) || raw.len() != 8 + n * width {
+            fail RdbError { message: "corrupt intset size in RDB" }
+        }
+        let ns = SetVal {}
+        let aof_items: Vec<Vec<u8>> = []
+        for i in 0..n {
+            let off = 8 + i * width
+            let iv: i64 = if width == 2 { std.bytes.load_u16_le(raw, off).to_i16().to_i64() }
+                else if width == 4 { std.bytes.load_u32_le(raw, off).to_i32().to_i64() }
+                else { std.bytes.load_u64_le(raw, off).to_i64() }
+            let ms: [u8] = "$iv"
+            let _ = set_val_add(mut ns, store.sip_key, ms)?
+            if emit_aof { aof_items.push(ms.to_vec()) }
+        }
+        if set_val_len(ns) > 0 {
+            let cost = ns.byte_cost
+            let sid = alloc_set_slot(mut store, move ns)
+            let _ = remove_key(mut store, key)
+            let _ = insert_raw_entry(mut store, key, .Set, sid.to_u64(), cost, exp_mono, mono_now_ms)
+            if emit_aof {
+                let wrap = rdb_aof_commit_begin(mut aof, key)
+                defer if wrap { aof_tx_commit(mut aof) }
+                for it in aof_items { aof_sadd(mut aof, key, it) }
+                if exp_mono != NO_EXPIRY { aof_expire(mut aof, key, wall_expiry(exp_mono, wall_offset_ms)) }
+            }
+        }
+    } else if vtype == RDB_TYPE_SET_LISTPACK {
+        let lp = rdb_read_str(src, mut pos)?
+        if require_eof && pos != src.len() { fail RdbError { message: "trailing bytes in RDB payload" } }
+        let items = rdb_decode_listpack(lp)?
+        let ns = SetVal {}
+        for m in items { let _ = set_val_add(mut ns, store.sip_key, m)? }
+        if set_val_len(ns) > 0 {
+            let cost = ns.byte_cost
+            let sid = alloc_set_slot(mut store, move ns)
+            let _ = remove_key(mut store, key)
+            let _ = insert_raw_entry(mut store, key, .Set, sid.to_u64(), cost, exp_mono, mono_now_ms)
+            if emit_aof {
+                let wrap = rdb_aof_commit_begin(mut aof, key)
+                defer if wrap { aof_tx_commit(mut aof) }
+                for it in items { aof_sadd(mut aof, key, it) }
+                if exp_mono != NO_EXPIRY { aof_expire(mut aof, key, wall_expiry(exp_mono, wall_offset_ms)) }
+            }
+        }
+    } else if vtype == RDB_TYPE_HASH {
+        let n = rdb_read_len(src, mut pos)?
+        let nh = HashVal {}
+        let aof_f: Vec<Vec<u8>> = []
+        let aof_v: Vec<Vec<u8>> = []
+        for _ in 0..n {
+            let f = rdb_read_str(src, mut pos)?
+            let v = rdb_read_str(src, mut pos)?
+            let _ = hash_val_set(mut nh, store.sip_key, f, v)?
+            if emit_aof { aof_f.push(f.clone()); aof_v.push(v.clone()) }
+        }
+        if require_eof && pos != src.len() { fail RdbError { message: "trailing bytes in RDB payload" } }
+        if !nh.fields.is_empty() {
+            let cost = nh.byte_cost
+            let hid = alloc_hash_slot(mut store, move nh)
+            let _ = remove_key(mut store, key)
+            let _ = insert_raw_entry(mut store, key, .Hash, hid.to_u64(), cost, exp_mono, mono_now_ms)
+            if emit_aof {
+                let wrap = rdb_aof_commit_begin(mut aof, key)
+                defer if wrap { aof_tx_commit(mut aof) }
+                for i in 0..aof_f.len() { aof_hset(mut aof, key, aof_f[i], aof_v[i]) }
+                if exp_mono != NO_EXPIRY { aof_expire(mut aof, key, wall_expiry(exp_mono, wall_offset_ms)) }
+            }
+        }
+    } else if vtype == RDB_TYPE_HASH_LISTPACK {
+        let lp = rdb_read_str(src, mut pos)?
+        if require_eof && pos != src.len() { fail RdbError { message: "trailing bytes in RDB payload" } }
+        let items = rdb_decode_listpack(lp)?
+        if items.len() % 2 != 0 { fail RdbError { message: "odd hash listpack length" } }
+        let nh = HashVal {}
+        let p: u64 = 0
+        while p < items.len() {
+            let _ = hash_val_set(mut nh, store.sip_key, items[p], items[p + 1])?
+            p += 2
+        }
+        if !nh.fields.is_empty() {
+            let cost = nh.byte_cost
+            let hid = alloc_hash_slot(mut store, move nh)
+            let _ = remove_key(mut store, key)
+            let _ = insert_raw_entry(mut store, key, .Hash, hid.to_u64(), cost, exp_mono, mono_now_ms)
+            if emit_aof {
+                let wrap = rdb_aof_commit_begin(mut aof, key)
+                defer if wrap { aof_tx_commit(mut aof) }
+                let q: u64 = 0
+                while q < items.len() { aof_hset(mut aof, key, items[q], items[q + 1]); q += 2 }
+                if exp_mono != NO_EXPIRY { aof_expire(mut aof, key, wall_expiry(exp_mono, wall_offset_ms)) }
+            }
+        }
+    } else if vtype == RDB_TYPE_HASH_METADATA {
+        let min_abs = rdb_read_u64_le(src, mut pos)?.to_i64()
+        let n = rdb_read_len(src, mut pos)?
+        let nh = HashVal {}
+        let aof_f: Vec<Vec<u8>> = []
+        let aof_v: Vec<Vec<u8>> = []
+        let aof_e: Vec<i64> = []
+        for _ in 0..n {
+            let ttl_enc = rdb_read_len(src, mut pos)?
+            let f = rdb_read_str(src, mut pos)?
+            let v = rdb_read_str(src, mut pos)?
+            let fexp_mono = NO_EXPIRY
+            if ttl_enc > 0 {
+                let delta_u = ttl_enc - 1
+                if delta_u > std.i64.MAX.to_u64() {
+                    fail RdbError { message: "hash metadata TTL overflow" }
+                }
+                let delta_i = delta_u.to_i64()
+                if min_abs > 0 && delta_i > std.i64.MAX - min_abs {
+                    fail RdbError { message: "hash metadata TTL overflow" }
+                }
+                let abs_ms = min_abs + delta_i
+                fexp_mono = mono_from_abs(mono_now_ms, wall_now_ms, abs_ms) ?? (mono_now_ms - 1)
+                if mono_now_ms != NO_EXPIRY && fexp_mono <= mono_now_ms { continue }
+            }
+            let _ = hash_val_set(mut nh, store.sip_key, f, v)?
+            if hash_val_find(nh, f, hash_key(store.sip_key, f)) is .Some((fidx, _)) {
+                hash_val_set_field_expiry(mut nh, fidx, fexp_mono)
+            }
+            if emit_aof { aof_f.push(f.clone()); aof_v.push(v.clone()); aof_e.push(fexp_mono) }
+        }
+        if require_eof && pos != src.len() { fail RdbError { message: "trailing bytes in RDB payload" } }
+        if !nh.fields.is_empty() {
+            let cost = nh.byte_cost
+            let fexp_cnt = nh.field_exp_count
+            let hid = alloc_hash_slot(mut store, move nh)
+            note_hash_exp_transition(mut store, 0, fexp_cnt)
+            let _ = remove_key(mut store, key)
+            let _ = insert_raw_entry(mut store, key, .Hash, hid.to_u64(), cost, exp_mono, mono_now_ms)
+            if emit_aof {
+                let wrap = rdb_aof_commit_begin(mut aof, key)
+                defer if wrap { aof_tx_commit(mut aof) }
+                for i in 0..aof_f.len() {
+                    aof_hset(mut aof, key, aof_f[i], aof_v[i])
+                    if aof_e[i] != NO_EXPIRY { aof_hexpire(mut aof, key, aof_f[i], wall_expiry(aof_e[i], wall_offset_ms)) }
+                }
+                if exp_mono != NO_EXPIRY { aof_expire(mut aof, key, wall_expiry(exp_mono, wall_offset_ms)) }
+            }
+        }
+    } else if vtype == RDB_TYPE_ZSET_2 {
+        let n = rdb_read_len(src, mut pos)?
+        let nz = ZSetVal {}
+        let aof_m: Vec<Vec<u8>> = []
+        let aof_s: Vec<f64> = []
+        for _ in 0..n {
+            let m = rdb_read_str(src, mut pos)?
+            let sc = std.f64.from_bits(rdb_read_u64_le(src, mut pos)?)
+            let _ = zset_val_add(mut nz, store.sip_key, m, sc, ZAddFlags {})?
+            if emit_aof { aof_m.push(m.clone()); aof_s.push(sc) }
+        }
+        if require_eof && pos != src.len() { fail RdbError { message: "trailing bytes in RDB payload" } }
+        if zset_val_len(nz) > 0 {
+            let cost = nz.byte_cost
+            let zid = alloc_zset_slot(mut store, move nz)
+            let _ = remove_key(mut store, key)
+            let _ = insert_raw_entry(mut store, key, .ZSet, zid.to_u64(), cost, exp_mono, mono_now_ms)
+            if emit_aof {
+                let wrap = rdb_aof_commit_begin(mut aof, key)
+                defer if wrap { aof_tx_commit(mut aof) }
+                for i in 0..aof_m.len() { aof_zadd(mut aof, key, aof_m[i], aof_s[i]) }
+                if exp_mono != NO_EXPIRY { aof_expire(mut aof, key, wall_expiry(exp_mono, wall_offset_ms)) }
+            }
+        }
+    } else if vtype == RDB_TYPE_ZSET_LISTPACK {
+        let lp = rdb_read_str(src, mut pos)?
+        if require_eof && pos != src.len() { fail RdbError { message: "trailing bytes in RDB payload" } }
+        let items = rdb_decode_listpack(lp)?
+        if items.len() % 2 != 0 { fail RdbError { message: "odd zset listpack length" } }
+        let nz = ZSetVal {}
+        let aof_m: Vec<Vec<u8>> = []
+        let aof_s: Vec<f64> = []
+        let p: u64 = 0
+        while p < items.len() {
+            let sc = try { parse_redis_f64(items[p + 1])? } catch { InvalidFloat {} => fail RdbError { message: "invalid zset score" } }
+            let _ = zset_val_add(mut nz, store.sip_key, items[p], sc, ZAddFlags {})?
+            if emit_aof { aof_m.push(items[p].clone()); aof_s.push(sc) }
+            p += 2
+        }
+        if zset_val_len(nz) > 0 {
+            let cost = nz.byte_cost
+            let zid = alloc_zset_slot(mut store, move nz)
+            let _ = remove_key(mut store, key)
+            let _ = insert_raw_entry(mut store, key, .ZSet, zid.to_u64(), cost, exp_mono, mono_now_ms)
+            if emit_aof {
+                let wrap = rdb_aof_commit_begin(mut aof, key)
+                defer if wrap { aof_tx_commit(mut aof) }
+                for i in 0..aof_m.len() { aof_zadd(mut aof, key, aof_m[i], aof_s[i]) }
+                if exp_mono != NO_EXPIRY { aof_expire(mut aof, key, wall_expiry(exp_mono, wall_offset_ms)) }
+            }
+        }
+    } else if vtype == RDB_TYPE_X2B_HLL {
+        let is_dense = rdb_read_u8(src, mut pos)? != 0u8
+        let raw = rdb_read_str(src, mut pos)?
+        if require_eof && pos != src.len() { fail RdbError { message: "trailing bytes in RDB payload" } }
+        let .Some(nh) = hll_decode_payload(is_dense, raw) else {
+            fail RdbError { message: "corrupt HLL in RDB" }
+        }
+        let cost = nh.byte_cost
+        let hid = alloc_hll_slot(mut store, move nh)
+        let _ = remove_key(mut store, key)
+        let _ = insert_raw_entry(mut store, key, .Hll, hid.to_u64(), cost, exp_mono, mono_now_ms)
+        if emit_aof {
+            let wrap = rdb_aof_commit_begin(mut aof, key)
+            defer if wrap { aof_tx_commit(mut aof) }
+            aof_pfset(mut aof, key, is_dense, raw)
+            if exp_mono != NO_EXPIRY { aof_expire(mut aof, key, wall_expiry(exp_mono, wall_offset_ms)) }
+        }
+    } else if vtype == RDB_TYPE_X2B_STREAM || vtype == RDB_TYPE_X2B_STREAM_IDMP {
+        let last_id = StreamId { ms: rdb_read_u64_le(src, mut pos)?, seq: rdb_read_u64_le(src, mut pos)? }
+        let ea = rdb_read_u64_le(src, mut pos)?
+        let max_del = StreamId { ms: rdb_read_u64_le(src, mut pos)?, seq: rdb_read_u64_le(src, mut pos)? }
+        let nentries = rdb_read_len(src, mut pos)?
+        let ns = StreamVal {}
+        for _ in 0..nentries {
+            let eid = StreamId { ms: rdb_read_u64_le(src, mut pos)?, seq: rdb_read_u64_le(src, mut pos)? }
+            let nf = rdb_read_len(src, mut pos)?
+            let fields: Vec<Vec<u8>> = []
+            let vals: Vec<Vec<u8>> = []
+            for _ in 0..nf {
+                fields.push(rdb_read_str(src, mut pos)?)
+                vals.push(rdb_read_str(src, mut pos)?)
+            }
+            stream_append_kv(mut ns, eid, fields, vals)?
+        }
+        ns.last_id = last_id
+        ns.entries_added = ea
+        ns.max_deleted_id = max_del
+        let ngroups = rdb_read_len(src, mut pos)?
+        for _ in 0..ngroups {
+            let gname = rdb_read_str(src, mut pos)?
+            let glast = StreamId { ms: rdb_read_u64_le(src, mut pos)?, seq: rdb_read_u64_le(src, mut pos)? }
+            let ger = rdb_read_u64_le(src, mut pos)?
+            let consumers: Vec<StreamConsumer> = []
+            let nc = rdb_read_len(src, mut pos)?
+            for _ in 0..nc {
+                let cname = rdb_read_str(src, mut pos)?
+                let seen = mono_time_from_abs(mono_now_ms, wall_now_ms, rdb_read_u64_le(src, mut pos)?.to_i64())
+                let active = mono_time_from_abs(mono_now_ms, wall_now_ms, rdb_read_u64_le(src, mut pos)?.to_i64())
+                consumers.push(StreamConsumer { name: move cname, seen_ms: seen, active_ms: active, pel_count: 0 })
+            }
+            let pel: Vec<PendingEntry> = []
+            let np = rdb_read_len(src, mut pos)?
+            for _ in 0..np {
+                let pid = StreamId { ms: rdb_read_u64_le(src, mut pos)?, seq: rdb_read_u64_le(src, mut pos)? }
+                let cidx = rdb_read_u32_le(src, mut pos)?
+                let dms = mono_time_from_abs(mono_now_ms, wall_now_ms, rdb_read_u64_le(src, mut pos)?.to_i64())
+                let dcnt = rdb_read_u32_le(src, mut pos)?
+                if cidx.to_u64() < consumers.len() { consumers[cidx.to_u64()].pel_count += 1 }
+                pel.push(PendingEntry { id: pid, consumer_idx: cidx, delivery_ms: dms, delivery_count: dcnt })
+            }
+            ns.groups.push(StreamGroup { name: move gname, last_id: glast, entries_read: ger, consumers: move consumers, pel: move pel })
+        }
+        if vtype == RDB_TYPE_X2B_STREAM_IDMP {
+            let n = rdb_read_len(src, mut pos)?
+            if n > STREAM_IDMP_MAX { fail RdbError { message: "invalid stream IDMP count" } }
+            for _ in 0..n {
+                let pid = rdb_read_str(src, mut pos)?
+                let iid = rdb_read_str(src, mut pos)?
+                let id = StreamId { ms: rdb_read_u64_le(src, mut pos)?, seq: rdb_read_u64_le(src, mut pos)? }
+                ns.idmp.push(StreamIdmpEntry { pid: move pid, iid: move iid, id })
+            }
+        }
+        if require_eof && pos != src.len() { fail RdbError { message: "trailing bytes in RDB payload" } }
+        stream_recompute_cost(mut ns)
+        let cost = ns.byte_cost
+        let sid = alloc_stream_slot(mut store, move ns)
+        let _ = remove_key(mut store, key)
+        let idx = insert_raw_entry(mut store, key, .Stream, sid.to_u64(), cost, exp_mono, mono_now_ms)
+        aof_replace_entry(mut aof, store, idx, mono_now_ms, wall_now_ms)
+    } else if vtype == RDB_TYPE_X2B_VSET || vtype == RDB_TYPE_X2B_VSET_HNSW {
+        let with_links = vtype == RDB_TYPE_X2B_VSET_HNSW
+        let dim = rdb_read_u32_le(src, mut pos)?
+        let quant = rdb_read_u8(src, mut pos)?
+        let m_links = rdb_read_u16_le(src, mut pos)?
+        let ef_build = rdb_read_u16_le(src, mut pos)?
+        if dim == 0u32 || dim > VSET_MAX_DIM || quant > 2u8 {
+            fail RdbError { message: "invalid vectorset header in RDB" }
+        }
+        let ep: i32 = if with_links { rdb_read_u32_le(src, mut pos)?.to_i32() } else { -1 }
+        let max_lv: u8 = if with_links { rdb_read_u8(src, mut pos)? } else { 0u8 }
+        let n = rdb_read_len(src, mut pos)?
+        let vs = VSetVal { dim, quant, m: m_links, ef_construction: ef_build }
+        for _ in 0..n {
+            let name = rdb_read_str(src, mut pos)?
+            let attr = rdb_read_str(src, mut pos)?
+            let lv: u8 = if with_links { rdb_read_u8(src, mut pos)? } else { 0u8 }
+            let raw = rdb_read_slice(src, mut pos, dim.to_u64() * 4)?
+            let fv: Vec<f32> = Vec.with_capacity(dim.to_u64())
+            for vi in 0..dim.to_u64() {
+                fv.push(std.f32.from_bits(std.bytes.load_u32_le(raw, vi * 4)))
+            }
+            if with_links {
+                if lv > VSET_MAX_LEVEL { fail RdbError { message: "invalid vectorset level in RDB" } }
+                let links: Vec<Vec<u32>> = []
+                for _ in 0..(lv.to_u64() + 1) {
+                    let nb_n = rdb_read_len(src, mut pos)?
+                    let lvl: Vec<u32> = Vec.with_capacity(nb_n)
+                    for _ in 0..nb_n {
+                        let nb = rdb_read_u32_le(src, mut pos)?
+                        if nb.to_u64() >= n { fail RdbError { message: "invalid vectorset link in RDB" } }
+                        lvl.push(nb)
+                    }
+                    links.push(move lvl)
+                }
+                v_append_node_raw(mut vs, store.sip_key, name, attr, fv, lv, move links)
+            } else {
+                let _ = v_insert_elem(mut vs, store.sip_key, name, fv, attr)?
+            }
+        }
+        if with_links {
+            vs.entry_point = if ep >= 0 && ep.to_u64() < vs.nodes.len() { ep } else { -1 }
+            vs.max_level = max_lv
+            vset_recompute_cost(mut vs)
+        }
+        if require_eof && pos != src.len() { fail RdbError { message: "trailing bytes in RDB payload" } }
+        let cost = vs.byte_cost
+        let vid = alloc_vset_slot(mut store, move vs)
+        let _ = remove_key(mut store, key)
+        let _ = insert_raw_entry(mut store, key, .VectorSet, vid.to_u64(), cost, exp_mono, mono_now_ms)
+        if emit_aof {
+            let wrap = rdb_aof_commit_begin(mut aof, key)
+            defer if wrap { aof_tx_commit(mut aof) }
+            let vs_ref = store.vsets[vid.to_u64()]
+            for ni in 0..vs_ref.nodes.len() {
+                if vs_ref.nodes[ni].deleted { continue }
+                let fv = v_decode_node_f32(vs_ref, ni)
+                let raw = v_f32_to_le_bytes(fv)
+                aof_vadd(mut aof, key, v_node_name(vs_ref, ni), v_node_attr(vs_ref, ni), vs_ref.quant, vs_ref.m, vs_ref.ef_construction, vs_ref.dim, raw)
+            }
+            if exp_mono != NO_EXPIRY { aof_expire(mut aof, key, wall_expiry(exp_mono, wall_offset_ms)) }
+        }
+    } else if vtype == RDB_TYPE_X2B_ARRAY {
+        let cursor = rdb_read_u64_le(src, mut pos)?.to_i64()
+        let n = rdb_read_len(src, mut pos)?
+        let na = ArrayVal { cursor }
+        for _ in 0..n {
+            let idx = rdb_read_u64_le(src, mut pos)?
+            let val = rdb_read_str(src, mut pos)?
+            let _ = array_set(mut na, idx, val)
+        }
+        if require_eof && pos != src.len() { fail RdbError { message: "trailing bytes in RDB payload" } }
+        if na.count > 0 {
+            let cost = na.byte_cost
+            let aid = alloc_array_slot(mut store, move na)
+            let _ = remove_key(mut store, key)
+            let _ = insert_raw_entry(mut store, key, .Array, aid.to_u64(), cost, exp_mono, mono_now_ms)
+            if emit_aof {
+                let wrap = rdb_aof_commit_begin(mut aof, key)
+                defer if wrap { aof_tx_commit(mut aof) }
+                let items = array_collect_all(store.arrays[aid.to_u64()])
+                for (i, v) in items { aof_arset(mut aof, key, i, v) }
+                if cursor != 0 { aof_arcursor(mut aof, key, cursor) }
+                if exp_mono != NO_EXPIRY { aof_expire(mut aof, key, wall_expiry(exp_mono, wall_offset_ms)) }
+            }
+        }
+    } else if vtype == RDB_TYPE_X2B_SET_META {
+        let n = rdb_read_len(src, mut pos)?
+        let ns = SetVal {}
+        let aof_m: Vec<Vec<u8>> = []
+        let aof_e: Vec<i64> = []
+        for _ in 0..n {
+            let abs_m = rdb_read_u64_le(src, mut pos)?.to_i64()
+            let m = rdb_read_str(src, mut pos)?
+            let mexp_mono = if abs_m == 0 { NO_EXPIRY } else { mono_from_abs(mono_now_ms, wall_now_ms, abs_m) ?? (mono_now_ms - 1) }
+            if mono_now_ms != NO_EXPIRY && mexp_mono != NO_EXPIRY && mexp_mono <= mono_now_ms { continue }
+            if mexp_mono != NO_EXPIRY && ns.is_intset { set_val_promote(mut ns, store.sip_key)? }
+            let _ = set_val_add(mut ns, store.sip_key, m)?
+            if mexp_mono != NO_EXPIRY {
+                if ns.is_intset { set_val_promote(mut ns, store.sip_key)? }
+                if set_val_find_bytes(ns, m, hash_key(store.sip_key, m)) is .Some((mi, _)) {
+                    set_val_set_member_expiry(mut ns, mi, mexp_mono)
+                }
+            }
+            if emit_aof { aof_m.push(m.clone()); aof_e.push(mexp_mono) }
+        }
+        if require_eof && pos != src.len() { fail RdbError { message: "trailing bytes in RDB payload" } }
+        if set_val_len(ns) > 0 {
+            let cost = ns.byte_cost
+            let mexp_cnt = ns.member_exp_count
+            let sid = alloc_set_slot(mut store, move ns)
+            note_set_exp_transition(mut store, 0, mexp_cnt)
+            let _ = remove_key(mut store, key)
+            let _ = insert_raw_entry(mut store, key, .Set, sid.to_u64(), cost, exp_mono, mono_now_ms)
+            if emit_aof {
+                let wrap = rdb_aof_commit_begin(mut aof, key)
+                defer if wrap { aof_tx_commit(mut aof) }
+                for i in 0..aof_m.len() {
+                    aof_sadd(mut aof, key, aof_m[i])
+                    if aof_e[i] != NO_EXPIRY { aof_sexpire(mut aof, key, aof_m[i], wall_expiry(aof_e[i], wall_offset_ms)) }
+                }
+                if exp_mono != NO_EXPIRY { aof_expire(mut aof, key, wall_expiry(exp_mono, wall_offset_ms)) }
+            }
+        }
+    } else if vtype == RDB_TYPE_STREAM_LISTPACKS_2 || vtype == RDB_TYPE_STREAM_LISTPACKS_3 {
+        let ns = rdb_decode_stream_listpacks_mem(vtype, src, mut pos, mono_now_ms, wall_now_ms)?
+        if require_eof && pos != src.len() { fail RdbError { message: "trailing bytes in RDB payload" } }
+        let cost = ns.byte_cost
+        let sid = alloc_stream_slot(mut store, move ns)
+        let _ = remove_key(mut store, key)
+        let idx = insert_raw_entry(mut store, key, .Stream, sid.to_u64(), cost, exp_mono, mono_now_ms)
+        aof_replace_entry(mut aof, store, idx, mono_now_ms, wall_now_ms)
+    } else {
+        fail RdbError { message: "unsupported RDB value type $vtype" }
+    }
+}
+
+@cold
+priv fn exec_rdb_cmd(
+    mut store: Store,
+    session: Session,
+    mut aof: Aof,
+    mut ctrl: ServerControl,
+    cmd: Cmd,
+    bytes: [u8],
+    spans: [Span],
+    now_ms: i64,
+    wall_offset_ms: i64,
+    stats: ServerStats,
+    mut out: std.bytes.Bytes,
+) fails { SyntaxError, InvalidInteger, OutOfMemory } {
+    let count = spans.len()
+    let wall_now_ms = now_ms + wall_offset_ms
+    match cmd {
+        .Dump => {
+            if count != 2 { return wrong_arity(mut out, "dump") }
+            let .Some(idx) = lookup(mut store, arg(bytes, spans, 1), now_ms) else {
+                write_null(mut out, session.proto); return
+            }
+            if ctrl.rdb_crc_table.is_empty() { ctrl.rdb_crc_table = rdb_crc64_table() }
+            let max_p = if ctrl.limits.reply_limit > 16 { ctrl.limits.reply_limit - 16 } else { 0 }
+            let .Some(payload) = rdb_dump_key_with_limit(store, idx, now_ms, wall_now_ms, ctrl.rdb_crc_table, max_p) else {
+                out.push_str("-ERR reply exceeds limit\r\n"); return
+            }
+            bulk(mut out, payload)
+        },
+        .Restore => {
+            if count < 4 { return wrong_arity(mut out, "restore") }
+            let key = arg(bytes, spans, 1)
+            let ttl_ms = integer(arg(bytes, spans, 2))?
+            if ttl_ms < 0 {
+                out.push_str("-ERR Invalid TTL value, must be >= 0\r\n"); return
+            }
+            let payload = arg(bytes, spans, 3)
+            let replace = false
+            let absttl = false
+            let has_idle = false
+            let idle_s: i64 = 0
+            let has_freq = false
+            let freq_v: i64 = 0
+            let p: u64 = 4
+            while p < count {
+                let opt = arg(bytes, spans, p)
+                if eq_letters(opt, "replace") { replace = true; p += 1 }
+                else if eq_letters(opt, "absttl") { absttl = true; p += 1 }
+                else if eq_letters(opt, "idletime") {
+                    if p + 1 >= count { fail SyntaxError {} }
+                    let v = integer(arg(bytes, spans, p + 1))?
+                    if v < 0 { fail InvalidInteger {} }
+                    has_idle = true
+                    idle_s = v
+                    p += 2
+                } else if eq_letters(opt, "freq") {
+                    if p + 1 >= count { fail SyntaxError {} }
+                    let v = integer(arg(bytes, spans, p + 1))?
+                    if v < 0 || v > 255 { fail InvalidInteger {} }
+                    has_freq = true
+                    freq_v = v
+                    p += 2
+                } else { fail SyntaxError {} }
+            }
+            if has_idle && has_freq {
+                out.push_str("-ERR syntax error\r\n"); return
+            }
+            if payload.len() < 11 {
+                out.push_str("-ERR DUMP payload version or checksum are wrong\r\n"); return
+            }
+            if ctrl.rdb_crc_table.is_empty() { ctrl.rdb_crc_table = rdb_crc64_table() }
+            let ver = std.bytes.load_u16_le(payload, payload.len() - 10)
+            let crc = std.bytes.load_u64_le(payload, payload.len() - 8)
+            if ver > RDB_MAX_VERSION || rdb_crc64_with_table(ctrl.rdb_crc_table, payload[0..payload.len() - 8]) != crc {
+                out.push_str("-ERR DUMP payload version or checksum are wrong\r\n"); return
+            }
+            let existing = lookup(mut store, key, now_ms)
+            if existing is .Some(_) && !replace {
+                out.push_str("-BUSYKEY Target key name already exists.\r\n"); return
+            }
+            let exp_mono: i64 = if ttl_ms == 0 {
+                NO_EXPIRY
+            } else if absttl {
+                mono_from_abs(now_ms, wall_now_ms, ttl_ms) ?? (now_ms - 1)
+            } else {
+                try {
+                    deadline_checked(now_ms, ttl_ms, 1, wall_offset_ms)?
+                } catch {
+                    InvalidExpiry {} => {
+                        out.push_str("-ERR invalid expire time in 'restore' command\r\n"); return
+                    },
+                }
+            }
+            if exp_mono != NO_EXPIRY && exp_mono <= now_ms {
+                if remove_key(mut store, key) { aof_del(mut aof, key) }
+                out.push_str("+OK\r\n"); return
+            }
+            let vtype = payload[0]
+            if store.max_memory > 0 {
+                let tmp_store = Store { sip_key: store.sip_key }
+                let tmp_aof = aof_disabled()
+                defer aof_drop_disabled(move tmp_aof)
+                let tpos: u64 = 0
+                try {
+                    rdb_decode_and_insert(mut tmp_store, mut tmp_aof, key, vtype, payload[1..payload.len() - 10], mut tpos, exp_mono, now_ms, wall_now_ms, wall_offset_ms, true)?
+                } catch {
+                    OutOfMemory {} => fail OutOfMemory {},
+                    RdbError { .. } => {
+                        out.push_str("-ERR DUMP payload version or checksum are wrong\r\n"); return
+                    },
+                }
+                let new_bytes = match lookup(mut tmp_store, key, now_ms) {
+                    .Some(ti) => entry_bytes_in_store(tmp_store, ti),
+                    .None => 0,
+                }
+                let old_bytes = match existing {
+                    .Some(ei) => entry_bytes_in_store(store, ei),
+                    .None => 0,
+                }
+                let delta = if new_bytes > old_bytes { new_bytes - old_bytes } else { 0 }
+                if delta > 0 {
+                    ensure_memory(mut store, mut aof, delta, now_ms, existing is .Some(_), key)?
+                }
+            }
+            let rpos: u64 = 0
+            try {
+                rdb_decode_and_insert(mut store, mut aof, key, vtype, payload[1..payload.len() - 10], mut rpos, exp_mono, now_ms, wall_now_ms, wall_offset_ms, true)?
+            } catch {
+                OutOfMemory {} => fail OutOfMemory {},
+                RdbError { .. } => {
+                    out.push_str("-ERR DUMP payload version or checksum are wrong\r\n"); return
+                },
+            }
+            if has_idle || has_freq {
+                if lookup(mut store, key, now_ms) is .Some(nidx) {
+                    if has_idle {
+                        let back_ms = if idle_s > std.i64.MAX / 1000 { 0 } else { now_ms - idle_s * 1000 }
+                        let acc_ms = if back_ms < 0 { 0 } else { back_ms }
+                        store.entries[nidx].meta = store.entries[nidx].meta.with_access(lru_clock(acc_ms))
+                    } else if has_freq {
+                        store.entries[nidx].meta = store.entries[nidx].meta.with_access((lfu_now_min(now_ms) << 8) | freq_v.to_u64())
+                    }
+                }
+            }
+            note_key_mutated(mut store, key)
+            out.push_str("+OK\r\n")
+        },
+        .Save => {
+            if count != 1 { return wrong_arity(mut out, "save") }
+            if ctrl.bgsave_inflight {
+                out.push_str("-ERR Background save already in progress\r\n")
+                return
+            }
+            ctrl.rdb_save_pending = true
+            out.push_str("+OK\r\n")
+        },
+        .BgSave => {
+            if count > 2 { return wrong_arity(mut out, "bgsave") }
+            let schedule = false
+            if count == 2 {
+                if eq_letters(arg(bytes, spans, 1), "schedule") { schedule = true }
+                else { fail SyntaxError {} }
+            }
+            if ctrl.bgsave_inflight {
+                if schedule {
+                    ctrl.bgsave_scheduled = true
+                    out.push_str("+Background saving scheduled\r\n")
+                } else {
+                    out.push_str("-ERR Background save already in progress\r\n")
+                }
+                return
+            }
+            ctrl.bgsave_requested = true
+            out.push_str("+Background saving started\r\n")
+        },
+        .LastSave => {
+            if count != 1 { return wrong_arity(mut out, "lastsave") }
+            number(mut out, ctrl.last_save_sec)
+        },
+        _ => out.push_str("-ERR unknown command\r\n"),
+    }
+}

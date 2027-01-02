@@ -1,0 +1,856 @@
+namespace x2b
+
+// Stream data structures, ID parsing, radix-like entry storage, and consumer groups.
+
+// Packed-block stream storage (64 entries per block) with per-block deduplicated field dictionaries.
+// Binary search locates blocks and entries, PEL arrays stay sorted by StreamId, and trim shifts blocks by move.
+
+priv const STREAM_BLOCK_CAP: u64 = 64
+priv const STREAM_PAYLOAD_CAP: u64 = 65536
+priv const STREAM_MAX_FIELDS: u64 = 65535
+
+@derive(Copy)
+priv struct StreamId {
+    ms: u64 = 0,
+    seq: u64 = 0,
+}
+
+@derive(Copy)
+priv struct StreamEntrySlot {
+    id: StreamId,
+    pay_off: u32,
+    pay_len: u32,
+    field_count: u16,
+    deleted: bool,
+}
+
+priv struct StreamBlock {
+    min_id: StreamId = StreamId {},
+    max_id: StreamId = StreamId {},
+    live_count: u32 = 0u32,
+    entries: Vec<StreamEntrySlot> = [],
+    field_dict: Vec<u8> = [],
+    field_offs: Vec<u32> = [],
+    field_lens: Vec<u32> = [],
+    payload: Vec<u8> = [],
+}
+
+@derive(Copy)
+priv struct PendingEntry {
+    id: StreamId,
+    consumer_idx: u32,
+    delivery_ms: i64,
+    delivery_count: u32,
+}
+
+priv struct StreamConsumer {
+    name: Vec<u8>,
+    seen_ms: i64,
+    active_ms: i64,
+    pel_count: u64,
+}
+
+priv struct StreamGroup {
+    name: Vec<u8>,
+    last_id: StreamId,
+    entries_read: u64,
+    consumers: Vec<StreamConsumer> = [],
+    pel: Vec<PendingEntry> = [],
+}
+
+const STREAM_IDMP_MAX: u64 = 128
+
+priv struct StreamIdmpEntry {
+    pid: Vec<u8>
+    iid: Vec<u8>
+    id: StreamId
+}
+
+struct StreamVal {
+    blocks: Vec<StreamBlock> = [],
+    length: u64 = 0,
+    entries_added: u64 = 0,
+    last_id: StreamId = StreamId {},
+    max_deleted_id: StreamId = StreamId {},
+    first_id: StreamId = StreamId {},
+    groups: Vec<StreamGroup> = [],
+    idmp: Vec<StreamIdmpEntry> = [],
+    idmp_head: u64 = 0,
+    byte_cost: u64 = 64,
+}
+
+priv fn stream_idmp_find(s: StreamVal, pid: [u8], iid: [u8]) -> Option<StreamId> {
+    for e in s.idmp {
+        if std.bytes.eq(e.pid, pid) && std.bytes.eq(e.iid, iid) {
+            return .Some(e.id)
+        }
+    }
+    .None
+}
+
+priv fn stream_idmp_put(mut s: StreamVal, pid: [u8], iid: [u8], id: StreamId) {
+    let entry = StreamIdmpEntry { pid: pid.to_vec(), iid: iid.to_vec(), id }
+    s.byte_cost += 32 + pid.len() + iid.len()
+    if s.idmp.len() < STREAM_IDMP_MAX {
+        s.idmp.push(move entry)
+    } else {
+        s.byte_cost -= 32 + s.idmp[s.idmp_head].pid.len() + s.idmp[s.idmp_head].iid.len()
+        s.idmp[s.idmp_head] = move entry
+        s.idmp_head = (s.idmp_head + 1) % STREAM_IDMP_MAX
+    }
+}
+
+priv fn stream_auto_iid(fields: [Vec<u8>], vals: [Vec<u8>]) -> Vec<u8> {
+    let buf = std.bytes.Bytes.new()
+    for i in 0..fields.len() {
+        buf.push_u32_le(fields[i].len().to_u32())
+        buf.push_bytes(fields[i])
+        buf.push_u32_le(vals[i].len().to_u32())
+        buf.push_bytes(vals[i])
+    }
+    let dig = std.crypto.sha256(buf)
+    dig[0..16].to_vec()
+}
+
+priv fn stream_referenced(s: StreamVal, id: StreamId) -> bool {
+    for g in s.groups {
+        if sid_cmp(g.last_id, id) < 0 || pel_find(g.pel, id) is .Some(_) { return true }
+    }
+    false
+}
+
+@inline
+priv fn sid_zero() -> StreamId {
+    StreamId { ms: 0, seq: 0 }
+}
+
+@inline
+priv fn sid_max() -> StreamId {
+    StreamId { ms: std.u64.MAX, seq: std.u64.MAX }
+}
+
+@inline
+priv fn sid_is_zero(id: StreamId) -> bool {
+    id.ms == 0 && id.seq == 0
+}
+
+@inline
+priv fn sid_cmp(a: StreamId, b: StreamId) -> i64 {
+    if a.ms < b.ms { -1 }
+    else if a.ms > b.ms { 1 }
+    else if a.seq < b.seq { -1 }
+    else if a.seq > b.seq { 1 }
+    else { 0 }
+}
+
+priv fn sid_format(id: StreamId) -> str {
+    "${id.ms}-${id.seq}"
+}
+
+priv fn parse_u64_digits(bytes: [u8]) -> Option<u64> {
+    if bytes.is_empty() { return .None }
+    let acc: u64 = 0
+    for b in bytes {
+        if b < '0' || b > '9' { return .None }
+        let d = (b - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10 { return .None }
+        acc = acc * 10 + d
+    }
+    .Some(acc)
+}
+
+priv fn sid_parse(raw: [u8]) -> Option<StreamId> {
+    if raw.is_empty() { return .None }
+    let dash_opt: Option<u64> = for i in 0..raw.len() {
+        if raw[i] == '-' { break .Some(i) }
+    } else { .None }
+    match dash_opt {
+        .Some(dash) => {
+            let .Some(ms) = parse_u64_digits(raw[0..dash]) else { return .None }
+            let .Some(seq) = parse_u64_digits(raw[dash + 1..raw.len()]) else { return .None }
+            .Some(StreamId { ms, seq })
+        },
+        .None => {
+            let .Some(ms) = parse_u64_digits(raw) else { return .None }
+            .Some(StreamId { ms, seq: 0 })
+        },
+    }
+}
+
+priv fn sid_parse_range(raw: [u8], is_end: bool) -> Option<(StreamId, bool)> {
+    if raw.is_empty() { return .None }
+    if std.bytes.eq(raw, "-") { return .Some((sid_zero(), false)) }
+    if std.bytes.eq(raw, "+") { return .Some((sid_max(), false)) }
+    let exclusive = raw[0] == '('
+    let body = if exclusive { raw[1..raw.len()] } else { raw }
+    if body.is_empty() { return .None }
+    let dash_opt: Option<u64> = for i in 0..body.len() {
+        if body[i] == '-' { break .Some(i) }
+    } else { .None }
+    match dash_opt {
+        .Some(dash) => {
+            let .Some(ms) = parse_u64_digits(body[0..dash]) else { return .None }
+            let .Some(seq) = parse_u64_digits(body[dash + 1..body.len()]) else { return .None }
+            .Some((StreamId { ms, seq }, exclusive))
+        },
+        .None => {
+            let .Some(ms) = parse_u64_digits(body) else { return .None }
+            let seq: u64 = if is_end && !exclusive { std.u64.MAX } else { 0 }
+            .Some((StreamId { ms, seq }, exclusive))
+        },
+    }
+}
+
+priv fn stream_reset(mut s: StreamVal) {
+    s.blocks = []
+    s.length = 0
+    s.entries_added = 0
+    s.last_id = sid_zero()
+    s.max_deleted_id = sid_zero()
+    s.first_id = sid_zero()
+    s.groups = []
+    s.idmp = []
+    s.idmp_head = 0
+    s.byte_cost = 0
+}
+
+priv fn stream_block_cost(blk: StreamBlock) -> u64 {
+    64 + blk.entries.len() * 32 + blk.field_dict.len() + blk.field_offs.len() * 8 + blk.payload.len()
+}
+
+priv fn stream_recompute_cost(mut s: StreamVal) {
+    let cost: u64 = 64
+    for blk in s.blocks { cost += stream_block_cost(blk) }
+    for g in s.groups {
+        cost += 64 + g.name.len() + g.pel.len() * 32
+        for c in g.consumers {
+            cost += 32 + c.name.len()
+        }
+    }
+    for e in s.idmp {
+        cost += 32 + e.pid.len() + e.iid.len()
+    }
+    s.byte_cost = cost
+}
+
+fn stream_allocated_bytes(s: StreamVal) -> u64 {
+    let total: u64 = s.blocks.cap() * 96 + s.groups.cap() * 80 + s.idmp.cap() * std.mem.size_of<StreamIdmpEntry>()
+    for e in s.idmp { total += e.pid.cap() + e.iid.cap() }
+    for blk in s.blocks {
+        total += blk.entries.cap() * 32 + blk.field_dict.cap() + blk.field_offs.cap() * 4 + blk.field_lens.cap() * 4 + blk.payload.cap()
+    }
+    for g in s.groups {
+        total += g.name.cap() + g.pel.cap() * 32 + g.consumers.cap() * 48
+        for c in g.consumers {
+            total += c.name.cap()
+        }
+    }
+    total
+}
+
+priv fn stream_block_clone(src: StreamBlock) -> StreamBlock {
+    StreamBlock {
+        min_id: src.min_id,
+        max_id: src.max_id,
+        live_count: src.live_count,
+        entries: src.entries.clone(),
+        field_dict: src.field_dict.clone(),
+        field_offs: src.field_offs.clone(),
+        field_lens: src.field_lens.clone(),
+        payload: src.payload.clone(),
+    }
+}
+
+priv fn stream_group_clone(src: StreamGroup) -> StreamGroup {
+    let consumers: Vec<StreamConsumer> = Vec.with_capacity(src.consumers.len())
+    for c in src.consumers {
+        consumers.push(StreamConsumer { name: c.name.clone(), seen_ms: c.seen_ms, active_ms: c.active_ms, pel_count: c.pel_count })
+    }
+    StreamGroup {
+        name: src.name.clone(),
+        last_id: src.last_id,
+        entries_read: src.entries_read,
+        consumers: move consumers,
+        pel: src.pel.clone(),
+    }
+}
+
+priv fn stream_clone(src: StreamVal) -> StreamVal {
+    let blocks: Vec<StreamBlock> = Vec.with_capacity(src.blocks.len())
+    for b in src.blocks { blocks.push(stream_block_clone(b)) }
+    let groups: Vec<StreamGroup> = Vec.with_capacity(src.groups.len())
+    for g in src.groups { groups.push(stream_group_clone(g)) }
+    let idmp: Vec<StreamIdmpEntry> = Vec.with_capacity(src.idmp.len())
+    for e in src.idmp {
+        idmp.push(StreamIdmpEntry { pid: e.pid.clone(), iid: e.iid.clone(), id: e.id })
+    }
+    StreamVal {
+        blocks: move blocks,
+        length: src.length,
+        entries_added: src.entries_added,
+        last_id: src.last_id,
+        max_deleted_id: src.max_deleted_id,
+        first_id: src.first_id,
+        groups: move groups,
+        idmp: move idmp,
+        idmp_head: src.idmp_head,
+        byte_cost: src.byte_cost,
+    }
+}
+
+priv fn block_find_field(blk: StreamBlock, field: [u8]) -> Option<u16> {
+    for i in 0..blk.field_offs.len() {
+        let off = blk.field_offs[i].to_u64()
+        let len = blk.field_lens[i].to_u64()
+        if len == field.len() && std.bytes.eq(blk.field_dict[off..off + len], field) {
+            return .Some(i.to_u16())
+        }
+    }
+    .None
+}
+
+priv fn block_intern_field(mut blk: StreamBlock, field: [u8]) -> Option<u16> {
+    if block_find_field(blk, field) is .Some(idx) { return .Some(idx) }
+    if blk.field_offs.len() >= STREAM_MAX_FIELDS { return .None }
+    if blk.field_dict.len() > std.u32.MAX.to_u64() - field.len() { return .None }
+    let idx = blk.field_offs.len().to_u16()
+    let off = blk.field_dict.len().to_u32()
+    blk.field_dict.push_bytes(field)
+    blk.field_offs.push(off)
+    blk.field_lens.push(field.len().to_u32())
+    .Some(idx)
+}
+
+priv fn block_can_fit_entry(blk: StreamBlock, fields: [Vec<u8>], pay_len: u64) -> bool {
+    if blk.entries.len() >= STREAM_BLOCK_CAP || blk.payload.len() > STREAM_PAYLOAD_CAP { return false }
+    if blk.payload.len() > std.u32.MAX.to_u64() - pay_len { return false }
+    if blk.field_offs.len() + fields.len() <= STREAM_MAX_FIELDS { return true }
+    let count = blk.field_offs.len()
+    for f in fields {
+        if block_find_field(blk, f) is .None { count += 1 }
+    }
+    count <= STREAM_MAX_FIELDS
+}
+
+priv fn push_u16_le_vec(mut v: Vec<u8>, x: u16) {
+    v.push((x & 0xffu16).to_u8())
+    v.push(((x >> 8) & 0xffu16).to_u8())
+}
+
+priv fn push_u32_le_vec(mut v: Vec<u8>, x: u32) {
+    v.push((x & 0xffu32).to_u8())
+    v.push(((x >> 8) & 0xffu32).to_u8())
+    v.push(((x >> 16) & 0xffu32).to_u8())
+    v.push(((x >> 24) & 0xffu32).to_u8())
+}
+
+priv fn stream_append_kv(mut s: StreamVal, id: StreamId, fields: [Vec<u8>], vals: [Vec<u8>]) fails { OutOfMemory } {
+    let nf = fields.len()
+    if nf > STREAM_MAX_FIELDS { fail OutOfMemory {} }
+    let pay_len: u64 = 0
+    for i in 0..nf {
+        if vals[i].len() > std.u32.MAX.to_u64() { fail OutOfMemory {} }
+        pay_len += 6 + vals[i].len()
+    }
+    if pay_len > std.u32.MAX.to_u64() { fail OutOfMemory {} }
+    if s.blocks.is_empty() || !block_can_fit_entry(s.blocks[s.blocks.len() - 1], fields, pay_len) {
+        s.blocks.push(StreamBlock { min_id: id, max_id: id })
+        s.byte_cost += 64
+    }
+    let bi = s.blocks.len() - 1
+    let old_fields = s.blocks[bi].field_offs.len()
+    let old_bytes = s.blocks[bi].field_dict.len()
+    let pay_off = s.blocks[bi].payload.len().to_u32()
+    for i in 0..nf {
+        let .Some(fidx) = block_intern_field(mut s.blocks[bi], fields[i]) else { fail OutOfMemory {} }
+        push_u16_le_vec(mut s.blocks[bi].payload, fidx)
+        push_u32_le_vec(mut s.blocks[bi].payload, vals[i].len().to_u32())
+        s.blocks[bi].payload.push_bytes(vals[i])
+    }
+    if s.blocks[bi].entries.is_empty() {
+        s.blocks[bi].min_id = id
+    }
+    s.blocks[bi].max_id = id
+    s.blocks[bi].live_count += 1u32
+    s.blocks[bi].entries.push(StreamEntrySlot {
+        id,
+        pay_off,
+        pay_len: pay_len.to_u32(),
+        field_count: nf.to_u16(),
+        deleted: false,
+    })
+    if s.length == 0 {
+        s.first_id = id
+    }
+    s.length += 1
+    s.entries_added += 1
+    s.last_id = id
+    s.byte_cost += 32 + pay_len
+    s.byte_cost += s.blocks[bi].field_dict.len() - old_bytes + (s.blocks[bi].field_offs.len() - old_fields) * 8
+}
+
+priv fn stream_recompute_first_id(mut s: StreamVal) {
+    for blk in s.blocks {
+        if blk.live_count == 0u32 { continue }
+        for e in blk.entries {
+            if !e.deleted {
+                s.first_id = e.id
+                return
+            }
+        }
+    }
+    s.first_id = sid_zero()
+}
+
+// Binary search first block whose max_id >= id.
+priv fn stream_find_block_ge(s: StreamVal, id: StreamId) -> Option<u64> {
+    if s.blocks.is_empty() { return .None }
+    let lo: u64 = 0
+    let hi = s.blocks.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if sid_cmp(s.blocks[mid].max_id, id) < 0 {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo < s.blocks.len() { .Some(lo) } else { .None }
+}
+
+priv fn stream_find_entry(s: StreamVal, id: StreamId) -> Option<(u64, u64)> {
+    let .Some(bi) = stream_find_block_ge(s, id) else { return .None }
+    let entries = s.blocks[bi].entries
+    let lo: u64 = 0
+    let hi = entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let c = sid_cmp(entries[mid].id, id)
+        if c < 0 { lo = mid + 1 }
+        else if c > 0 { hi = mid }
+        else {
+            return if entries[mid].deleted { .None } else { .Some((bi, mid)) }
+        }
+    }
+    .None
+}
+
+priv fn stream_remove_block_range(mut blocks: Vec<StreamBlock>, start: u64, count: u64) {
+    let n = blocks.len()
+    if count == 0 || start >= n { return }
+    let actual = if count > n - start { n - start } else { count }
+    let keep = n - actual
+    for i in start..keep {
+        let moved = std.mem.replace(mut blocks[i + actual], StreamBlock {})
+        blocks[i] = move moved
+    }
+    blocks.truncate(keep)
+}
+
+priv fn stream_del_id(mut s: StreamVal, id: StreamId) -> bool {
+    let .Some((bi, ei)) = stream_find_entry(s, id) else { return false }
+    s.blocks[bi].entries[ei].deleted = true
+    if s.blocks[bi].live_count > 0u32 { s.blocks[bi].live_count -= 1u32 }
+    if s.length > 0 { s.length -= 1 }
+    if sid_cmp(id, s.max_deleted_id) > 0 {
+        s.max_deleted_id = id
+    }
+    if s.blocks[bi].live_count == 0u32 {
+        s.byte_cost -= stream_block_cost(s.blocks[bi])
+        stream_remove_block_range(mut s.blocks, bi, 1)
+    }
+    if sid_cmp(id, s.first_id) == 0 {
+        stream_recompute_first_id(mut s)
+    }
+    true
+}
+
+priv fn stream_trim(mut s: StreamVal, is_maxlen: bool, threshold: u64, min_id: StreamId, approx: bool, limit: u64) -> u64 {
+    let removed: u64 = 0
+    let has_limit = limit > 0
+    // Phase 1: drop full leading blocks first.
+    let drop_blocks: u64 = 0
+    while drop_blocks < s.blocks.len() {
+        let blk = s.blocks[drop_blocks]
+        let bl = blk.live_count.to_u64()
+        if has_limit && removed + bl > limit { break }
+        let can_drop = if is_maxlen {
+            s.length > threshold && s.length - bl >= threshold
+        } else {
+            sid_cmp(blk.max_id, min_id) < 0
+        }
+        if !can_drop { break }
+        s.length -= bl
+        removed += bl
+        if sid_cmp(blk.max_id, s.max_deleted_id) > 0 {
+            s.max_deleted_id = blk.max_id
+        }
+        drop_blocks += 1
+    }
+    if drop_blocks > 0 {
+        stream_remove_block_range(mut s.blocks, 0, drop_blocks)
+    }
+    // Phase 2: trim boundary block for exact mode (=).
+    if !approx && !s.blocks.is_empty() {
+        let ei: u64 = 0
+        while ei < s.blocks[0].entries.len() {
+            if has_limit && removed >= limit { break }
+            let e = s.blocks[0].entries[ei]
+            if e.deleted {
+                ei += 1
+                continue
+            }
+            let need_del = if is_maxlen { s.length > threshold } else { sid_cmp(e.id, min_id) < 0 }
+            if !need_del { break }
+            s.blocks[0].entries[ei].deleted = true
+            if s.blocks[0].live_count > 0u32 { s.blocks[0].live_count -= 1u32 }
+            if s.length > 0 { s.length -= 1 }
+            if sid_cmp(e.id, s.max_deleted_id) > 0 { s.max_deleted_id = e.id }
+            removed += 1
+            ei += 1
+        }
+        if s.blocks[0].live_count == 0u32 {
+            stream_remove_block_range(mut s.blocks, 0, 1)
+        }
+    }
+    if removed > 0 {
+        stream_recompute_first_id(mut s)
+        stream_recompute_cost(mut s)
+    }
+    removed
+}
+
+priv fn stream_write_entry(mut out: std.bytes.Bytes, blk: StreamBlock, slot: StreamEntrySlot) {
+    let id_s = sid_format(slot.id)
+    out.push_str("*2\r\n")
+    bulk(mut out, id_s)
+    let fc = slot.field_count.to_u64()
+    out.push_str("*${fc * 2}\r\n")
+    let pos = slot.pay_off.to_u64()
+    for _ in 0..fc {
+        let fidx = std.bytes.load_u16_le(blk.payload, pos).to_u64()
+        let vlen = std.bytes.load_u32_le(blk.payload, pos + 2).to_u64()
+        let foff = blk.field_offs[fidx].to_u64()
+        let flen = blk.field_lens[fidx].to_u64()
+        bulk(mut out, blk.field_dict[foff..foff + flen])
+        bulk(mut out, blk.payload[pos + 6..pos + 6 + vlen])
+        pos += 6 + vlen
+    }
+}
+
+priv fn stream_find_group(s: StreamVal, name: [u8]) -> Option<u64> {
+    for i in 0..s.groups.len() {
+        if std.bytes.eq(s.groups[i].name, name) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn stream_find_consumer(g: StreamGroup, name: [u8]) -> Option<u64> {
+    for i in 0..g.consumers.len() {
+        if std.bytes.eq(g.consumers[i].name, name) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn stream_ensure_consumer(mut g: StreamGroup, name: [u8], now_ms: i64) -> u32 {
+    if stream_find_consumer(g, name) is .Some(ci) {
+        g.consumers[ci].seen_ms = now_ms
+        return ci.to_u32()
+    }
+    let ci = g.consumers.len().to_u32()
+    g.consumers.push(StreamConsumer { name: name.to_vec(), seen_ms: now_ms, active_ms: now_ms, pel_count: 0 })
+    ci
+}
+
+priv fn stream_consumer(mut store: Store, mut aof: Aof, key: [u8], sid: u64, gi: u64, name: [u8], now_ms: i64) -> u32 {
+    let count = store.streams[sid].groups[gi].consumers.len()
+    let ci = stream_ensure_consumer(mut store.streams[sid].groups[gi], name, now_ms)
+    if ci.to_u64() == count {
+        store.streams[sid].byte_cost += 32 + name.len()
+        store.used_bytes += 32 + name.len()
+        aof_xgroup(mut aof, 3u8, false, key, store.streams[sid].groups[gi].name, name, sid_zero(), 0)
+        note_key_mutated(mut store, key)
+    }
+    ci
+}
+
+priv fn stream_remove_consumer(mut g: StreamGroup, ci: u64) {
+    let kept: u64 = 0
+    for i in 0..g.pel.len() {
+        let pe = g.pel[i]
+        if pe.consumer_idx.to_u64() == ci { continue }
+        if pe.consumer_idx.to_u64() > ci { pe.consumer_idx -= 1u32 }
+        g.pel[kept] = pe
+        kept += 1
+    }
+    g.pel.truncate(kept)
+    let last = g.consumers.len() - 1
+    for i in ci..last { g.consumers.swap(i, i + 1) }
+    g.consumers.truncate(last)
+}
+
+priv fn pel_lower_bound(pel: [PendingEntry], id: StreamId) -> u64 {
+    let lo: u64 = 0
+    let hi = pel.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let c = sid_cmp(pel[mid].id, id)
+        if c < 0 { lo = mid + 1 }
+        else if c > 0 { hi = mid }
+        else { return mid }
+    }
+    lo
+}
+
+priv fn pel_find(pel: [PendingEntry], id: StreamId) -> Option<u64> {
+    let i = pel_lower_bound(pel, id)
+    if i < pel.len() && sid_cmp(pel[i].id, id) == 0 { .Some(i) } else { .None }
+}
+
+@inline
+priv fn next_delivery_count(count: u32) -> u32 {
+    if count == std.u32.MAX { count } else { count + 1u32 }
+}
+
+priv fn pel_replace(mut g: StreamGroup, idx: u64, pe: PendingEntry) {
+    let prev = g.pel[idx].consumer_idx.to_u64()
+    let ci = pe.consumer_idx.to_u64()
+    if prev != ci {
+        if prev < g.consumers.len() && g.consumers[prev].pel_count > 0 { g.consumers[prev].pel_count -= 1 }
+        g.consumers[ci].pel_count += 1
+    }
+    g.pel[idx] = pe
+}
+
+priv fn pel_upsert(mut g: StreamGroup, pe: PendingEntry) {
+    let n = g.pel.len()
+    let ci = pe.consumer_idx.to_u64()
+    if n == 0 || sid_cmp(g.pel[n - 1].id, pe.id) < 0 {
+        g.pel.push(pe)
+        g.consumers[ci].pel_count += 1
+        return
+    }
+    let lo = pel_lower_bound(g.pel, pe.id)
+    if sid_cmp(g.pel[lo].id, pe.id) == 0 {
+        pel_replace(mut g, lo, pe)
+        return
+    }
+    g.pel.push(pe)
+    let j = n
+    while j > lo {
+        g.pel[j] = g.pel[j - 1]
+        j -= 1
+    }
+    g.pel[lo] = pe
+    g.consumers[ci].pel_count += 1
+}
+
+priv fn pel_remove_at(mut g: StreamGroup, idx: u64) {
+    let ci = g.pel[idx].consumer_idx.to_u64()
+    if ci < g.consumers.len() && g.consumers[ci].pel_count > 0 { g.consumers[ci].pel_count -= 1 }
+    let last = g.pel.len() - 1
+    for i in idx..last { g.pel[i] = g.pel[i + 1] }
+    g.pel.truncate(last)
+}
+
+priv fn stream_ack(mut g: StreamGroup, id: StreamId) -> bool {
+    let .Some(pi) = pel_find(g.pel, id) else { return false }
+    pel_remove_at(mut g, pi)
+    true
+}
+
+priv fn stream_write_range(
+    s: StreamVal,
+    start_id: StreamId,
+    start_excl: bool,
+    end_id: StreamId,
+    end_excl: bool,
+    rev: bool,
+    has_count: bool,
+    max_count: u64,
+    reply_limit: u64,
+    mut out: std.bytes.Bytes,
+) {
+    if sid_cmp(start_id, end_id) > 0 || s.blocks.is_empty() || (has_count && max_count == 0) {
+        out.push_str("*0\r\n")
+        return
+    }
+    let body = std.bytes.Bytes.new()
+    let got: u64 = 0
+    if !rev {
+        let bi_opt = stream_find_block_ge(s, start_id)
+        if bi_opt is .Some(bi_start) {
+            let bi = bi_start
+            while bi < s.blocks.len() {
+                let blk = s.blocks[bi]
+                if sid_cmp(blk.min_id, end_id) > 0 { break }
+                for slot in blk.entries {
+                    if slot.deleted { continue }
+                    let cs = sid_cmp(slot.id, start_id)
+                    if cs < 0 || (start_excl && cs == 0) { continue }
+                    let ce = sid_cmp(slot.id, end_id)
+                    if ce > 0 || (end_excl && ce == 0) { break }
+                    stream_write_entry(mut body, blk, slot)
+                    got += 1
+                    if body.len() + 32 > reply_limit {
+                        out.push_str("-ERR reply exceeds limit\r\n")
+                        return
+                    }
+                    if has_count && got >= max_count { break }
+                }
+                if has_count && got >= max_count { break }
+                bi += 1
+            }
+        }
+    } else {
+        let bi = s.blocks.len()
+        while bi > 0 {
+            bi -= 1
+            let blk = s.blocks[bi]
+            if sid_cmp(blk.max_id, start_id) < 0 { break }
+            if sid_cmp(blk.min_id, end_id) > 0 { continue }
+            let ei = blk.entries.len()
+            while ei > 0 {
+                ei -= 1
+                let slot = blk.entries[ei]
+                if slot.deleted { continue }
+                let ce = sid_cmp(slot.id, end_id)
+                if ce > 0 || (end_excl && ce == 0) { continue }
+                let cs = sid_cmp(slot.id, start_id)
+                if cs < 0 || (start_excl && cs == 0) { break }
+                stream_write_entry(mut body, blk, slot)
+                got += 1
+                if body.len() + 32 > reply_limit {
+                    out.push_str("-ERR reply exceeds limit\r\n")
+                    return
+                }
+                if has_count && got >= max_count { break }
+            }
+            if has_count && got >= max_count { break }
+        }
+    }
+    out.push_str("*$got\r\n")
+    out.push_bytes(body)
+}
+
+priv fn stream_collect_gt(
+    s: StreamVal,
+    after_id: StreamId,
+    max_count: u64,
+    reply_limit: u64,
+    track_ids: bool,
+    mut out: std.bytes.Bytes,
+) -> (u64, Vec<StreamId>, bool) {
+    let ids: Vec<StreamId> = []
+    let got: u64 = 0
+    let .Some(start) = stream_find_block_ge(s, after_id) else { return (0, [], false) }
+    for bi in start..s.blocks.len() {
+        let blk = s.blocks[bi]
+        for slot in blk.entries {
+            if slot.deleted || sid_cmp(slot.id, after_id) <= 0 { continue }
+            stream_write_entry(mut out, blk, slot)
+            if out.len() + 64 > reply_limit { return (0, [], true) }
+            if track_ids { ids.push(slot.id) }
+            got += 1
+            if got == max_count { return (got, move ids, false) }
+        }
+    }
+    (got, move ids, false)
+}
+
+priv fn stream_deliver_group_new(
+    mut s: StreamVal,
+    gi: u64,
+    cidx: u32,
+    ids: [StreamId],
+    noack: bool,
+    now_ms: i64,
+) {
+    if ids.is_empty() { return }
+    s.groups[gi].last_id = ids[ids.len() - 1]
+    s.groups[gi].entries_read += ids.len()
+    s.groups[gi].consumers[cidx.to_u64()].active_ms = now_ms
+    if !noack {
+        let old_len = s.groups[gi].pel.len()
+        for id in ids {
+            pel_upsert(mut s.groups[gi], PendingEntry { id, consumer_idx: cidx, delivery_ms: now_ms, delivery_count: 1u32 })
+        }
+        s.byte_cost += (s.groups[gi].pel.len() - old_len) * 32
+    }
+}
+
+priv fn stream_generate_id(s: StreamVal, spec: [u8], wall_ms: i64) -> Option<(StreamId, bool)> {
+    let now_u: u64 = if wall_ms > 0 { wall_ms.to_u64() } else { 0 }
+    if std.bytes.eq(spec, "*") {
+        let ms = if now_u > s.last_id.ms { now_u } else { s.last_id.ms }
+        let seq = if ms == s.last_id.ms {
+            if s.last_id.seq == std.u64.MAX { return .None }
+            s.last_id.seq + 1
+        } else {
+            if ms == 0 { 1 } else { 0 }
+        }
+        return .Some((StreamId { ms, seq }, true))
+    }
+    let dash_opt: Option<u64> = for i in 0..spec.len() {
+        if spec[i] == '-' { break .Some(i) }
+    } else { .None }
+    if dash_opt is .Some(dash) && dash + 2 == spec.len() && spec[dash + 1] == '*' {
+        let .Some(ms) = parse_u64_digits(spec[0..dash]) else { return .None }
+        if ms < s.last_id.ms { return .Some((StreamId { ms, seq: 0 }, false)) }
+        let seq = if ms == s.last_id.ms {
+            if s.last_id.seq == std.u64.MAX { return .None }
+            s.last_id.seq + 1
+        } else if ms == 0 {
+            1
+        } else {
+            0
+        }
+        return .Some((StreamId { ms, seq }, true))
+    }
+    let .Some(id) = sid_parse(spec) else { return .None }
+    .Some((id, sid_cmp(id, s.last_id) > 0 && !sid_is_zero(id)))
+}
+
+priv fn stream_parse_trim_opts(
+    bytes: [u8],
+    spans: [Span],
+    mut pos: u64,
+    end_pos: u64,
+) -> (bool, bool, u64, StreamId, bool, u64) fails { SyntaxError, InvalidInteger } {
+    // Returns (has_trim, is_maxlen, threshold, min_id, approx, limit)
+    if pos >= end_pos {
+        return (false, true, 0, sid_zero(), false, 0)
+    }
+    let opt = arg(bytes, spans, pos)
+    let is_maxlen = if eq_letters(opt, "maxlen") { true }
+        else if eq_letters(opt, "minid") { false }
+        else { return (false, true, 0, sid_zero(), false, 0) }
+    pos += 1
+    let approx = false
+    if pos < end_pos {
+        let m = arg(bytes, spans, pos)
+        if std.bytes.eq(m, "~") { approx = true; pos += 1 }
+        else if std.bytes.eq(m, "=") { approx = false; pos += 1 }
+    }
+    if pos >= end_pos { fail SyntaxError {} }
+    let threshold: u64 = 0
+    let min_id = sid_zero()
+    if is_maxlen {
+        let tv = integer(arg(bytes, spans, pos))?
+        if tv < 0 { fail InvalidInteger {} }
+        threshold = tv.to_u64()
+    } else {
+        let .Some(mid) = sid_parse(arg(bytes, spans, pos)) else { fail SyntaxError {} }
+        min_id = mid
+    }
+    pos += 1
+    let limit: u64 = 0
+    if pos < end_pos && eq_letters(arg(bytes, spans, pos), "limit") {
+        if pos + 1 >= end_pos { fail SyntaxError {} }
+        let lv = integer(arg(bytes, spans, pos + 1))?
+        if lv < 0 { fail InvalidInteger {} }
+        limit = lv.to_u64()
+        pos += 2
+    }
+    (true, is_maxlen, threshold, min_id, approx, limit)
+}

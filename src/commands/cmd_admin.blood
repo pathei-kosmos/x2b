@@ -1,0 +1,853 @@
+namespace x2b
+
+// SWAPDB, MOVE, LATENCY, commandstats, MEMORY, MODULE, DEBUG, and INFO helpers.
+
+priv fn db_slot_index(cur_db: u8, target_db: u8) -> u64 {
+    if target_db == 0u8 { (cur_db - 1u8).to_u64() } else { (target_db - 1u8).to_u64() }
+}
+
+priv fn ensure_extra_db(mut ctrl: ServerControl, base_sip_key: std.crypto.SipKey, max_memory: u64, eviction: EvictionPolicy, db: u8) {
+    if db == 0u8 { return }
+    let need = db.to_u64()
+    if ctrl.extra_dbs.len() < need {
+        ctrl.extra_dbs.reserve(need - ctrl.extra_dbs.len())
+        while ctrl.extra_dbs.len() < need {
+            ctrl.extra_dbs.push(Store { sip_key: base_sip_key, max_memory, eviction })
+        }
+    }
+}
+
+priv fn exec_swapdb_cmd(
+    mut store: Store,
+    session: Session,
+    mut aof: Aof,
+    mut pubsub: PubSub,
+    mut ctrl: ServerControl,
+    bytes: [u8],
+    spans: [Span],
+    mut out: std.bytes.Bytes,
+) fails { InvalidInteger } {
+    if spans.len() != 3 { return wrong_arity(mut out, "swapdb") }
+    let d1 = integer(arg(bytes, spans, 1))?
+    let d2 = integer(arg(bytes, spans, 2))?
+    if d1 < 0 || d1 > 15 || d2 < 0 || d2 > 15 {
+        out.push_str("-ERR invalid DB index\r\n")
+        return
+    }
+    let db1 = d1.to_u8()
+    let db2 = d2.to_u8()
+    if db1 != db2 {
+        if aof.compact_stream.active || aof.rewriting {
+            aof.gen += 1
+            aof.rewriting = false
+            aof.rewrite_buf.clear()
+        }
+        ensure_extra_db(mut ctrl, store.sip_key, store.max_memory, store.eviction, if db1 > db2 { db1 } else { db2 })
+        if db1 == session.db {
+            let sidx = db_slot_index(session.db, db2)
+            let tmp = std.mem.replace(mut store, Store {})
+            store = std.mem.replace(mut ctrl.extra_dbs[sidx], move tmp)
+            let next_ep = (if store.flush_epoch > ctrl.extra_dbs[sidx].flush_epoch { store.flush_epoch } else { ctrl.extra_dbs[sidx].flush_epoch }) + 1
+            store.flush_epoch = next_ep
+            ctrl.extra_dbs[sidx].flush_epoch = next_ep
+        } else if db2 == session.db {
+            let sidx = db_slot_index(session.db, db1)
+            let tmp = std.mem.replace(mut store, Store {})
+            store = std.mem.replace(mut ctrl.extra_dbs[sidx], move tmp)
+            let next_ep = (if store.flush_epoch > ctrl.extra_dbs[sidx].flush_epoch { store.flush_epoch } else { ctrl.extra_dbs[sidx].flush_epoch }) + 1
+            store.flush_epoch = next_ep
+            ctrl.extra_dbs[sidx].flush_epoch = next_ep
+        } else {
+            let i1 = db_slot_index(session.db, db1)
+            let i2 = db_slot_index(session.db, db2)
+            ctrl.extra_dbs.swap(i1, i2)
+            let next_ep = (if ctrl.extra_dbs[i1].flush_epoch > ctrl.extra_dbs[i2].flush_epoch { ctrl.extra_dbs[i1].flush_epoch } else { ctrl.extra_dbs[i2].flush_epoch }) + 1
+            ctrl.extra_dbs[i1].flush_epoch = next_ep
+            ctrl.extra_dbs[i2].flush_epoch = next_ep
+        }
+        aof_swapdb(mut aof, db1, db2)
+        if pubsub.tracking_active > 0 {
+            tracking_invalidate_all(mut pubsub, ctrl, session.id)
+        }
+    }
+    out.push_str("+OK\r\n")
+}
+
+@cold
+priv fn exec_move_cmd(
+    mut store: Store,
+    session: Session,
+    mut aof: Aof,
+    mut ctrl: ServerControl,
+    bytes: [u8],
+    spans: [Span],
+    now_ms: i64,
+    wall_offset_ms: i64,
+    mut out: std.bytes.Bytes,
+) fails { InvalidInteger, OutOfMemory } {
+    if spans.len() != 3 { return wrong_arity(mut out, "move") }
+    let key = arg(bytes, spans, 1)
+    let target_i = integer(arg(bytes, spans, 2))?
+    if target_i < 0 || target_i > 15 {
+        out.push_str("-ERR DB index is out of range\r\n")
+        return
+    }
+    let dst_db = target_i.to_u8()
+    if dst_db == session.db {
+        number(mut out, 0)
+        return
+    }
+    let .Some(sidx) = lookup(mut store, key, now_ms) else {
+        number(mut out, 0)
+        return
+    }
+    ensure_extra_db(mut ctrl, store.sip_key, store.max_memory, store.eviction, if dst_db > session.db { dst_db } else { session.db })
+    let dslot = db_slot_index(session.db, dst_db)
+    if lookup(mut ctrl.extra_dbs[dslot], key, now_ms) is .Some(_) {
+        number(mut out, 0)
+        return
+    }
+    let wrap_tx = !aof.in_tx && aof_enabled(aof)
+    if wrap_tx { aof_tx_begin(mut aof) }
+    defer if wrap_tx { aof_tx_commit(mut aof) }
+    aof_select(mut aof, dst_db)
+    if ctrl.extra_dbs[dslot].max_memory > 0 {
+        let need_bytes = entry_bytes_in_store(store, sidx)
+        ensure_memory(mut ctrl.extra_dbs[dslot], mut aof, need_bytes, now_ms, false, key)?
+    }
+    let .Some(sidx_live) = lookup(mut store, key, now_ms) else {
+        number(mut out, 0)
+        return
+    }
+    let se = store.entries[sidx_live]
+    let skind = se.meta.kind()
+    let sexp = entry_expiry(store, sidx_live)
+    aof_del(mut aof, key)
+    match skind {
+        .StrInt => {
+            let v = entry_int(store, sidx_live)
+            set_int(mut ctrl.extra_dbs[dslot], key, v, sexp, now_ms)
+            aof_put_i64(mut aof, key, v, wall_expiry(sexp, wall_offset_ms))
+        },
+        .StrBytes => {
+            let v = entry_bytes_val(store, sidx_live).to_vec()
+            set(mut ctrl.extra_dbs[dslot], key, v, sexp, now_ms)
+            aof_put(mut aof, key, v, wall_expiry(sexp, wall_offset_ms))
+        },
+        .HashPacked => {
+            let packed = pool_slice(store.pool, ref_from_word(se.val_word)).to_vec()
+            let pref = pool_alloc(mut ctrl.extra_dbs[dslot].pool, packed)
+            let _ = insert_raw_entry(mut ctrl.extra_dbs[dslot], key, .HashPacked, pref.raw, pref.len(), sexp, now_ms)
+            let n = hash_packed_count(packed)
+            let pos: u64 = 2
+            for _ in 0..n {
+                let fl = std.bytes.load_u16_le(packed, pos).to_u64()
+                let vl = std.bytes.load_u16_le(packed, pos + 2).to_u64()
+                let fs = pos + 4
+                let vs = fs + fl
+                let nx = vs + vl
+                aof_hset(mut aof, key, packed[fs..vs], packed[vs..nx])
+                pos = nx
+            }
+            if sexp != NO_EXPIRY { aof_expire(mut aof, key, wall_expiry(sexp, wall_offset_ms)) }
+        },
+        .Hash => {
+            let src_h = store.hashes[se.val_word]
+            let nh = HashVal {}
+            for hi in 0..src_h.fields.len() {
+                if hash_val_field_is_expired(src_h, hi, now_ms) { continue }
+                let fe = src_h.fields[hi]
+                let fb = src_h.data[fe.f_off.to_u64()..fe.f_off.to_u64() + fe.f_len.to_u64()]
+                let vb = src_h.data[fe.v_off.to_u64()..fe.v_off.to_u64() + fe.v_len.to_u64()]
+                let _ = hash_val_set(mut nh, ctrl.extra_dbs[dslot].sip_key, fb, vb)?
+                aof_hset(mut aof, key, fb, vb)
+                let fexp = hash_val_field_expiry(src_h, hi)
+                if fexp != NO_EXPIRY {
+                    hash_val_set_field_expiry(mut nh, nh.fields.len() - 1, fexp)
+                    aof_hexpire(mut aof, key, fb, wall_expiry(fexp, wall_offset_ms))
+                }
+            }
+            if !nh.fields.is_empty() {
+                let cost = nh.byte_cost
+                let fexp_cnt = nh.field_exp_count
+                let hid_dst = alloc_hash_slot(mut ctrl.extra_dbs[dslot], move nh)
+                note_hash_exp_transition(mut ctrl.extra_dbs[dslot], 0, fexp_cnt)
+                let _ = insert_raw_entry(mut ctrl.extra_dbs[dslot], key, .Hash, hid_dst.to_u64(), cost, sexp, now_ms)
+                if sexp != NO_EXPIRY { aof_expire(mut aof, key, wall_expiry(sexp, wall_offset_ms)) }
+            }
+        },
+        .ListPacked => {
+            let packed = pool_slice(store.pool, ref_from_word(se.val_word)).to_vec()
+            let pref = pool_alloc(mut ctrl.extra_dbs[dslot].pool, packed)
+            let _ = insert_raw_entry(mut ctrl.extra_dbs[dslot], key, .ListPacked, pref.raw, pref.len(), sexp, now_ms)
+            let n = list_packed_count(packed)
+            let pos: u64 = 2
+            for _ in 0..n {
+                let len = std.bytes.load_u16_le(packed, pos).to_u64()
+                let s = pos + 2
+                let nx = s + len
+                aof_rpush(mut aof, key, packed[s..nx])
+                pos = nx
+            }
+            if sexp != NO_EXPIRY { aof_expire(mut aof, key, wall_expiry(sexp, wall_offset_ms)) }
+        },
+        .List => {
+            let src_l = store.lists[se.val_word]
+            let nl = ListVal {}
+            let cursor = ListCursor {}
+            for li in 0..list_val_len(src_l) {
+                let elem = list_val_next(src_l, mut cursor, li, false)
+                list_val_push_back(mut nl, elem)?
+                aof_rpush(mut aof, key, elem)
+            }
+            let cost = nl.byte_cost
+            let lid_dst = alloc_list_slot(mut ctrl.extra_dbs[dslot], move nl)
+            let _ = insert_raw_entry(mut ctrl.extra_dbs[dslot], key, .List, lid_dst.to_u64(), cost, sexp, now_ms)
+            if sexp != NO_EXPIRY { aof_expire(mut aof, key, wall_expiry(sexp, wall_offset_ms)) }
+        },
+        .Set => {
+            let src_s = store.sets[se.val_word]
+            let ns = SetVal {}
+            let tmp = std.bytes.Bytes.with_capacity(24)
+            let dst_sip = ctrl.extra_dbs[dslot].sip_key
+            for si in 0..set_val_len(src_s) {
+                if set_val_member_is_expired(src_s, si, now_ms) { continue }
+                let m = set_val_member_at(src_s, si, mut tmp)
+                let mexp = set_val_member_expiry(src_s, si)
+                if mexp != NO_EXPIRY && ns.is_intset { set_val_promote(mut ns, dst_sip)? }
+                let _ = set_val_add(mut ns, dst_sip, m)?
+                aof_sadd(mut aof, key, m)
+                if mexp != NO_EXPIRY {
+                    if ns.is_intset { set_val_promote(mut ns, dst_sip)? }
+                    if set_val_find_bytes(ns, m, hash_key(dst_sip, m)) is .Some((mi, _)) {
+                        set_val_set_member_expiry(mut ns, mi, mexp)
+                    }
+                    aof_sexpire(mut aof, key, m, wall_expiry(mexp, wall_offset_ms))
+                }
+            }
+            if set_val_len(ns) > 0 {
+                let cost = ns.byte_cost
+                let mexp_cnt = ns.member_exp_count
+                let sid_dst = alloc_set_slot(mut ctrl.extra_dbs[dslot], move ns)
+                note_set_exp_transition(mut ctrl.extra_dbs[dslot], 0, mexp_cnt)
+                let _ = insert_raw_entry(mut ctrl.extra_dbs[dslot], key, .Set, sid_dst.to_u64(), cost, sexp, now_ms)
+                if sexp != NO_EXPIRY { aof_expire(mut aof, key, wall_expiry(sexp, wall_offset_ms)) }
+            }
+        },
+        .ZSet => {
+            let src_z = store.zsets[se.val_word]
+            let nz = ZSetVal {}
+            for zi in 0..zset_val_len(src_z) {
+                let m = zmember_bytes(src_z, zi)
+                let sc = src_z.members[zi].score
+                let _ = zset_val_add(mut nz, ctrl.extra_dbs[dslot].sip_key, m, sc, ZAddFlags {})?
+                aof_zadd(mut aof, key, m, sc)
+            }
+            let cost = nz.byte_cost
+            let zid_dst = alloc_zset_slot(mut ctrl.extra_dbs[dslot], move nz)
+            let _ = insert_raw_entry(mut ctrl.extra_dbs[dslot], key, .ZSet, zid_dst.to_u64(), cost, sexp, now_ms)
+            if sexp != NO_EXPIRY { aof_expire(mut aof, key, wall_expiry(sexp, wall_offset_ms)) }
+        },
+        .Hll => {
+            let src_hll = store.hlls[se.val_word]
+            let nhll = hll_clone(src_hll)
+            let payload = std.bytes.Bytes.new()
+            hll_encode_payload(nhll, mut payload)
+            let cost = nhll.byte_cost
+            let hid_dst = alloc_hll_slot(mut ctrl.extra_dbs[dslot], move nhll)
+            let _ = insert_raw_entry(mut ctrl.extra_dbs[dslot], key, .Hll, hid_dst.to_u64(), cost, sexp, now_ms)
+            aof_pfset(mut aof, key, src_hll.is_dense, payload)
+            if sexp != NO_EXPIRY { aof_expire(mut aof, key, wall_expiry(sexp, wall_offset_ms)) }
+        },
+        .Stream => {
+            let ns = stream_clone(store.streams[se.val_word])
+            let cost = ns.byte_cost
+            let sid_dst = alloc_stream_slot(mut ctrl.extra_dbs[dslot], move ns)
+            let _ = insert_raw_entry(mut ctrl.extra_dbs[dslot], key, .Stream, sid_dst.to_u64(), cost, sexp, now_ms)
+            let s = ctrl.extra_dbs[dslot].streams[sid_dst.to_u64()]
+            for blk in s.blocks {
+                for sl in blk.entries {
+                    if sl.deleted { continue }
+                    let fields: Vec<Vec<u8>> = []
+                    let vals: Vec<Vec<u8>> = []
+                    let pos = sl.pay_off.to_u64()
+                    for _ in 0..sl.field_count.to_u64() {
+                        let fidx = std.bytes.load_u16_le(blk.payload, pos).to_u64()
+                        let vlen = std.bytes.load_u32_le(blk.payload, pos + 2).to_u64()
+                        let foff = blk.field_offs[fidx].to_u64()
+                        let flen = blk.field_lens[fidx].to_u64()
+                        fields.push(blk.field_dict[foff..foff + flen].to_vec())
+                        vals.push(blk.payload[pos + 6..pos + 6 + vlen].to_vec())
+                        pos += 6 + vlen
+                    }
+                    aof_xadd(mut aof, key, sl.id, fields, vals)
+                }
+            }
+            aof_xsetid(mut aof, key, s.last_id, true, s.entries_added, true, s.max_deleted_id)
+            for g in s.groups {
+                aof_xgroup(mut aof, 0u8, true, key, g.name, "", g.last_id, g.entries_read)
+                for c in g.consumers {
+                    aof_xgroup(mut aof, 3u8, false, key, g.name, c.name, sid_zero(), 0)
+                }
+                for pe in g.pel {
+                    let ci = pe.consumer_idx.to_u64()
+                    if ci < g.consumers.len() {
+                        aof_xgroup_deliver(mut aof, false, key, g.name, g.consumers[ci].name, pe.id, pe.delivery_ms, pe.delivery_count)
+                    }
+                }
+            }
+            if sexp != NO_EXPIRY { aof_expire(mut aof, key, wall_expiry(sexp, wall_offset_ms)) }
+        },
+        .VectorSet => {
+            let nvs = vset_clone(store.vsets[se.val_word])
+            let cost = nvs.byte_cost
+            let vid_dst = alloc_vset_slot(mut ctrl.extra_dbs[dslot], move nvs)
+            let _ = insert_raw_entry(mut ctrl.extra_dbs[dslot], key, .VectorSet, vid_dst.to_u64(), cost, sexp, now_ms)
+            let vs = ctrl.extra_dbs[dslot].vsets[vid_dst.to_u64()]
+            for ni in 0..vs.nodes.len() {
+                if vs.nodes[ni].deleted { continue }
+                let fv = v_decode_node_f32(vs, ni)
+                let raw = v_f32_to_le_bytes(fv)
+                aof_vadd(mut aof, key, v_node_name(vs, ni), v_node_attr(vs, ni), vs.quant, vs.m, vs.ef_construction, vs.dim, raw)
+            }
+            if sexp != NO_EXPIRY { aof_expire(mut aof, key, wall_expiry(sexp, wall_offset_ms)) }
+        },
+        .Array => {
+            let na = array_clone(store.arrays[se.val_word])
+            let cost = na.byte_cost
+            let cur = na.cursor
+            let aid_dst = alloc_array_slot(mut ctrl.extra_dbs[dslot], move na)
+            let _ = insert_raw_entry(mut ctrl.extra_dbs[dslot], key, .Array, aid_dst.to_u64(), cost, sexp, now_ms)
+            let items = array_collect_all(ctrl.extra_dbs[dslot].arrays[aid_dst.to_u64()])
+            for (i, v) in items { aof_arset(mut aof, key, i, v) }
+            if cur != 0 { aof_arcursor(mut aof, key, cur) }
+            if sexp != NO_EXPIRY { aof_expire(mut aof, key, wall_expiry(sexp, wall_offset_ms)) }
+        },
+    }
+    aof_select(mut aof, session.db)
+    let _ = remove_key(mut store, key)
+    aof_del(mut aof, key)
+    note_key_mutated(mut store, key)
+    note_key_mutated(mut ctrl.extra_dbs[dslot], key)
+    number(mut out, 1)
+}
+
+@cold
+fn latency_record(mut ctrl: ServerControl, name: str, ts_sec: i64, dur_ms: i64) {
+    if ctrl.latency_threshold_ms <= 0 || dur_ms < ctrl.latency_threshold_ms { return }
+    for i in 0..ctrl.latency_events.len() {
+        if ctrl.latency_events[i].name == name {
+            ctrl.latency_events[i].latest_ms = dur_ms
+            if dur_ms > ctrl.latency_events[i].max_ms { ctrl.latency_events[i].max_ms = dur_ms }
+            if ctrl.latency_events[i].samples.len() >= LATENCY_MAX_SAMPLES {
+                let keep: Vec<LatencySample> = Vec.with_capacity(LATENCY_MAX_SAMPLES)
+                for j in 1..ctrl.latency_events[i].samples.len() {
+                    keep.push(ctrl.latency_events[i].samples[j])
+                }
+                ctrl.latency_events[i].samples = move keep
+            }
+            ctrl.latency_events[i].samples.push(LatencySample { ts_sec, ms: dur_ms })
+            return
+        }
+    }
+    ctrl.latency_events.push(LatencyEvent {
+        name: name.clone(),
+        samples: [LatencySample { ts_sec, ms: dur_ms }],
+        latest_ms: dur_ms,
+        max_ms: dur_ms,
+    })
+}
+
+@cold
+priv fn exec_latency_cmd(
+    session: Session,
+    mut ctrl: ServerControl,
+    bytes: [u8],
+    spans: [Span],
+    reply_limit: u64,
+    mut out: std.bytes.Bytes,
+) {
+    let count = spans.len()
+    let out_start = out.len()
+    let sub = arg(bytes, spans, 1)
+    if eq_letters(sub, "latest") {
+        if count != 2 { return wrong_arity(mut out, "latency|latest") }
+        out.push_str("*${ctrl.latency_events.len()}\r\n")
+        for ev in ctrl.latency_events {
+            let ts = if ev.samples.is_empty() { 0 } else { ev.samples[ev.samples.len() - 1].ts_sec }
+            out.push_str("*4\r\n")
+            bulk(mut out, ev.name)
+            number(mut out, ts)
+            number(mut out, ev.latest_ms)
+            number(mut out, ev.max_ms)
+            if check_reply_limit(mut out, out_start, reply_limit) { return }
+        }
+    } else if eq_letters(sub, "history") {
+        if count != 3 { return wrong_arity(mut out, "latency|history") }
+        let target = arg(bytes, spans, 2)
+        for ev in ctrl.latency_events {
+            if eq_ascii_ci(target, ev.name) {
+                out.push_str("*${ev.samples.len()}\r\n")
+                for smp in ev.samples {
+                    out.push_str("*2\r\n")
+                    number(mut out, smp.ts_sec)
+                    number(mut out, smp.ms)
+                    if check_reply_limit(mut out, out_start, reply_limit) { return }
+                }
+                return
+            }
+        }
+        out.push_str("*0\r\n")
+    } else if eq_letters(sub, "reset") {
+        if count == 2 {
+            let n = ctrl.latency_events.len().to_i64()
+            ctrl.latency_events.clear()
+            number(mut out, n)
+        } else {
+            let removed: i64 = 0
+            for i in 2..count {
+                let target = arg(bytes, spans, i)
+                let keep: Vec<LatencyEvent> = []
+                for ev in ctrl.latency_events {
+                    if eq_ascii_ci(target, ev.name) {
+                        removed += 1
+                    } else {
+                        keep.push(LatencyEvent {
+                            name: ev.name.clone(),
+                            samples: ev.samples.clone(),
+                            latest_ms: ev.latest_ms,
+                            max_ms: ev.max_ms,
+                        })
+                    }
+                }
+                ctrl.latency_events = move keep
+            }
+            number(mut out, removed)
+        }
+    } else if eq_letters(sub, "doctor") {
+        if count != 2 { return wrong_arity(mut out, "latency|doctor") }
+        let msg = if ctrl.latency_events.is_empty() {
+            "Dave, I have observed no latency spikes in this x2b instance.\n"
+        } else {
+            let m = ""
+            for ev in ctrl.latency_events {
+                m.push("Event ${ev.name}: latest ${ev.latest_ms}ms, max ${ev.max_ms}ms.\n")
+                if m.len() > reply_limit {
+                    out.push_str("-ERR reply exceeds limit\r\n"); return
+                }
+            }
+            m
+        }
+        bulk(mut out, msg)
+        let _ = check_reply_limit(mut out, out_start, reply_limit)
+    } else if eq_letters(sub, "histogram") {
+        let all_cmds = all_supported_cmds()
+        let selected: Vec<Cmd> = []
+        if count == 2 {
+            for c in all_cmds {
+                if ctrl.cmd_stats.calls[cmd_stat_index(c)] > 0 { selected.push(c) }
+            }
+        } else {
+            for i in 2..count {
+                let c = classify(arg(bytes, spans, i))
+                if !(c is .Unknown) {
+                    if ctrl.cmd_stats.calls[cmd_stat_index(c)] > 0 { selected.push(c) }
+                }
+            }
+        }
+        write_map_header(mut out, selected.len(), session.proto)
+        for c in selected {
+            let cidx = cmd_stat_index(c)
+            let base = cidx * LAT_HIST_BUCKETS
+            bulk(mut out, cmd_name(c))
+            let nz: u64 = 0
+            for bi in 0..LAT_HIST_BUCKETS {
+                if ctrl.cmd_stats.hist[base + bi] > 0 { nz += 1 }
+            }
+            write_map_header(mut out, 2, session.proto)
+            bulk(mut out, "calls")
+            number(mut out, ctrl.cmd_stats.calls[cidx].to_i64())
+            bulk(mut out, "histogram_usec")
+            write_map_header(mut out, nz, session.proto)
+            let bound: u64 = 1
+            for bi in 0..LAT_HIST_BUCKETS {
+                let hv = ctrl.cmd_stats.hist[base + bi]
+                if hv > 0 {
+                    let bkey = if bi + 1 == LAT_HIST_BUCKETS { ">${bound >> 1}" } else { "$bound" }
+                    bulk(mut out, bkey)
+                    number(mut out, hv.to_i64())
+                }
+                bound = bound << 1
+            }
+            if check_reply_limit(mut out, out_start, reply_limit) { return }
+        }
+    } else {
+        out.push_str("-ERR unknown subcommand. Try LATENCY HELP.\r\n")
+    }
+}
+
+@inline
+priv fn lat_hist_bucket(dur_us: u64) -> u64 {
+    if dur_us <= 1 { return 0 }
+    let b = 64 - std.u64.leading_zeros(dur_us - 1)
+    if b >= LAT_HIST_BUCKETS { LAT_HIST_BUCKETS - 1 } else { b }
+}
+
+@inline
+priv fn cmd_stats_record_timing(mut ctrl: ServerControl, cmd: Cmd, dur_us: u64) {
+    let idx = cmd_stat_index(cmd)
+    ctrl.cmd_stats.usec[idx] += dur_us
+    let bi = lat_hist_bucket(dur_us)
+    ctrl.cmd_stats.hist[idx * LAT_HIST_BUCKETS + bi] += 1
+}
+
+@inline
+priv fn cmd_stats_record_batch(mut ctrl: ServerControl, cmd: Cmd, count: u64, total_us: u64) {
+    if count == 0 { return }
+    let idx = cmd_stat_index(cmd)
+    ctrl.cmd_stats.usec[idx] += total_us
+    let bi = lat_hist_bucket(total_us / count)
+    ctrl.cmd_stats.hist[idx * LAT_HIST_BUCKETS + bi] += count
+}
+
+@inline(always)
+priv fn cmd_stat_index(cmd: Cmd) -> u64 {
+    match cmd {
+        .Get => 6,
+        .Set => 5,
+        .Incr => 34,
+        .Decr => 35,
+        .Ping => 0,
+        .Del => 31,
+        .Exists => 33,
+        .Ttl => 7,
+        .Hget => 68,
+        .Hset => 66,
+        .Lpush => 80,
+        .Rpush => 81,
+        .Lpop => 82,
+        .Rpop => 83,
+        .Sadd => 91,
+        .Zadd => 103,
+        .Mget => 29,
+        _ => cmd_stat_index_cold(cmd),
+    }
+}
+
+@cold
+priv fn cmd_stat_index_cold(cmd: Cmd) -> u64 {
+    match cmd {
+        .Ping => 0, .Echo => 1, .Select => 2, .Hello => 3, .Client => 4, .Set => 5,
+        .Get => 6, .Ttl => 7, .Pttl => 8, .Expire => 9, .Pexpire => 10, .ExpireAt => 11,
+        .PexpireAt => 12, .ExpireTime => 13, .PexpireTime => 14, .Persist => 15, .GetDel => 16, .GetEx => 17,
+        .GetSet => 18, .SetEx => 19, .PsetEx => 20, .Lcs => 21, .MsetEx => 22, .DelEx => 23,
+        .Strlen => 24, .Append => 25, .SetNx => 26, .MsetNx => 27, .Scan => 28, .Mget => 29,
+        .Mset => 30, .Del => 31, .Unlink => 32, .Exists => 33, .Incr => 34, .Decr => 35,
+        .IncrBy => 36, .DecrBy => 37, .Dbsize => 38, .Flushdb => 39, .FlushAll => 40, .SwapDb => 41,
+        .Move => 42, .Sort => 43, .SortRo => 44, .Info => 45, .Command => 46, .Config => 47,
+        .Slowlog => 48, .Monitor => 49, .Bgrewriteaof => 50, .Quit => 51, .Shutdown => 52, .Time => 53,
+        .Type => 54, .Keys => 55, .Rename => 56, .RenameNx => 57, .IncrByFloat => 58, .GetRange => 59,
+        .SetRange => 60, .Multi => 61, .Exec => 62, .Discard => 63, .Watch => 64, .Unwatch => 65,
+        .Hset => 66, .Hmset => 67, .Hget => 68, .Hdel => 69, .Hexists => 70, .Hlen => 71,
+        .HgetAll => 72, .Hmget => 73, .Hkeys => 74, .Hvals => 75, .HincrBy => 76, .HincrByFloat => 77,
+        .HsetNx => 78, .Hscan => 79, .Lpush => 80, .Rpush => 81, .Lpop => 82, .Rpop => 83,
+        .Llen => 84, .Lrange => 85, .Lindex => 86, .Lset => 87, .Ltrim => 88, .Lmove => 89,
+        .Lrem => 90, .Sadd => 91, .Srem => 92, .Sismember => 93, .Smismember => 94, .Scard => 95,
+        .Smembers => 96, .Spop => 97, .Srandmember => 98, .Sunion => 99, .Sinter => 100, .Sdiff => 101,
+        .Sscan => 102, .Zadd => 103, .Zrem => 104, .Zscore => 105, .Zcard => 106, .Zcount => 107,
+        .Zrank => 108, .Zrevrank => 109, .Zrange => 110, .Zrevrange => 111, .ZrangeByScore => 112, .ZincrBy => 113,
+        .ZpopMin => 114, .ZpopMax => 115, .Zscan => 116, .GetBit => 117, .SetBit => 118, .BitCount => 119,
+        .BitPos => 120, .BitOp => 121, .BitField => 122, .BitFieldRo => 123, .Subscribe => 124, .Unsubscribe => 125,
+        .Psubscribe => 126, .Punsubscribe => 127, .Ssubscribe => 128, .Sunsubscribe => 129, .Spublish => 130, .Publish => 131,
+        .Pubsub => 132, .Auth => 133, .Reset => 134, .Object => 135, .Memory => 136, .Copy => 137,
+        .RandomKey => 138, .Touch => 139, .Hstrlen => 140, .HrandField => 141, .HgetDel => 142, .HgetEx => 143,
+        .HsetEx => 144, .Hexpire => 145, .Hpexpire => 146, .HexpireAt => 147, .HpexpireAt => 148, .Httl => 149,
+        .Hpttl => 150, .HexpireTime => 151, .HpexpireTime => 152, .Hpersist => 153, .LpushX => 154, .RpushX => 155,
+        .Linsert => 156, .Lpos => 157, .Lmpop => 158, .BlPop => 159, .BrPop => 160, .BlMove => 161,
+        .Blmpop => 162, .Smove => 163, .SinterCard => 164, .SunionStore => 165, .SinterStore => 166, .SdiffStore => 167,
+        .Zmscore => 168, .ZrandMember => 169, .ZremRangeByRank => 170, .ZremRangeByScore => 171, .ZlexCount => 172, .ZrangeByLex => 173,
+        .ZrevRangeByLex => 174, .ZremRangeByLex => 175, .Zmpop => 176, .BzPopMin => 177, .BzPopMax => 178, .Bzmpop => 179,
+        .Zunion => 180, .Zinter => 181, .Zdiff => 182, .ZinterCard => 183, .ZunionStore => 184, .ZinterStore => 185,
+        .ZdiffStore => 186, .ZrangeStore => 187, .Pfadd => 188, .Pfcount => 189, .Pfmerge => 190, .Geoadd => 191,
+        .Geopos => 192, .Geodist => 193, .Geohash => 194, .Geosearch => 195, .GeosearchStore => 196, .GeoRadius => 197,
+        .GeoRadiusRo => 198, .GeoRadiusByMember => 199, .GeoRadiusByMemberRo => 200, .Xadd => 201, .Xlen => 202, .Xrange => 203,
+        .XrevRange => 204, .Xread => 205, .Xtrim => 206, .Xdel => 207, .Xinfo => 208, .Xgroup => 209,
+        .XreadGroup => 210, .Xack => 211, .Xpending => 212, .Xclaim => 213, .XautoClaim => 214, .XsetId => 215,
+        .Vadd => 216, .Vsim => 217, .Vrem => 218, .Vcard => 219, .Vdim => 220, .Vemb => 221,
+        .Vinfo => 222, .Vlinks => 223, .VrandMember => 224, .VgetAttr => 225, .VsetAttr => 226, .VisMember => 227,
+        .Acl => 228, .Dump => 229, .Restore => 230, .Save => 231, .Backup => 232, .Replconf => 233,
+        .Psync => 234, .Sync => 235, .ReplicaOf => 236, .Role => 237, .Wait => 238, .WaitAof => 239,
+        .Failover => 240, .Migrate => 241, .BgSave => 242, .LastSave => 243, .Eval => 244, .EvalSha => 245,
+        .EvalRo => 246, .EvalShaRo => 247, .Script => 248, .Function => 249, .Fcall => 250, .FcallRo => 251,
+        .ArSet => 252, .ArGet => 253, .ArMset => 254, .ArMget => 255, .ArLen => 256, .ArCount => 257,
+        .ArDel => 258, .ArDelRange => 259, .ArGetRange => 260, .ArInsert => 261, .ArLastItems => 262, .ArScan => 263,
+        .ArSeek => 264, .ArNext => 265, .ArRing => 266, .ArGrep => 267, .ArInfo => 268, .ArOp => 269,
+        .SaddEx => 270, .Sexpire => 271, .Spexpire => 272, .SexpireAt => 273, .SpexpireAt => 274, .Sttl => 275,
+        .Spttl => 276, .SexpireTime => 277, .SpexpireTime => 278, .Spersist => 279, .Increx => 280, .LmoveM => 281,
+        .Zmove => 282, .ZmoveMember => 283, .Bzmove => 284, .Latency => 285, .Himport => 286, .SunionCard => 287,
+        .PfDebug => 288, .PfSelftest => 289, .Xdelex => 290, .Xackdel => 291, .Hotkeys => 292, .Debug => 293,
+        .Module => 294, .Cluster => 295, .Asking => 296, .ReadOnly => 297, .ReadWrite => 298, .RestoreAsking => 299,
+        .Unknown => 300,
+    }
+}
+
+priv fn hist_percentile(hist: [u64; 4992], base: u64, total: u64, pct: u64) -> u64 {
+    if total == 0 { return 0 }
+    let target = (total * pct + 99) / 100
+    let acc: u64 = 0
+    let bound: u64 = 1
+    for bi in 0..LAT_HIST_BUCKETS {
+        acc += hist[base + bi]
+        if acc >= target { return bound }
+        bound = bound << 1
+    }
+    bound >> 1
+}
+
+@cold
+priv fn format_info_commandstats(ctrl: ServerControl, mut info: std.bytes.Bytes) {
+    info.push_str("# Commandstats\r\n")
+    for c in all_supported_cmds() {
+        let idx = cmd_stat_index(c)
+        let calls = ctrl.cmd_stats.calls[idx]
+        let rejected = ctrl.cmd_stats.rejected[idx]
+        if calls == 0 && rejected == 0 { continue }
+        let usec = ctrl.cmd_stats.usec[idx]
+        let failed = ctrl.cmd_stats.failed[idx]
+        let avg = if calls > 0 { usec / calls } else { 0 }
+        info.push_str("cmdstat_${cmd_name(c)}:calls=$calls,usec=$usec,usec_per_call=$avg,rejected_calls=$rejected,failed_calls=$failed\r\n")
+    }
+}
+
+@cold
+priv fn format_info_latencystats(ctrl: ServerControl, mut info: std.bytes.Bytes) {
+    info.push_str("# Latencystats\r\n")
+    for c in all_supported_cmds() {
+        let base = cmd_stat_index(c) * LAT_HIST_BUCKETS
+        let samples: u64 = 0
+        for bi in 0..LAT_HIST_BUCKETS { samples += ctrl.cmd_stats.hist[base + bi] }
+        if samples == 0 { continue }
+        let p50 = hist_percentile(ctrl.cmd_stats.hist, base, samples, 50)
+        let p99 = hist_percentile(ctrl.cmd_stats.hist, base, samples, 99)
+        let p999 = hist_percentile(ctrl.cmd_stats.hist, base, samples, 999)
+        info.push_str("latency_percentiles_usec_${cmd_name(c)}:p50=$p50,p99=$p99,p99.9=$p999\r\n")
+    }
+}
+
+@cold
+priv fn exec_memory_cmd(
+    mut store: Store,
+    session: Session,
+    mut ctrl: ServerControl,
+    bytes: [u8],
+    spans: [Span],
+    now_ms: i64,
+    mut out: std.bytes.Bytes,
+) {
+    let count = spans.len()
+    if count < 2 { return wrong_arity(mut out, "memory") }
+    let sub = arg(bytes, spans, 1)
+    if eq_letters(sub, "usage") {
+        if count != 3 { return wrong_arity(mut out, "memory|usage") }
+        if lookup_no_touch(mut store, arg(bytes, spans, 2), now_ms) is .Some(idx) {
+            number(mut out, entry_bytes_in_store(store, idx).to_i64())
+        } else {
+            write_null(mut out, session.proto)
+        }
+    } else if eq_letters(sub, "stats") {
+        if count != 2 { return wrong_arity(mut out, "memory|stats") }
+        let total_used = total_used_bytes(store, ctrl.extra_dbs)
+        let total_alloc = store_allocated_bytes(store)
+        let total_keys = live_key_count(store, now_ms)
+        for i in 0..ctrl.extra_dbs.len() {
+            total_alloc += store_allocated_bytes(ctrl.extra_dbs[i])
+            total_keys += live_key_count(ctrl.extra_dbs[i], now_ms)
+        }
+        let frag = if total_used > 0 { total_alloc.to_f64() / total_used.to_f64() } else { 1.0 }
+        let avg_per_key = if total_keys > 0 { total_used / total_keys } else { 0 }
+        write_map_header(mut out, 8, session.proto)
+        bulk(mut out, "peak.allocated"); number(mut out, total_alloc.to_i64())
+        bulk(mut out, "total.allocated"); number(mut out, total_used.to_i64())
+        bulk(mut out, "pool.allocated"); number(mut out, total_alloc.to_i64())
+        bulk(mut out, "keys.count"); number(mut out, total_keys.to_i64())
+        bulk(mut out, "keys.bytes-per-key"); number(mut out, avg_per_key.to_i64())
+        bulk(mut out, "fragmentation"); write_resp3_double(mut out, format_zscore(frag), session.proto)
+        bulk(mut out, "clients.count"); number(mut out, ctrl.clients_meta.len().to_i64())
+        bulk(mut out, "maxmemory"); number(mut out, store.max_memory.to_i64())
+    } else if eq_letters(sub, "doctor") {
+        if count != 2 { return wrong_arity(mut out, "memory|doctor") }
+        let total_used = total_used_bytes(store, ctrl.extra_dbs)
+        let total_alloc = store_allocated_bytes(store)
+        for i in 0..ctrl.extra_dbs.len() {
+            total_alloc += store_allocated_bytes(ctrl.extra_dbs[i])
+        }
+        let report = if total_used == 0 || total_alloc <= total_used * 2 + 524288 {
+            "Sam, I have no memory problems\n"
+        } else {
+            "High fragmentation detected (allocated $total_alloc bytes for $total_used logical bytes). Run MEMORY PURGE to compact sparse chunks.\n"
+        }
+        bulk(mut out, report)
+    } else if eq_letters(sub, "purge") {
+        if count != 2 { return wrong_arity(mut out, "memory|purge") }
+        let _ = store_compact_memory(mut store)
+        for i in 0..ctrl.extra_dbs.len() {
+            let _ = store_compact_memory(mut ctrl.extra_dbs[i])
+        }
+        out.push_str("+OK\r\n")
+    } else if short_label(sub) is .Some(raw_sub) {
+        out.push_str("-ERR unknown subcommand '$raw_sub'. Try MEMORY HELP.\r\n")
+    } else {
+        out.push_str("-ERR unknown subcommand. Try MEMORY HELP.\r\n")
+    }
+}
+
+@cold
+priv fn exec_module_cmd(bytes: [u8], spans: [Span], mut out: std.bytes.Bytes) {
+    if spans.len() != 2 { return wrong_arity(mut out, "module") }
+    let sub = arg(bytes, spans, 1)
+    if eq_letters(sub, "list") {
+        out.push_str("*1\r\n*8\r\n")
+        bulk(mut out, "name"); bulk(mut out, "vectorset")
+        bulk(mut out, "ver"); number(mut out, 1)
+        bulk(mut out, "path"); bulk(mut out, "builtin")
+        bulk(mut out, "args"); out.push_str("*0\r\n")
+    } else {
+        out.push_str("-ERR unknown subcommand. Try MODULE HELP.\r\n")
+    }
+}
+
+@cold
+priv fn exec_debug_cmd(
+    mut store: Store,
+    session: Session,
+    mut aof: Aof,
+    mut ctrl: ServerControl,
+    bytes: [u8],
+    spans: [Span],
+    now_ms: i64,
+    wall_offset_ms: i64,
+    mut out: std.bytes.Bytes,
+) fails { SyntaxError, InvalidInteger, OutOfMemory } {
+    let count = spans.len()
+    if count < 2 { return wrong_arity(mut out, "debug") }
+    let sub = arg(bytes, spans, 1)
+    if eq_letters(sub, "sleep") {
+        if count != 3 { return wrong_arity(mut out, "debug|sleep") }
+        let secs = try { parse_redis_f64(arg(bytes, spans, 2))? } catch { InvalidFloat {} => {
+            out.push_str("-ERR invalid sleep duration\r\n"); return
+        } }
+        if !std.f64.is_finite(secs) || secs < 0.0 || secs > 60.0 {
+            out.push_str("-ERR sleep duration must be between 0 and 60 seconds\r\n"); return
+        }
+        let _ = session
+        out.push_str("+OK\r\n")
+    } else if eq_letters(sub, "populate") {
+        if count < 3 || count > 5 { return wrong_arity(mut out, "debug|populate") }
+        let n_i = integer(arg(bytes, spans, 2))?
+        if n_i < 0 || n_i > 100000 {
+            out.push_str("-ERR count out of range\r\n"); return
+        }
+        let prefix: [u8] = if count >= 4 { arg(bytes, spans, 3) } else { "key" }
+        let sz_i: i64 = if count >= 5 { integer(arg(bytes, spans, 4))? } else { 16 }
+        if sz_i < 0 || sz_i > 65536 {
+            out.push_str("-ERR value size out of range\r\n"); return
+        }
+        let val_buf: Vec<u8> = Vec.filled(sz_i.to_u64(), 'x')
+        let n = n_i.to_u64()
+        let wrap_tx = !aof.in_tx && aof_enabled(aof) && n > 0
+        if wrap_tx { aof_tx_begin(mut aof) }
+        defer if wrap_tx { aof_tx_commit(mut aof) }
+        for i in 0..n {
+            let kbuf = std.bytes.Bytes.new()
+            kbuf.push_bytes(prefix)
+            kbuf.push_str(":$i")
+            if store.max_memory > 0 {
+                let delta = ENTRY_OVERHEAD + kbuf.len() + val_buf.len()
+                ensure_memory(mut store, mut aof, delta, now_ms, false, kbuf)?
+            }
+            set(mut store, kbuf, val_buf, NO_EXPIRY, now_ms)
+            aof_put(mut aof, kbuf, val_buf, NO_EXPIRY)
+            let _ = wall_offset_ms
+        }
+        out.push_str("+OK\r\n")
+    } else if eq_letters(sub, "object") {
+        if count != 3 { return wrong_arity(mut out, "debug|object") }
+        let .Some(idx) = lookup_no_touch(mut store, arg(bytes, spans, 2), now_ms) else {
+            out.push_str("-ERR no such key\r\n"); return
+        }
+        let e = store.entries[idx]
+        let sz = entry_bytes_in_store(store, idx)
+        let enc = match e.meta.kind() {
+            .StrInt => "int",
+            .StrBytes => "raw",
+            .HashPacked | .ListPacked => "listpack",
+            .Hash => "hashtable",
+            .List => "quicklist",
+            .Set => if store.sets[e.val_word].is_intset { "intset" } else { "hashtable" },
+            .ZSet => "skiplist",
+            .Stream => "stream",
+            .VectorSet => "vectorset",
+            .Array => "array",
+            .Hll => "raw",
+        }
+        let info = "Value at:0 refcount:1 encoding:$enc serializedlength:$sz lru:${e.meta.access()}\r\n"
+        out.push_byte('+')
+        out.push_str(info)
+    } else if eq_ascii_ci(sub, "set-active-expire") {
+        if count != 3 { return wrong_arity(mut out, "debug|set-active-expire") }
+        let v = integer(arg(bytes, spans, 2))?
+        ctrl.active_expire_enabled = v != 0
+        out.push_str("+OK\r\n")
+    } else if eq_letters(sub, "error") {
+        if count != 3 { return wrong_arity(mut out, "debug|error") }
+        let msg = arg(bytes, spans, 2)
+        out.push_byte('-')
+        for b in msg {
+            if b != '\r' && b != '\n' { out.push_byte(b) }
+        }
+        out.push_str("\r\n")
+    } else if eq_letters(sub, "reload") {
+        if count != 2 && count != 3 { return wrong_arity(mut out, "debug|reload") }
+        let nosave = count == 3 && eq_letters(arg(bytes, spans, 2), "nosave")
+        if count == 3 && !nosave { fail SyntaxError {} }
+        if !nosave { ctrl.rdb_save_pending = true }
+        out.push_str("+OK\r\n")
+    } else {
+        out.push_str("-ERR unknown DEBUG subcommand\r\n")
+    }
+}
+
+@cold
+priv fn append_info_keysizes(store: Store, now_ms: i64, mut info: std.bytes.Bytes) {
+    let c_str: u64 = 0
+    let c_hash: u64 = 0
+    let c_list: u64 = 0
+    let c_set: u64 = 0
+    let c_zset: u64 = 0
+    let c_stream: u64 = 0
+    let c_vset: u64 = 0
+    let c_array: u64 = 0
+    let b_small: u64 = 0
+    let b_med: u64 = 0
+    let b_large: u64 = 0
+    for i in 0..store_len(store) {
+        if entry_is_expired(store, i, now_ms) { continue }
+        if store.expiring_hashes > 0 && hash_all_fields_expired(store, i, now_ms) { continue }
+        if store.expiring_sets > 0 && set_all_members_expired(store, i, now_ms) { continue }
+        match entry_kind(store, i) {
+            .StrBytes | .StrInt | .Hll => { c_str += 1 },
+            .Hash | .HashPacked => { c_hash += 1 },
+            .List | .ListPacked => { c_list += 1 },
+            .Set => { c_set += 1 },
+            .ZSet => { c_zset += 1 },
+            .Stream => { c_stream += 1 },
+            .VectorSet => { c_vset += 1 },
+            .Array => { c_array += 1 },
+        }
+        let sz = entry_bytes_in_store(store, i)
+        if sz <= 256 { b_small += 1 }
+        else if sz <= 4096 { b_med += 1 }
+        else { b_large += 1 }
+    }
+    info.push_str("# Keysizes\r\nstrings:$c_str\r\nhashes:$c_hash\r\nlists:$c_list\r\nsets:$c_set\r\nzsets:$c_zset\r\nstreams:$c_stream\r\nvectorsets:$c_vset\r\narrays:$c_array\r\nbucket_le_256:$b_small\r\nbucket_le_4096:$b_med\r\nbucket_gt_4096:$b_large\r\n")
+}

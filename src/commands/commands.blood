@@ -1,0 +1,589 @@
+namespace x2b
+
+// Command execution fast path and hot opcode dispatch.
+
+// Multi-DB invariant: EXEC, DISCARD, UNWATCH, RESET, INFO, and FLUSHALL keep store == DB 0
+// so they can inspect or clean all DBs directly. Other commands swap extra_dbs[db - 1] in.
+fn execute(
+    mut store: Store,
+    mut session: Session,
+    mut aof: Aof,
+    mut pubsub: PubSub,
+    bytes: [u8],
+    spans: [Span],
+    now_ms: i64,
+    wall_offset_ms: i64,
+    stats: ServerStats,
+    mut ctrl: ServerControl,
+    mut out: std.bytes.Bytes,
+) {
+    let cmd = classify(arg(bytes, spans, 0))
+    execute_classified(mut store, mut session, mut aof, mut pubsub, cmd, bytes, spans, now_ms, wall_offset_ms, stats, mut ctrl, mut out)
+}
+
+fn execute_classified(
+    mut store: Store,
+    mut session: Session,
+    mut aof: Aof,
+    mut pubsub: PubSub,
+    cmd: Cmd,
+    bytes: [u8],
+    spans: [Span],
+    now_ms: i64,
+    wall_offset_ms: i64,
+    stats: ServerStats,
+    mut ctrl: ServerControl,
+    mut out: std.bytes.Bytes,
+) {
+    if session.plain && session.db == 0u8 && aof.current_db == 0u8 && !session.from_master && !session.no_touch && session.reply_mode is .On && session.caching_next is .Default && !ctrl.cluster.enabled && !ctrl.acl.enforce && !ctrl.repl.is_replica && !ctrl.repl.backlog.active && !ctrl.repl.has_replicas && !(ctrl.protected_mode && ctrl.has_non_loopback_bind && ctrl.requirepass.is_empty()) && !aof.aof_write_err && !store.scan_active && pubsub.monitors.is_empty() && pubsub.tracking_active == 0 && ctrl.notify_flags == 0u32 && ctrl.blocked.waiters.is_empty() && !ctrl.hotkeys.active && !(cmd is .Function) && (store.max_memory == 0 || ctrl.extra_dbs.is_empty()) {
+        let out_start = out.len()
+        let wseq_before = store.write_seq
+        let key_h32: u64 = 0
+        let has_key_h32 = false
+        try {
+            command(mut store, mut session, mut aof, mut pubsub, cmd, bytes, spans, now_ms, wall_offset_ms, stats, mut ctrl, mut key_h32, mut has_key_h32, mut out)?
+        } catch {
+            SyntaxError {} => out.push_str("-ERR syntax error\r\n"),
+            InvalidExpiry {} => out.push_str("-ERR invalid expire time in '${cmd_name(cmd)}' command\r\n"),
+            InvalidInteger {} => out.push_str("-ERR value is not an integer or out of range\r\n"),
+            OutOfMemory {} => out.push_str("-OOM command not allowed when used memory > 'maxmemory'\r\n"),
+            WrongType {} => out.push_str("-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"),
+            std.Overflow {} => out.push_str("-ERR increment or decrement would overflow\r\n"),
+        }
+        if !(session.reply_mode is .On) {
+            match session.reply_mode {
+                .On => (),
+                .Off => out.truncate(out_start),
+                .Skip => {
+                    out.truncate(out_start)
+                    session.reply_mode = .SkipNext
+                },
+                .SkipNext => {
+                    out.truncate(out_start)
+                    session.reply_mode = .On
+                },
+            }
+        }
+        let ok_reply = out.len() == out_start || out.view_of()[out_start] != '-'
+        let cidx = cmd_stat_index(cmd)
+        ctrl.cmd_stats.calls[cidx] += 1
+        if !ok_reply { ctrl.cmd_stats.failed[cidx] += 1 }
+        if store.write_seq != wseq_before {
+            if !(cmd is .Exec || cmd is .Eval || cmd is .EvalSha || cmd is .Fcall) { ctrl.dirty_changes += 1 }
+        }
+        return
+    }
+    execute_slow(mut store, mut session, mut aof, mut pubsub, cmd, bytes, spans, now_ms, wall_offset_ms, stats, mut ctrl, mut out)
+}
+
+@cold
+priv fn execute_slow(
+    mut store: Store,
+    mut session: Session,
+    mut aof: Aof,
+    mut pubsub: PubSub,
+    cmd: Cmd,
+    bytes: [u8],
+    spans: [Span],
+    now_ms: i64,
+    wall_offset_ms: i64,
+    stats: ServerStats,
+    mut ctrl: ServerControl,
+    mut out: std.bytes.Bytes,
+) {
+    if ctrl.protected_mode && ctrl.has_non_loopback_bind && ctrl.requirepass.is_empty() && !ctrl.acl.enforce {
+        let pm_ok = cmd is .Auth || cmd is .Hello || cmd is .Quit || cmd is .Config || cmd is .Reset
+        if !pm_ok {
+            ctrl.cmd_stats.rejected[cmd_stat_index(cmd)] += 1
+            out.push_str("-DENIED x2b is running in protected mode because no password is set.\r\n")
+            return
+        }
+    }
+    if !session.plain {
+        if ctrl.cluster.enabled && session.in_multi && !(cmd is .Exec || cmd is .Discard || cmd is .Quit || cmd is .Reset || cmd is .Asking) {
+            match cluster_route_command(mut store, mut session, ctrl.cluster, cmd, bytes, spans, now_ms) {
+                .Ok => (),
+                .Err { reply } => {
+                    session.multi_dirty = true
+                    ctrl.cmd_stats.rejected[cmd_stat_index(cmd)] += 1
+                    out.push_str(reply)
+                    return
+                },
+            }
+        }
+        if !execute_non_plain(mut session, cmd, bytes, spans, ctrl.limits, mut out) {
+            return
+        }
+    }
+    if !session.from_master && ctrl.repl.is_replica && ctrl.repl.replica_read_only && cmd_is_write(cmd) && !(cmd is .ReplicaOf) {
+        ctrl.cmd_stats.rejected[cmd_stat_index(cmd)] += 1
+        out.push_str("-READONLY You can't write against a read only replica.\r\n")
+        return
+    }
+    if !session.from_master && ctrl.acl.enforce && !(cmd is .Auth || cmd is .Hello || cmd is .Quit || cmd is .Reset || cmd is .Unknown) {
+        let acl_rc = acl_check_access(ctrl.acl, session.user, cmd, bytes, spans)
+        if acl_rc == 1 {
+            ctrl.cmd_stats.rejected[cmd_stat_index(cmd)] += 1
+            let uname: [u8] = if session.user.is_empty() { "default" } else { session.user }
+            acl_log_record(mut ctrl.acl, "command", "toplevel", cmd_name(cmd), uname, stats.wall_us / 1000)
+            out.push_str("-NOPERM this user has no permissions to run the '${cmd_name(cmd)}' command\r\n")
+            return
+        } else if acl_rc == 2 {
+            ctrl.cmd_stats.rejected[cmd_stat_index(cmd)] += 1
+            let uname: [u8] = if session.user.is_empty() { "default" } else { session.user }
+            let kobj = if spans.len() >= 2 { short_label(arg(bytes, spans, 1)) ?? "" } else { "" }
+            acl_log_record(mut ctrl.acl, "key", "toplevel", kobj, uname, stats.wall_us / 1000)
+            out.push_str("-NOPERM this user has no permissions to access one of the keys used as arguments\r\n")
+            return
+        }
+    }
+    if aof.aof_write_err && cmd_is_write(cmd) {
+        ctrl.cmd_stats.rejected[cmd_stat_index(cmd)] += 1
+        out.push_str("-MISCONF AOF write failed, refusing writes until disk recovers\r\n")
+        return
+    }
+    if ctrl.cluster.enabled {
+        match cluster_route_command(mut store, mut session, ctrl.cluster, cmd, bytes, spans, now_ms) {
+            .Ok => (),
+            .Err { reply } => {
+                ctrl.cmd_stats.rejected[cmd_stat_index(cmd)] += 1
+                out.push_str(reply)
+                return
+            },
+        }
+    }
+    let out_start = out.len()
+    let cur_db = session.db
+    let skip_swap = cmd is .Exec || cmd is .Discard || cmd is .Unwatch || cmd is .Reset || cmd is .Info || cmd is .FlushAll
+    let swapped = cur_db > 0u8 && !skip_swap
+    if swapped {
+        ensure_extra_db(mut ctrl, store.sip_key, store.max_memory, store.eviction, cur_db)
+        let tmp = std.mem.replace(mut store, Store {})
+        store = std.mem.replace(mut ctrl.extra_dbs[(cur_db - 1u8).to_u64()], move tmp)
+    }
+    defer if swapped {
+        let tmp = std.mem.replace(mut store, Store {})
+        store = std.mem.replace(mut ctrl.extra_dbs[(cur_db - 1u8).to_u64()], move tmp)
+    }
+    if aof.current_db != cur_db && cmd_is_write(cmd) && !(cmd is .SwapDb || cmd is .Exec || cmd is .FlushAll) {
+        aof_select(mut aof, cur_db)
+    }
+    if store.scan_active && cmd_is_write(cmd) {
+        let key_idxs = cmd_get_key_indices(bytes, spans, cmd)
+        for ki in key_idxs {
+            if ki < spans.len() {
+                scan_cow_key(mut store, arg(bytes, spans, ki))
+            }
+        }
+    }
+    let prev_other_used = store.other_dbs_used
+    if store.max_memory > 0 && !ctrl.extra_dbs.is_empty() {
+        store.other_dbs_used = total_used_bytes(store, ctrl.extra_dbs) - store.used_bytes
+    }
+    defer { store.other_dbs_used = prev_other_used }
+    let prev_track = store.track_events
+    store.track_events = pubsub.tracking_active > 0 || (ctrl.notify_flags & (NOTIFY_K | NOTIFY_E)) != 0u32
+    defer { store.track_events = prev_track }
+    let prev_no_touch = store.no_touch
+    store.no_touch = session.no_touch
+    defer { store.no_touch = prev_no_touch }
+    let wseq_before = store.write_seq
+    let func_mut = cmd is .Function && spans.len() >= 2 && (eq_letters(arg(bytes, spans, 1), "load") || eq_letters(arg(bytes, spans, 1), "delete") || eq_letters(arg(bytes, spans, 1), "flush") || eq_letters(arg(bytes, spans, 1), "restore"))
+    let sip_key = store.sip_key
+    let key_h32: u64 = 0
+    let has_key_h32 = false
+    let saved_mm = store.max_memory
+    if session.from_master { store.max_memory = 0 }
+    defer if session.from_master { store.max_memory = saved_mm }
+    try {
+        command(mut store, mut session, mut aof, mut pubsub, cmd, bytes, spans, now_ms, wall_offset_ms, stats, mut ctrl, mut key_h32, mut has_key_h32, mut out)?
+    } catch {
+        SyntaxError {} => out.push_str("-ERR syntax error\r\n"),
+        InvalidExpiry {} => out.push_str("-ERR invalid expire time in '${cmd_name(cmd)}' command\r\n"),
+        InvalidInteger {} => out.push_str("-ERR value is not an integer or out of range\r\n"),
+        OutOfMemory {} => out.push_str("-OOM command not allowed when used memory > 'maxmemory'\r\n"),
+        WrongType {} => out.push_str("-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"),
+        std.Overflow {} => out.push_str("-ERR increment or decrement would overflow\r\n"),
+    }
+    if !pubsub.monitors.is_empty() && !(cmd is .Monitor) && !cmd_is_redacted(cmd, bytes, spans) {
+        emit_monitor_push(mut pubsub, session, bytes, spans, stats)
+    }
+    let ok_reply = out.len() == out_start || out.view_of()[out_start] != '-'
+    let cidx = cmd_stat_index(cmd)
+    ctrl.cmd_stats.calls[cidx] += 1
+    if !ok_reply { ctrl.cmd_stats.failed[cidx] += 1 }
+    if ctrl.hotkeys.active && spans.len() >= 2 && !(cmd is .Hotkeys) {
+        let net_b = (out.len() - out_start) + arg(bytes, spans, 0).len() + arg(bytes, spans, 1).len()
+        hotkeys_record(mut ctrl.hotkeys, arg(bytes, spans, 1), 0, net_b, now_ms, stats.wall_us)
+    }
+    match session.reply_mode {
+        .On => (),
+        .Off => out.truncate(out_start),
+        .Skip => {
+            out.truncate(out_start)
+            session.reply_mode = .SkipNext
+        },
+        .SkipNext => {
+            out.truncate(out_start)
+            session.reply_mode = .On
+        },
+    }
+    let did_write = store.write_seq != wseq_before || (ok_reply && func_mut)
+    if did_write {
+        if !(cmd is .Exec || cmd is .Eval || cmd is .EvalSha || cmd is .Fcall) { ctrl.dirty_changes += 1 }
+        if !session.from_master && (ctrl.repl.backlog.active || ctrl.repl.has_replicas) && !(cmd is .Exec || cmd is .ReplicaOf || cmd is .Wait || cmd is .WaitAof || cmd is .Failover) {
+            let prop_off = repl_propagate_write(mut ctrl.repl, cur_db, bytes, spans)
+            if prop_off > 0 { session.last_write_offset = prop_off }
+        }
+    }
+    if !store.evicted_or_expired_keys.is_empty() {
+        for ek in store.evicted_or_expired_keys {
+            if pubsub.tracking_active > 0 {
+                tracking_on_mutate(mut pubsub, ctrl, sip_key, session.id, ek)
+            }
+            if (ctrl.notify_flags & (NOTIFY_K | NOTIFY_E)) != 0u32 {
+                emit_keyspace_event(mut pubsub, cur_db, ctrl.notify_flags, NOTIFY_G, "del", ek)
+            }
+        }
+        store.evicted_or_expired_keys.clear()
+    }
+    if did_write && ctrl.notify_flags != 0u32 && (ctrl.notify_flags & (NOTIFY_K | NOTIFY_E)) != 0u32 {
+        let cat = cmd_notify_category(cmd)
+        if cat != 0u32 && spans.len() >= 2 {
+            if cmd is .Mset || cmd is .MsetNx {
+                let p: u64 = 1
+                while p + 1 < spans.len() {
+                    emit_keyspace_event(mut pubsub, cur_db, ctrl.notify_flags, cat, cmd_name(cmd), arg(bytes, spans, p))
+                    p += 2
+                }
+            } else if cmd is .Del || cmd is .Unlink {
+                for i in 1..spans.len() {
+                    emit_keyspace_event(mut pubsub, cur_db, ctrl.notify_flags, cat, cmd_name(cmd), arg(bytes, spans, i))
+                }
+            } else {
+                let key_arg: [u8] = if cmd is .MsetEx {
+                    if spans.len() >= 3 { arg(bytes, spans, 2) } else { "" }
+                } else if cmd is .BitOp {
+                    if spans.len() >= 3 { arg(bytes, spans, 2) } else { "" }
+                } else {
+                    arg(bytes, spans, 1)
+                }
+                emit_keyspace_event(mut pubsub, cur_db, ctrl.notify_flags, cat, cmd_name(cmd), key_arg)
+                if (cmd is .Rename || cmd is .RenameNx || cmd is .Copy || cmd is .Lmove || cmd is .LmoveM || cmd is .Smove || cmd is .Zmove || cmd is .ZmoveMember || cmd is .Bzmove) && spans.len() >= 3 {
+                    emit_keyspace_event(mut pubsub, cur_db, ctrl.notify_flags, cat, cmd_name(cmd), arg(bytes, spans, 2))
+                }
+            }
+        }
+    }
+    if ok_reply && did_write && !ctrl.blocked.waiters.is_empty() {
+        if session.in_exec || ctrl.in_lua {
+            let kis = cmd_get_key_indices(bytes, spans, cmd)
+            for ki in kis {
+                if ki < spans.len() {
+                    ctrl.deferred_wake_keys.push(arg(bytes, spans, ki).to_vec())
+                    ctrl.deferred_wake_dbs.push(cur_db)
+                }
+            }
+        } else {
+            block_wake_after_cmd(mut store, mut aof, mut pubsub, mut ctrl, cmd, cur_db, bytes, spans, now_ms)
+        }
+    }
+    if ok_reply && pubsub.tracking_active > 0 {
+        if cmd_is_flush(cmd) {
+            tracking_invalidate_all(mut pubsub, ctrl, session.id)
+        } else if did_write {
+            if cmd is .Mset || cmd is .MsetNx {
+                let p: u64 = 1
+                while p + 1 < spans.len() {
+                    tracking_on_mutate(mut pubsub, ctrl, sip_key, session.id, arg(bytes, spans, p))
+                    p += 2
+                }
+            } else if cmd is .MsetEx && spans.len() >= 4 {
+                let nk = try { integer(arg(bytes, spans, 1))? } catch { InvalidInteger {} => 0 }
+                if nk > 0 {
+                    for i in 0..nk.to_u64() {
+                        let ki = 2 + i * 2
+                        if ki < spans.len() {
+                            tracking_on_mutate(mut pubsub, ctrl, sip_key, session.id, arg(bytes, spans, ki))
+                        }
+                    }
+                }
+            } else if cmd is .Del || cmd is .Unlink {
+                for i in 1..spans.len() {
+                    tracking_on_mutate(mut pubsub, ctrl, sip_key, session.id, arg(bytes, spans, i))
+                }
+            } else if cmd is .BitOp && spans.len() >= 3 {
+                tracking_on_mutate(mut pubsub, ctrl, sip_key, session.id, arg(bytes, spans, 2))
+            } else if spans.len() >= 2 {
+                let k1 = arg(bytes, spans, 1)
+                let kh1 = if has_key_h32 { key_h32 } else { hash_key(sip_key, k1) }
+                tracking_on_mutate_with_hash(mut pubsub, ctrl, session.id, k1, kh1)
+                if (cmd is .Rename || cmd is .RenameNx || cmd is .Copy || cmd is .Lmove || cmd is .LmoveM || cmd is .Smove || cmd is .Zmove || cmd is .ZmoveMember || cmd is .Bzmove) && spans.len() >= 3 {
+                    tracking_on_mutate(mut pubsub, ctrl, sip_key, session.id, arg(bytes, spans, 2))
+                }
+            }
+        } else if cmd_is_read(cmd) && spans.len() >= 2 {
+            if cmd is .Mget {
+                for i in 1..spans.len() {
+                    tracking_record_read(mut pubsub, ctrl, sip_key, session, arg(bytes, spans, i))
+                }
+            } else {
+                let k1 = arg(bytes, spans, 1)
+                let kh1 = if has_key_h32 { key_h32 } else { hash_key(sip_key, k1) }
+                tracking_record_read_with_hash(mut pubsub, ctrl, session, k1, kh1)
+            }
+        }
+    }
+    if !(cmd is .Client) && !(session.caching_next is .Default) {
+        session.caching_next = .Default
+    }
+}
+
+@inline(always)
+priv fn command(
+    mut store: Store,
+    mut session: Session,
+    mut aof: Aof,
+    mut pubsub: PubSub,
+    cmd: Cmd,
+    bytes: [u8],
+    spans: [Span],
+    now_ms: i64,
+    wall_offset_ms: i64,
+    stats: ServerStats,
+    mut ctrl: ServerControl,
+    mut key_h32: u64,
+    mut has_key_h32: bool,
+    mut out: std.bytes.Bytes,
+) fails { SyntaxError, InvalidInteger, InvalidExpiry, OutOfMemory, WrongType, std.Overflow } {
+    let count = spans.len()
+    match cmd {
+        .Get => {
+            if count != 2 { return wrong_arity(mut out, "get") }
+            let key = arg(bytes, spans, 1)
+            let h32 = hash_key(store.sip_key, key)
+            key_h32 = h32
+            has_key_h32 = true
+            if lookup_slot_with_hash(mut store, key, now_ms, h32) is .Some(found) {
+                let i = found.entry
+                if !entry_is_string(store, i) { fail WrongType {} }
+                store.keyspace_hits += 1
+                write_bulk_value(store, i, mut out)
+            } else {
+                store.keyspace_misses += 1
+                write_null(mut out, session.proto)
+            }
+        },
+        .Mget => exec_mget(mut store, session, bytes, spans, now_ms, ctrl.limits.reply_limit, mut out),
+        .Set => {
+            if count == 3 {
+                let key = arg(bytes, spans, 1)
+                let value = arg(bytes, spans, 2)
+                let h32 = hash_key(store.sip_key, key)
+                key_h32 = h32
+                has_key_h32 = true
+                if store.max_memory > 0 {
+                    let existing: Option<u64> = match table_find_entry(store, key, h32) {
+                        .Some(found) => {
+                            if entry_is_expired(store, found.entry, now_ms) {
+                                remove_slot(mut store, found.entry, found.slot)
+                                maybe_shrink(mut store)
+                                .None
+                            } else {
+                                .Some(found.entry)
+                            }
+                        },
+                        .None => .None,
+                    }
+                    let delta = entry_growth_bytes(store, existing, key, value.len())
+                    ensure_memory(mut store, mut aof, delta, now_ms, existing is .Some(_), key)?
+                }
+                let prev_kind_opt: Option<ValueKind> = if (ctrl.notify_flags & (NOTIFY_NEW | NOTIFY_OVERWRITTEN | NOTIFY_TYPE_CHANGED)) != 0u32 {
+                    match table_find_entry(store, key, h32) {
+                        .Some(pf) => if entry_is_expired(store, pf.entry, now_ms) { .None } else { .Some(entry_kind(store, pf.entry)) },
+                        .None => .None,
+                    }
+                } else { .None }
+                set_with_hash(mut store, key, value, NO_EXPIRY, now_ms, h32)
+                if aof_enabled(aof) {
+                    aof_put(mut aof, key, value, NO_EXPIRY)
+                }
+                if (ctrl.notify_flags & (NOTIFY_K | NOTIFY_E)) != 0u32 && (ctrl.notify_flags & (NOTIFY_NEW | NOTIFY_OVERWRITTEN | NOTIFY_TYPE_CHANGED)) != 0u32 {
+                    match prev_kind_opt {
+                        .None => if (ctrl.notify_flags & NOTIFY_NEW) != 0u32 { emit_keyspace_event(mut pubsub, session.db, ctrl.notify_flags, NOTIFY_NEW, "new", key) },
+                        .Some(pk) => {
+                            if (ctrl.notify_flags & NOTIFY_OVERWRITTEN) != 0u32 { emit_keyspace_event(mut pubsub, session.db, ctrl.notify_flags, NOTIFY_OVERWRITTEN, "overwritten", key) }
+                            if !(pk is .StrInt || pk is .StrBytes) && (ctrl.notify_flags & NOTIFY_TYPE_CHANGED) != 0u32 { emit_keyspace_event(mut pubsub, session.db, ctrl.notify_flags, NOTIFY_TYPE_CHANGED, "type_changed", key) }
+                        },
+                    }
+                }
+                out.push_str("+OK\r\n")
+            } else {
+                set_with_options(mut store, mut session, mut aof, bytes, spans, now_ms, wall_offset_ms, mut out)?
+            }
+        },
+        .Incr | .Decr => {
+            if count != 2 { return wrong_arity(mut out, cmd_name(cmd)) }
+            let key = arg(bytes, spans, 1)
+            let h32 = hash_key(store.sip_key, key)
+            key_h32 = h32
+            has_key_h32 = true
+            if store.max_memory > 0 && lookup_slot_with_hash(mut store, key, now_ms, h32) is .None {
+                ensure_memory(mut store, mut aof, ENTRY_OVERHEAD + key.len(), now_ms, false, "")?
+            }
+            let delta: i64 = if cmd is .Decr { -1 } else { 1 }
+            let res = add_with_hash(mut store, key, delta, false, now_ms, h32)?
+            if aof_enabled(aof) {
+                aof_put_i64(mut aof, key, res.value, wall_expiry(res.expires_at_ms, wall_offset_ms))
+            }
+            number(mut out, res.value)
+        },
+        .Hget => {
+            if count != 3 { return wrong_arity(mut out, "hget") }
+            let key = arg(bytes, spans, 1)
+            let field = arg(bytes, spans, 2)
+            let h32 = hash_key(store.sip_key, key)
+            key_h32 = h32
+            has_key_h32 = true
+            let .Some(found) = lookup_slot_with_hash(mut store, key, now_ms, h32) else {
+                store.keyspace_misses += 1
+                write_null(mut out, session.proto)
+                return
+            }
+            let idx = found.entry
+            if !is_hash(entry_kind(store, idx)) { fail WrongType {} }
+            let .Some(idx2) = hash_live_field_check(mut store, idx, key, field, now_ms) else {
+                store.keyspace_misses += 1
+                write_null(mut out, session.proto)
+                return
+            }
+            store.keyspace_hits += 1
+            hash_write_field(store, idx2, field, session.proto, mut out)
+        },
+        .Hset => {
+            if count == 4 && store.max_memory == 0 {
+                let key = arg(bytes, spans, 1)
+                let h32 = hash_key(store.sip_key, key)
+                key_h32 = h32
+                has_key_h32 = true
+                if lookup_slot_with_hash(mut store, key, now_ms, h32) is .Some(found) {
+                    if !is_hash(entry_kind(store, found.entry)) { fail WrongType {} }
+                    let f = arg(bytes, spans, 2)
+                    let v = arg(bytes, spans, 3)
+                    let arena_add = f.len() + v.len()
+                    if !hash_can_fit_arena_at(store, .Some(found.entry), arena_add) { fail OutOfMemory {} }
+                    let added = hash_set_field_with_hash(mut store, key, h32, f, v, now_ms)?
+                    if aof_enabled(aof) { aof_hset(mut aof, key, f, v) }
+                    number(mut out, if added { 1 } else { 0 })
+                    return
+                }
+            }
+            cold_command(mut store, mut session, mut aof, mut pubsub, cmd, bytes, spans, now_ms, wall_offset_ms, stats, mut ctrl, mut out)?
+        },
+        .Lpush | .Rpush => {
+            if count == 3 && store.max_memory == 0 {
+                let key = arg(bytes, spans, 1)
+                let h32 = hash_key(store.sip_key, key)
+                key_h32 = h32
+                has_key_h32 = true
+                if lookup_slot_with_hash(mut store, key, now_ms, h32) is .Some(found) {
+                    if !is_list(entry_kind(store, found.entry)) { fail WrongType {} }
+                    let elem = arg(bytes, spans, 2)
+                    if !list_can_fit_arena_at(store, found.entry, elem.len()) { fail OutOfMemory {} }
+                    let front = cmd is .Lpush
+                    let nlen = list_push_existing(mut store, found.entry, key, elem, front, now_ms)?
+                    if aof_enabled(aof) {
+                        if front { aof_lpush(mut aof, key, elem) } else { aof_rpush(mut aof, key, elem) }
+                    }
+                    number(mut out, nlen.to_i64())
+                    return
+                }
+            }
+            cold_command(mut store, mut session, mut aof, mut pubsub, cmd, bytes, spans, now_ms, wall_offset_ms, stats, mut ctrl, mut out)?
+        },
+        .Lpop | .Rpop => {
+            if count == 2 {
+                let key = arg(bytes, spans, 1)
+                let h32 = hash_key(store.sip_key, key)
+                key_h32 = h32
+                has_key_h32 = true
+                let .Some(found) = lookup_slot_with_hash(mut store, key, now_ms, h32) else {
+                    write_null(mut out, session.proto)
+                    return
+                }
+                if !is_list(entry_kind(store, found.entry)) { fail WrongType {} }
+                let front = cmd is .Lpop
+                if list_pop_one_with_hash(mut store, key, h32, front, now_ms)? is .Some(elem) {
+                    if aof_enabled(aof) {
+                        if front { aof_lpop(mut aof, key, 1) } else { aof_rpop(mut aof, key, 1) }
+                    }
+                    bulk(mut out, elem)
+                } else {
+                    write_null(mut out, session.proto)
+                }
+            } else {
+                cold_command(mut store, mut session, mut aof, mut pubsub, cmd, bytes, spans, now_ms, wall_offset_ms, stats, mut ctrl, mut out)?
+            }
+        },
+        .Sadd => {
+            if count == 3 && store.max_memory == 0 {
+                let key = arg(bytes, spans, 1)
+                let h32 = hash_key(store.sip_key, key)
+                key_h32 = h32
+                has_key_h32 = true
+                if lookup_slot_with_hash(mut store, key, now_ms, h32) is .Some(found) {
+                    let e = store.entries[found.entry]
+                    if !(e.meta.kind() is .Set) { fail WrongType {} }
+                    let member = arg(bytes, spans, 2)
+                    let sid = e.val_word
+                    let s_live = if store.sets[sid].is_intset { store.sets[sid].int_len * 20 } else { store.sets[sid].live_bytes }
+                    if member.len() <= ARENA_MAX_BYTES && s_live <= ARENA_MAX_BYTES - member.len() {
+                        touch_entry(mut store, found.entry, now_ms)
+                        let old_cost = store.sets[sid].byte_cost
+                        let added = set_val_add(mut store.sets[sid], store.sip_key, member)?
+                        if added {
+                            adjust_used_bytes(mut store, old_cost, store.sets[sid].byte_cost)
+                            note_key_mutated(mut store, key)
+                            if aof_enabled(aof) { aof_sadd(mut aof, key, member) }
+                        }
+                        number(mut out, if added { 1 } else { 0 })
+                        return
+                    }
+                }
+            }
+            cold_command(mut store, mut session, mut aof, mut pubsub, cmd, bytes, spans, now_ms, wall_offset_ms, stats, mut ctrl, mut out)?
+        },
+        .Ping => {
+            if count == 1 {
+                out.push_str("+PONG\r\n")
+            } else {
+                cold_command(mut store, mut session, mut aof, mut pubsub, cmd, bytes, spans, now_ms, wall_offset_ms, stats, mut ctrl, mut out)?
+            }
+        },
+        .Ttl => {
+            if count != 2 { return wrong_arity(mut out, "ttl") }
+            number(mut out, ttl(mut store, arg(bytes, spans, 1), now_ms))
+        },
+        .Del | .Exists => {
+            if count == 2 {
+                let key = arg(bytes, spans, 1)
+                let h32 = hash_key(store.sip_key, key)
+                key_h32 = h32
+                has_key_h32 = true
+                let found: i64 = if lookup_slot_with_hash(mut store, key, now_ms, h32) is .Some(slot_info) {
+                    if cmd is .Del {
+                        remove_slot_and_shrink(mut store, slot_info.entry, slot_info.slot)
+                        aof_del(mut aof, key)
+                    }
+                    1
+                } else {
+                    0
+                }
+                number(mut out, found)
+            } else {
+                cold_command(mut store, mut session, mut aof, mut pubsub, cmd, bytes, spans, now_ms, wall_offset_ms, stats, mut ctrl, mut out)?
+            }
+        },
+        _ => cold_command(mut store, mut session, mut aof, mut pubsub, cmd, bytes, spans, now_ms, wall_offset_ms, stats, mut ctrl, mut out)?,
+    }
+}

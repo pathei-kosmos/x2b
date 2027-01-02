@@ -1,0 +1,669 @@
+namespace x2b
+
+// Lua 5.1 lexer and compiler state/emitter helpers.
+
+// Single-pass recursive-descent Lua 5.1 lexer, parser, and bytecode emitter.
+// Caps parse depth and local slot count to bound compiler stack and memory use.
+
+@derive(Copy)
+priv enum TokKind {
+    Eof,
+    Name,
+    Num,
+    Str,
+    And, Break, Do, Else, ElseIf, End, False, For, Function, If, In, Local, Nil, Not, Or, Repeat, Return, Then, True, Until, While,
+    Plus, Minus, Star, Slash, Percent, Caret, Hash,
+    EqEq, TildeEq, LtEq, GtEq, Lt, Gt, Eq,
+    LParen, RParen, LBrace, RBrace, LBracket, RBracket,
+    Semi, Colon, Comma, Dot, DotDot, Dots,
+}
+
+priv struct Tok {
+    kind: TokKind,
+    text: Vec<u8> = [],
+    num: f64 = 0.0,
+}
+
+priv struct Lexer {
+    src: Vec<u8>,
+    pos: u64 = 0,
+    line: u64 = 1,
+}
+
+priv fn is_ident_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+priv fn is_ident_char(c: u8) -> bool {
+    is_ident_start(c) || (c >= '0' && c <= '9')
+}
+
+priv fn lex_keyword(b: [u8]) -> Option<TokKind> {
+    if std.bytes.eq(b, "and") { .Some(.And) }
+    else if std.bytes.eq(b, "break") { .Some(.Break) }
+    else if std.bytes.eq(b, "do") { .Some(.Do) }
+    else if std.bytes.eq(b, "else") { .Some(.Else) }
+    else if std.bytes.eq(b, "elseif") { .Some(.ElseIf) }
+    else if std.bytes.eq(b, "end") { .Some(.End) }
+    else if std.bytes.eq(b, "false") { .Some(.False) }
+    else if std.bytes.eq(b, "for") { .Some(.For) }
+    else if std.bytes.eq(b, "function") { .Some(.Function) }
+    else if std.bytes.eq(b, "if") { .Some(.If) }
+    else if std.bytes.eq(b, "in") { .Some(.In) }
+    else if std.bytes.eq(b, "local") { .Some(.Local) }
+    else if std.bytes.eq(b, "nil") { .Some(.Nil) }
+    else if std.bytes.eq(b, "not") { .Some(.Not) }
+    else if std.bytes.eq(b, "or") { .Some(.Or) }
+    else if std.bytes.eq(b, "repeat") { .Some(.Repeat) }
+    else if std.bytes.eq(b, "return") { .Some(.Return) }
+    else if std.bytes.eq(b, "then") { .Some(.Then) }
+    else if std.bytes.eq(b, "true") { .Some(.True) }
+    else if std.bytes.eq(b, "until") { .Some(.Until) }
+    else if std.bytes.eq(b, "while") { .Some(.While) }
+    else { .None }
+}
+
+priv fn lex_long_bracket_eq(src: [u8], pos: u64) -> Option<u64> {
+    if pos >= src.len() || src[pos] != '[' { return .None }
+    let p = pos + 1
+    let eqs: u64 = 0
+    while p < src.len() && src[p] == '=' { eqs += 1; p += 1 }
+    if p < src.len() && src[p] == '[' { .Some(eqs) } else { .None }
+}
+
+priv fn lex_read_long_string(mut lex: Lexer, eqs: u64) -> Vec<u8> fails { LuaError } {
+    lex.pos += 2 + eqs
+    if lex.pos < lex.src.len() && lex.src[lex.pos] == '\n' {
+        lex.pos += 1
+        lex.line += 1
+    } else if lex.pos + 1 < lex.src.len() && lex.src[lex.pos] == '\r' && lex.src[lex.pos + 1] == '\n' {
+        lex.pos += 2
+        lex.line += 1
+    }
+    let out: Vec<u8> = []
+    while lex.pos < lex.src.len() {
+        let c = lex.src[lex.pos]
+        if c == ']' {
+            let p = lex.pos + 1
+            let matched: u64 = 0
+            while matched < eqs && p < lex.src.len() && lex.src[p] == '=' { matched += 1; p += 1 }
+            if matched == eqs && p < lex.src.len() && lex.src[p] == ']' {
+                lex.pos = p + 1
+                return out
+            }
+        }
+        if c == '\n' { lex.line += 1 }
+        out.push(c)
+        lex.pos += 1
+    }
+    fail LuaError { message: "unfinished long string" }
+}
+
+priv fn lex_skip_ws(mut lex: Lexer) fails { LuaError } {
+    while lex.pos < lex.src.len() {
+        let c = lex.src[lex.pos]
+        if c == ' ' || c == '\t' || c == '\r' || c == 12u8 || c == 11u8 {
+            lex.pos += 1
+        } else if c == '\n' {
+            lex.line += 1
+            lex.pos += 1
+        } else if c == '-' && lex.pos + 1 < lex.src.len() && lex.src[lex.pos + 1] == '-' {
+            lex.pos += 2
+            if lex_long_bracket_eq(lex.src, lex.pos) is .Some(eqs) {
+                let _ = lex_read_long_string(mut lex, eqs)?
+            } else {
+                while lex.pos < lex.src.len() && lex.src[lex.pos] != '\n' { lex.pos += 1 }
+            }
+        } else {
+            break
+        }
+    }
+}
+
+priv fn lex_next(mut lex: Lexer) -> Tok fails { LuaError } {
+    lex_skip_ws(mut lex)?
+    if lex.pos >= lex.src.len() { return Tok { kind: .Eof } }
+    let c = lex.src[lex.pos]
+    if is_ident_start(c) {
+        let st = lex.pos
+        while lex.pos < lex.src.len() && is_ident_char(lex.src[lex.pos]) { lex.pos += 1 }
+        let word = lex.src[st..lex.pos]
+        match lex_keyword(word) {
+            .Some(k) => Tok { kind: k },
+            .None => Tok { kind: .Name, text: word.to_vec() },
+        }
+    } else if (c >= '0' && c <= '9') || (c == '.' && lex.pos + 1 < lex.src.len() && lex.src[lex.pos + 1] >= '0' && lex.src[lex.pos + 1] <= '9') {
+        let st = lex.pos
+        if c == '0' && lex.pos + 1 < lex.src.len() && (lex.src[lex.pos + 1] == 'x' || lex.src[lex.pos + 1] == 'X') {
+            lex.pos += 2
+            while lex.pos < lex.src.len() {
+                let ch = lex.src[lex.pos]
+                if (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F') { lex.pos += 1 } else { break }
+            }
+            let .Some(nv) = lua_parse_hex(lex.src[st + 2..lex.pos]) else { fail LuaError { message: "malformed hex number" } }
+            return Tok { kind: .Num, num: nv }
+        }
+        while lex.pos < lex.src.len() && lex.src[lex.pos] >= '0' && lex.src[lex.pos] <= '9' { lex.pos += 1 }
+        if lex.pos < lex.src.len() && lex.src[lex.pos] == '.' && !(lex.pos + 1 < lex.src.len() && lex.src[lex.pos + 1] == '.') {
+            lex.pos += 1
+            while lex.pos < lex.src.len() && lex.src[lex.pos] >= '0' && lex.src[lex.pos] <= '9' { lex.pos += 1 }
+        }
+        if lex.pos < lex.src.len() && (lex.src[lex.pos] == 'e' || lex.src[lex.pos] == 'E') {
+            lex.pos += 1
+            if lex.pos < lex.src.len() && (lex.src[lex.pos] == '+' || lex.src[lex.pos] == '-') { lex.pos += 1 }
+            while lex.pos < lex.src.len() && lex.src[lex.pos] >= '0' && lex.src[lex.pos] <= '9' { lex.pos += 1 }
+        }
+        let nv = try { parse_redis_f64(lex.src[st..lex.pos])? } catch { InvalidFloat {} => fail LuaError { message: "malformed number" } }
+        Tok { kind: .Num, num: nv }
+    } else if c == '"' || c == '\'' {
+        let q = c
+        lex.pos += 1
+        let out: Vec<u8> = []
+        while lex.pos < lex.src.len() {
+            let ch = lex.src[lex.pos]
+            if ch == q { lex.pos += 1; return Tok { kind: .Str, text: move out } }
+            if ch == '\n' { fail LuaError { message: "unfinished string" } }
+            if ch == '\\' {
+                lex.pos += 1
+                if lex.pos >= lex.src.len() { fail LuaError { message: "unfinished escape" } }
+                let e = lex.src[lex.pos]
+                lex.pos += 1
+                if e == 'n' { out.push('\n') }
+                else if e == 'r' { out.push('\r') }
+                else if e == 't' { out.push('\t') }
+                else if e == 'a' { out.push(7u8) }
+                else if e == 'b' { out.push(8u8) }
+                else if e == 'f' { out.push(12u8) }
+                else if e == 'v' { out.push(11u8) }
+                else if e == '\\' { out.push('\\') }
+                else if e == '"' { out.push('"') }
+                else if e == '\'' { out.push('\'') }
+                else if e == '\n' { lex.line += 1; out.push('\n') }
+                else if e >= '0' && e <= '9' {
+                    let val: u64 = (e - '0').to_u64()
+                    let digits: u64 = 1
+                    while digits < 3 && lex.pos < lex.src.len() && lex.src[lex.pos] >= '0' && lex.src[lex.pos] <= '9' {
+                        val = val * 10 + (lex.src[lex.pos] - '0').to_u64()
+                        lex.pos += 1
+                        digits += 1
+                    }
+                    if val > 255 { fail LuaError { message: "decimal escape too large" } }
+                    out.push(val.to_u8())
+                } else {
+                    out.push(e)
+                }
+            } else {
+                out.push(ch)
+                lex.pos += 1
+            }
+        }
+        fail LuaError { message: "unfinished string" }
+    } else if c == '[' {
+        if lex_long_bracket_eq(lex.src, lex.pos) is .Some(eqs) {
+            return Tok { kind: .Str, text: lex_read_long_string(mut lex, eqs)? }
+        }
+        lex.pos += 1
+        Tok { kind: .LBracket }
+    } else if c == '=' {
+        lex.pos += 1
+        if lex.pos < lex.src.len() && lex.src[lex.pos] == '=' { lex.pos += 1; Tok { kind: .EqEq } } else { Tok { kind: .Eq } }
+    } else if c == '~' && lex.pos + 1 < lex.src.len() && lex.src[lex.pos + 1] == '=' {
+        lex.pos += 2; Tok { kind: .TildeEq }
+    } else if c == '<' {
+        lex.pos += 1
+        if lex.pos < lex.src.len() && lex.src[lex.pos] == '=' { lex.pos += 1; Tok { kind: .LtEq } } else { Tok { kind: .Lt } }
+    } else if c == '>' {
+        lex.pos += 1
+        if lex.pos < lex.src.len() && lex.src[lex.pos] == '=' { lex.pos += 1; Tok { kind: .GtEq } } else { Tok { kind: .Gt } }
+    } else if c == '.' {
+        if lex.pos + 2 < lex.src.len() && lex.src[lex.pos + 1] == '.' && lex.src[lex.pos + 2] == '.' {
+            lex.pos += 3; Tok { kind: .Dots }
+        } else if lex.pos + 1 < lex.src.len() && lex.src[lex.pos + 1] == '.' {
+            lex.pos += 2; Tok { kind: .DotDot }
+        } else {
+            lex.pos += 1; Tok { kind: .Dot }
+        }
+    } else {
+        lex.pos += 1
+        if c == '+' { Tok { kind: .Plus } }
+        else if c == '-' { Tok { kind: .Minus } }
+        else if c == '*' { Tok { kind: .Star } }
+        else if c == '/' { Tok { kind: .Slash } }
+        else if c == '%' { Tok { kind: .Percent } }
+        else if c == '^' { Tok { kind: .Caret } }
+        else if c == '#' { Tok { kind: .Hash } }
+        else if c == '(' { Tok { kind: .LParen } }
+        else if c == ')' { Tok { kind: .RParen } }
+        else if c == '{' { Tok { kind: .LBrace } }
+        else if c == '}' { Tok { kind: .RBrace } }
+        else if c == ']' { Tok { kind: .RBracket } }
+        else if c == ';' { Tok { kind: .Semi } }
+        else if c == ':' { Tok { kind: .Colon } }
+        else if c == ',' { Tok { kind: .Comma } }
+        else { fail LuaError { message: "unexpected character in Lua script" } }
+    }
+}
+
+// Compiler.
+priv struct LocalVar {
+    name: Vec<u8>,
+    slot: u16,
+    depth: u32,
+}
+
+priv struct LoopBreak {
+    depth: u32,
+    patches: Vec<u64> = [],
+}
+
+priv struct FuncCtx {
+    proto_id: u32,
+    locals: Vec<LocalVar> = [],
+    scope_depth: u32 = 0u32,
+    next_slot: u16 = 0u16,
+    max_slots: u16 = 0u16,
+    loops: Vec<LoopBreak> = [],
+}
+
+priv struct Parser {
+    lex: Lexer,
+    cur: Tok = Tok { kind: .Eof },
+    protos: Vec<LuaProto> = [],
+    ctxs: Vec<FuncCtx> = [],
+    depth: u64 = 0,
+}
+
+priv fn p_advance(mut p: Parser) -> Tok fails { LuaError } {
+    let prev = std.mem.replace(mut p.cur, lex_next(mut p.lex)?)
+    prev
+}
+
+priv fn lua_cmp_bytes(a: [u8], b: [u8]) -> i64 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        if a[i] != b[i] { return if a[i] < b[i] { -1 } else { 1 } }
+    }
+    if a.len() < b.len() { -1 } else if a.len() > b.len() { 1 } else { 0 }
+}
+
+priv fn tok_tag(k: TokKind) -> u8 {
+    match k {
+        .Eof => 0u8, .Name => 1u8, .Num => 2u8, .Str => 3u8,
+        .And => 4u8, .Break => 5u8, .Do => 6u8, .Else => 7u8, .ElseIf => 8u8, .End => 9u8,
+        .False => 10u8, .For => 11u8, .Function => 12u8, .If => 13u8, .In => 14u8,
+        .Local => 15u8, .Nil => 16u8, .Not => 17u8, .Or => 18u8, .Repeat => 19u8,
+        .Return => 20u8, .Then => 21u8, .True => 22u8, .Until => 23u8, .While => 24u8,
+        .Plus => 25u8, .Minus => 26u8, .Star => 27u8, .Slash => 28u8, .Percent => 29u8,
+        .Caret => 30u8, .Hash => 31u8, .EqEq => 32u8, .TildeEq => 33u8, .LtEq => 34u8,
+        .GtEq => 35u8, .Lt => 36u8, .Gt => 37u8, .Eq => 38u8, .LParen => 39u8,
+        .RParen => 40u8, .LBrace => 41u8, .RBrace => 42u8, .LBracket => 43u8,
+        .RBracket => 44u8, .Semi => 45u8, .Colon => 46u8, .Comma => 47u8,
+        .Dot => 48u8, .DotDot => 49u8, .Dots => 50u8,
+    }
+}
+
+priv fn p_check(p: Parser, k: TokKind) -> bool {
+    tok_tag(p.cur.kind) == tok_tag(k)
+}
+
+priv fn p_expect(mut p: Parser, k: TokKind, msg: str) -> Tok fails { LuaError } {
+    if !p_check(p, k) { fail LuaError { message: msg.clone() } }
+    p_advance(mut p)?
+}
+
+priv fn p_match(mut p: Parser, k: TokKind) -> bool fails { LuaError } {
+    if p_check(p, k) {
+        let _ = p_advance(mut p)?
+        true
+    } else {
+        false
+    }
+}
+
+priv fn p_cur_pid(p: Parser) -> u64 {
+    p.ctxs[p.ctxs.len() - 1].proto_id.to_u64()
+}
+
+priv fn p_emit(mut p: Parser, op: LuaOp) -> u64 {
+    let pid = p_cur_pid(p)
+    let idx = p.protos[pid].code.len()
+    p.protos[pid].code.push(op)
+    idx
+}
+
+priv fn p_patch_jump(mut p: Parser, at: u64) {
+    let pid = p_cur_pid(p)
+    let cur = p.protos[pid].code.len()
+    let rel = (cur.to_i64() - at.to_i64() - 1).to_i32()
+    match p.protos[pid].code[at] {
+        .Jump(_) => { p.protos[pid].code[at] = .Jump(rel) },
+        .JumpIfFalse(_) => { p.protos[pid].code[at] = .JumpIfFalse(rel) },
+        .JumpIfTrue(_) => { p.protos[pid].code[at] = .JumpIfTrue(rel) },
+        .JumpIfFalseKeep(_) => { p.protos[pid].code[at] = .JumpIfFalseKeep(rel) },
+        .JumpIfTrueKeep(_) => { p.protos[pid].code[at] = .JumpIfTrueKeep(rel) },
+        _ => (),
+    }
+}
+
+priv fn p_add_str(mut p: Parser, s: [u8]) -> u32 {
+    let pid = p_cur_pid(p)
+    for i in 0..p.protos[pid].strs.len() {
+        if std.bytes.eq(p.protos[pid].strs[i], s) { return i.to_u32() }
+    }
+    let id = p.protos[pid].strs.len().to_u32()
+    p.protos[pid].strs.push(s.to_vec())
+    id
+}
+
+priv fn p_add_num(mut p: Parser, n: f64) -> u32 {
+    let pid = p_cur_pid(p)
+    for i in 0..p.protos[pid].nums.len() {
+        if std.f64.to_bits(p.protos[pid].nums[i]) == std.f64.to_bits(n) { return i.to_u32() }
+    }
+    let id = p.protos[pid].nums.len().to_u32()
+    p.protos[pid].nums.push(n)
+    id
+}
+
+priv fn p_alloc_local(mut p: Parser, name: [u8]) -> u16 fails { LuaError } {
+    let ci = p.ctxs.len() - 1
+    let slot = p.ctxs[ci].next_slot
+    if slot.to_u64() >= LUA_MAX_LOCALS {
+        fail LuaError { message: "too many local variables" }
+    }
+    p.ctxs[ci].next_slot = slot + 1u16
+    if p.ctxs[ci].next_slot > p.ctxs[ci].max_slots {
+        p.ctxs[ci].max_slots = p.ctxs[ci].next_slot
+    }
+    let pid = p.ctxs[ci].proto_id.to_u64()
+    while p.protos[pid].captured.len() < p.ctxs[ci].max_slots.to_u64() {
+        p.protos[pid].captured.push(false)
+    }
+    let depth = p.ctxs[ci].scope_depth
+    p.ctxs[ci].locals.push(LocalVar { name: name.to_vec(), slot, depth })
+    slot
+}
+
+priv fn p_find_local_in(ctx: FuncCtx, name: [u8]) -> Option<u16> {
+    let i = ctx.locals.len()
+    while i > 0 {
+        i -= 1
+        if std.bytes.eq(ctx.locals[i].name, name) { return .Some(ctx.locals[i].slot) }
+    }
+    .None
+}
+
+priv fn p_add_upval(mut p: Parser, ctx_idx: u64, is_local: bool, idx: u16) -> u16 {
+    let pid = p.ctxs[ctx_idx].proto_id.to_u64()
+    for i in 0..p.protos[pid].upval_descs.len() {
+        let d = p.protos[pid].upval_descs[i]
+        if d.is_local == is_local && d.idx == idx { return i.to_u16() }
+    }
+    let u = p.protos[pid].upval_descs.len().to_u16()
+    p.protos[pid].upval_descs.push(LuaUpvalDesc { is_local, idx })
+    u
+}
+
+priv fn p_resolve_upval(mut p: Parser, ctx_idx: u64, name: [u8]) -> Option<u16> {
+    if ctx_idx == 0 { return .None }
+    let parent = ctx_idx - 1
+    if p_find_local_in(p.ctxs[parent], name) is .Some(slot) {
+        let ppid = p.ctxs[parent].proto_id.to_u64()
+        p.protos[ppid].captured[slot.to_u64()] = true
+        return .Some(p_add_upval(mut p, ctx_idx, true, slot))
+    }
+    if p_resolve_upval(mut p, parent, name) is .Some(uv) {
+        return .Some(p_add_upval(mut p, ctx_idx, false, uv))
+    }
+    .None
+}
+
+priv fn p_enter_scope(mut p: Parser) {
+    let ci = p.ctxs.len() - 1
+    p.ctxs[ci].scope_depth += 1u32
+}
+
+priv fn p_leave_scope(mut p: Parser) {
+    let ci = p.ctxs.len() - 1
+    let d = p.ctxs[ci].scope_depth
+    while !p.ctxs[ci].locals.is_empty() && p.ctxs[ci].locals[p.ctxs[ci].locals.len() - 1].depth == d {
+        let last = p.ctxs[ci].locals.len() - 1
+        p.ctxs[ci].locals.truncate(last)
+    }
+    p.ctxs[ci].scope_depth = d - 1u32
+}
+
+priv fn p_is_block_end(k: TokKind) -> bool {
+    k is .Eof || k is .End || k is .Else || k is .ElseIf || k is .Until
+}
+
+priv fn p_is_multi_expr(op: LuaOp) -> bool {
+    match op {
+        .Call(_, w) => w == -1i16,
+        .CallLast(_, w) => w == -1i16,
+        .LoadVararg(w) => w == -1i16,
+        _ => false,
+    }
+}
+
+priv fn p_last_op_is_multi(p: Parser) -> bool {
+    let pid = p_cur_pid(p)
+    let len = p.protos[pid].code.len()
+    if len == 0 { return false }
+    p_is_multi_expr(p.protos[pid].code[len - 1])
+}
+
+priv fn p_force_single(mut p: Parser) {
+    let pid = p_cur_pid(p)
+    let len = p.protos[pid].code.len()
+    if len == 0 { return }
+    match p.protos[pid].code[len - 1] {
+        .Call(a, -1i16) => { p.protos[pid].code[len - 1] = .Call(a, 1i16) },
+        .CallLast(a, -1i16) => { p.protos[pid].code[len - 1] = .CallLast(a, 1i16) },
+        .LoadVararg(-1i16) => { p.protos[pid].code[len - 1] = .LoadVararg(1i16) },
+        _ => (),
+    }
+}
+
+priv fn p_binop_prec(k: TokKind) -> (i64, i64) {
+    match k {
+        .Or => (1, 2),
+        .And => (2, 3),
+        .Lt | .Gt | .LtEq | .GtEq | .TildeEq | .EqEq => (3, 4),
+        .DotDot => (5, 4),
+        .Plus | .Minus => (6, 7),
+        .Star | .Slash | .Percent => (7, 8),
+        .Caret => (10, 9),
+        _ => (0, 0),
+    }
+}
+
+@derive(Copy)
+priv enum AssignTarget {
+    Local(u16),
+    Upval(u16),
+    Global(u32),
+    Table,
+}
+
+priv fn p_parse_function_body(mut p: Parser, implicit_self: bool) -> u32 fails { LuaError } {
+    p.depth += 1
+    if p.depth > LUA_MAX_PARSE_DEPTH { fail LuaError { message: "nesting depth limit exceeded" } }
+    let child_pid = p.protos.len().to_u32()
+    p.protos.push(LuaProto {})
+    p.ctxs.push(FuncCtx { proto_id: child_pid })
+    let _ = p_expect(mut p, .LParen, "expected '('")?
+    if implicit_self {
+        let _ = p_alloc_local(mut p, "self")?
+        p.protos[child_pid.to_u64()].nparams += 1u16
+    }
+    if !p_check(p, .RParen) {
+        while true {
+            if p_match(mut p, .Dots)? {
+                p.protos[child_pid.to_u64()].is_vararg = true
+                break
+            }
+            let nt = p_expect(mut p, .Name, "expected parameter name")?
+            let _ = p_alloc_local(mut p, nt.text)?
+            p.protos[child_pid.to_u64()].nparams += 1u16
+            if !p_match(mut p, .Comma)? { break }
+        }
+    }
+    let _ = p_expect(mut p, .RParen, "expected ')'")?
+    p_parse_block(mut p)?
+    let _ = p_expect(mut p, .End, "expected 'end'")?
+    let _ = p_emit(mut p, .Return(0u16))
+    let max_s = p.ctxs[p.ctxs.len() - 1].max_slots
+    p.protos[child_pid.to_u64()].nlocals = max_s
+    let last_c = p.ctxs.len() - 1
+    p.ctxs.truncate(last_c)
+    p.depth -= 1
+    child_pid
+}
+
+priv fn p_parse_table_ctor(mut p: Parser) fails { LuaError } {
+    let _ = p_expect(mut p, .LBrace, "expected '{'")?
+    let _ = p_emit(mut p, .NewTable)
+    let arr_idx: u32 = 1u32
+    while !p_check(p, .RBrace) {
+        if p_match(mut p, .LBracket)? {
+            p_parse_expr(mut p, 0, false)?
+            let _ = p_expect(mut p, .RBracket, "expected ']'")?
+            let _ = p_expect(mut p, .Eq, "expected '='")?
+            p_parse_expr(mut p, 0, false)?
+            let _ = p_emit(mut p, .SetTableKeep)
+        } else {
+            let saved_lex = p.lex.pos
+            let saved_line = p.lex.line
+            let saved_cur = Tok { kind: p.cur.kind, text: p.cur.text.clone(), num: p.cur.num }
+            let is_named = false
+            if p_check(p, .Name) {
+                let name_tok = p_advance(mut p)?
+                if p_match(mut p, .Eq)? {
+                    is_named = true
+                    let sid = p_add_str(mut p, name_tok.text)
+                    let _ = p_emit(mut p, .PushStr(sid))
+                    p_parse_expr(mut p, 0, false)?
+                    let _ = p_emit(mut p, .SetTableKeep)
+                } else {
+                    p.lex.pos = saved_lex
+                    p.lex.line = saved_line
+                    p.cur = move saved_cur
+                }
+            }
+            if !is_named {
+                p_parse_expr(mut p, 0, true)?
+                let is_tail = !p_check(p, .Comma) && !p_check(p, .Semi)
+                if is_tail && p_last_op_is_multi(p) {
+                    let _ = p_emit(mut p, .SetArrayLast(arr_idx))
+                } else {
+                    p_force_single(mut p)
+                    let _ = p_emit(mut p, .SetArray(arr_idx))
+                    arr_idx += 1u32
+                }
+            }
+        }
+        if !p_match(mut p, .Comma)? && !p_match(mut p, .Semi)? { break }
+    }
+    let _ = p_expect(mut p, .RBrace, "expected '}'")?
+}
+
+priv fn p_parse_call_args(mut p: Parser, extra_first: bool, want_multi: bool) fails { LuaError } {
+    let want: i16 = if want_multi { -1i16 } else { 1i16 }
+    if p_check(p, .Str) {
+        let st = p_advance(mut p)?
+        let sid = p_add_str(mut p, st.text)
+        let _ = p_emit(mut p, .PushStr(sid))
+        let argc: u16 = if extra_first { 2u16 } else { 1u16 }
+        let _ = p_emit(mut p, .Call(argc, want))
+        return
+    }
+    if p_check(p, .LBrace) {
+        p_parse_table_ctor(mut p)?
+        let argc: u16 = if extra_first { 2u16 } else { 1u16 }
+        let _ = p_emit(mut p, .Call(argc, want))
+        return
+    }
+    let _ = p_expect(mut p, .LParen, "expected function arguments")?
+    let argc: u16 = if extra_first { 1u16 } else { 0u16 }
+    let last_multi = false
+    if !p_check(p, .RParen) {
+        while true {
+            p_parse_expr(mut p, 0, true)?
+            if p_check(p, .Comma) {
+                p_force_single(mut p)
+                argc += 1u16
+                let _ = p_advance(mut p)?
+            } else {
+                if p_last_op_is_multi(p) {
+                    last_multi = true
+                } else {
+                    argc += 1u16
+                }
+                break
+            }
+        }
+    }
+    let _ = p_expect(mut p, .RParen, "expected ')'")?
+    if last_multi {
+        let _ = p_emit(mut p, .CallLast(argc, want))
+    } else {
+        let _ = p_emit(mut p, .Call(argc, want))
+    }
+}
+
+priv fn p_parse_suffixed(mut p: Parser, allow_multi: bool) fails { LuaError } {
+    let wrapped = false
+    if p_match(mut p, .LParen)? {
+        p_parse_expr(mut p, 0, false)?
+        let _ = p_expect(mut p, .RParen, "expected ')'")?
+        wrapped = true
+    } else if p_check(p, .Name) {
+        let nt = p_advance(mut p)?
+        let ci = p.ctxs.len() - 1
+        if p_find_local_in(p.ctxs[ci], nt.text) is .Some(slot) {
+            let _ = p_emit(mut p, .LoadLocal(slot))
+        } else if p_resolve_upval(mut p, ci, nt.text) is .Some(uv) {
+            let _ = p_emit(mut p, .LoadUpval(uv))
+        } else {
+            let sid = p_add_str(mut p, nt.text)
+            let _ = p_emit(mut p, .LoadGlobal(sid))
+        }
+    } else {
+        fail LuaError { message: "unexpected symbol in expression" }
+    }
+    let _ = wrapped
+    while true {
+        if p_match(mut p, .Dot)? {
+            let nt = p_expect(mut p, .Name, "expected field name")?
+            let sid = p_add_str(mut p, nt.text)
+            let _ = p_emit(mut p, .PushStr(sid))
+            let _ = p_emit(mut p, .GetTable)
+        } else if p_match(mut p, .LBracket)? {
+            p_parse_expr(mut p, 0, false)?
+            let _ = p_expect(mut p, .RBracket, "expected ']'")?
+            let _ = p_emit(mut p, .GetTable)
+        } else if p_match(mut p, .Colon)? {
+            let nt = p_expect(mut p, .Name, "expected method name")?
+            let sid = p_add_str(mut p, nt.text)
+            // Duplicate receiver into a hidden local slot so obj:m(args) evaluates obj once.
+            let tmp = p_alloc_local(mut p, "\0self")?
+            let _ = p_emit(mut p, .StoreLocal(tmp))
+            let _ = p_emit(mut p, .LoadLocal(tmp))
+            let _ = p_emit(mut p, .PushStr(sid))
+            let _ = p_emit(mut p, .GetTable)
+            let _ = p_emit(mut p, .LoadLocal(tmp))
+            let ci = p.ctxs.len() - 1
+            let last_l = p.ctxs[ci].locals.len() - 1
+            p.ctxs[ci].locals.truncate(last_l)
+            p_parse_call_args(mut p, true, allow_multi && !p_check(p, .Dot) && !p_check(p, .LBracket) && !p_check(p, .Colon) && !p_check(p, .LParen) && !p_check(p, .Str) && !p_check(p, .LBrace))?
+        } else if p_check(p, .LParen) || p_check(p, .Str) || p_check(p, .LBrace) {
+            p_parse_call_args(mut p, false, allow_multi)?
+        } else {
+            break
+        }
+    }
+    if !allow_multi {
+        p_force_single(mut p)
+    }
+}

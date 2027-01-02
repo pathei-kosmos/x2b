@@ -1,0 +1,579 @@
+namespace x2b
+
+// Lua native function dispatch bridging VM calls to stdlib and codecs.
+
+priv fn lua_call_native(mut vm: LuaVm, nid: u16, args: [LuaVal]) -> Vec<LuaVal> fails { LuaError } {
+    if nid == LUA_NAT_TYPE {
+        if args.is_empty() { fail LuaError { message: "bad argument #1 to 'type' (value expected)" } }
+        [lua_str_val(mut vm, lua_type_name(args[0]))?]
+    } else if nid == LUA_NAT_TOSTRING {
+        if args.is_empty() { fail LuaError { message: "bad argument #1 to 'tostring' (value expected)" } }
+        [lua_str_val(mut vm, lua_to_string_bytes(vm, args[0]))?]
+    } else if nid == LUA_NAT_TONUMBER {
+        let v = lua_arg(args, 0)
+        if args.len() >= 2 && !(args[1] is .Nil) {
+            let base = lua_req_num(vm, args[1], "tonumber")?.to_i64()
+            if base < 2 || base > 36 { fail LuaError { message: "base out of range" } }
+            let sb = lua_req_str(vm, v, "tonumber")?
+            let a: u64 = 0
+            let b = sb.len()
+            while a < b && lp_is_space(sb[a]) { a += 1 }
+            while b > a && lp_is_space(sb[b - 1]) { b -= 1 }
+            if a == b { return [.Nil] }
+            let neg = false
+            if sb[a] == '-' { neg = true; a += 1 } else if sb[a] == '+' { a += 1 }
+            let acc: i64 = 0
+            let got = false
+            for i in a..b {
+                let ch = sb[i]
+                let d: i64 = if ch >= '0' && ch <= '9' { (ch - '0').to_i64() }
+                    else if ch >= 'a' && ch <= 'z' { (ch - 'a').to_i64() + 10 }
+                    else if ch >= 'A' && ch <= 'Z' { (ch - 'A').to_i64() + 10 }
+                    else { return [.Nil] }
+                if d >= base { return [.Nil] }
+                acc = acc * base + d
+                got = true
+            }
+            if !got { [.Nil] } else { [.Num((if neg { 0 - acc } else { acc }).to_f64())] }
+        } else {
+            match lua_to_number(vm, v) { .Some(n) => [.Num(n)], .None => [.Nil] }
+        }
+    } else if nid == LUA_NAT_PAIRS {
+        let tid = lua_req_tbl(lua_arg(args, 0), "pairs")?
+        [.Native(LUA_NAT_NEXT), .Table(tid), .Nil]
+    } else if nid == LUA_NAT_IPAIRS {
+        let tid = lua_req_tbl(lua_arg(args, 0), "ipairs")?
+        [.Native(LUA_NAT_IPAIRS_ITER), .Table(tid), .Num(0.0)]
+    } else if nid == LUA_NAT_IPAIRS_ITER {
+        let tid = lua_req_tbl(lua_arg(args, 0), "ipairs")?
+        let idx = lua_req_num(vm, lua_arg(args, 1), "ipairs")?.to_i64() + 1
+        let val = lua_table_get(vm, tid, .Num(idx.to_f64()))
+        if val is .Nil { [.Nil] } else { [.Num(idx.to_f64()), val] }
+    } else if nid == LUA_NAT_NEXT {
+        let tid = lua_req_tbl(lua_arg(args, 0), "next")?
+        match lua_table_next(vm, tid, lua_arg(args, 1)) {
+            .Some((k, v)) => [k, v],
+            .None => [.Nil],
+        }
+    } else if nid == LUA_NAT_SELECT {
+        let first = lua_arg(args, 0)
+        if first is .Str(sid) && std.bytes.eq(vm.strings[sid.to_u64()], "#") {
+            return [.Num(if args.len() > 1 { (args.len() - 1).to_f64() } else { 0.0 })]
+        }
+        let n = lua_req_num(vm, first, "select")?.to_i64()
+        let total = if args.len() > 1 { args.len() - 1 } else { 0 }
+        let idx = if n < 0 { total.to_i64() + 1 + n } else { n }
+        if idx < 1 { fail LuaError { message: "bad argument #1 to 'select' (index out of range)" } }
+        let out: Vec<LuaVal> = []
+        for i in idx.to_u64()..args.len() { out.push(args[i]) }
+        out
+    } else if nid == LUA_NAT_UNPACK {
+        let tid = lua_req_tbl(lua_arg(args, 0), "unpack")?
+        let i: i64 = if args.len() >= 2 && !(args[1] is .Nil) { lua_req_num(vm, args[1], "unpack")?.to_i64() } else { 1 }
+        let j: i64 = if args.len() >= 3 && !(args[2] is .Nil) { lua_req_num(vm, args[2], "unpack")?.to_i64() } else { lua_table_len(vm, tid).to_i64() }
+        if i <= j {
+            let span_u: u64 = if i >= 0 { (j - i).to_u64() } else if j < 0 { (j - i).to_u64() } else {
+                let hi = j.to_u64()
+                let lo = if i == std.i64.MIN { std.i64.MAX.to_u64() + 1 } else { (0 - i).to_u64() }
+                if hi > LUA_MAX_STACK || lo > LUA_MAX_STACK { LUA_MAX_STACK + 1 } else { hi + lo }
+            }
+            if span_u >= LUA_MAX_STACK { fail LuaError { message: "too many results to unpack" } }
+        }
+        let out: Vec<LuaVal> = []
+        let cur = i
+        while cur <= j {
+            out.push(lua_table_get(vm, tid, .Num(cur.to_f64())))
+            cur += 1
+        }
+        out
+    } else if nid == LUA_NAT_ERROR {
+        let msg_v = lua_arg(args, 0)
+        let msg = if msg_v is .Nil { "error" } else {
+            let mb = lua_to_string_bytes(vm, msg_v)
+            try { std.bytes.to_str(mb)?.clone() } catch { std.Malformed { .. } => "error" }
+        }
+        fail LuaError { message: msg }
+    } else if nid == LUA_NAT_ASSERT {
+        let v = lua_arg(args, 0)
+        if !lua_val_truthy(v) {
+            let msg = if args.len() >= 2 {
+                let mb = lua_to_string_bytes(vm, args[1])
+                try { std.bytes.to_str(mb)?.clone() } catch { std.Malformed { .. } => "assertion failed!" }
+            } else { "assertion failed!" }
+            fail LuaError { message: msg }
+        }
+        args.to_vec()
+    } else if nid == LUA_NAT_RAWGET {
+        let tid = lua_req_tbl(lua_arg(args, 0), "rawget")?
+        [lua_table_get(vm, tid, lua_arg(args, 1))]
+    } else if nid == LUA_NAT_RAWSET {
+        let tid = lua_req_tbl(lua_arg(args, 0), "rawset")?
+        lua_table_set(mut vm, tid, lua_arg(args, 1), lua_arg(args, 2))?
+        [.Table(tid)]
+    } else if nid == LUA_NAT_RAWEQUAL {
+        [.Bool(lua_val_eq(vm, lua_arg(args, 0), lua_arg(args, 1)))]
+    } else if nid == LUA_NAT_GETMT {
+        match lua_get_mt(vm, lua_arg(args, 0)) {
+            .Some(mt) => [.Table(mt)],
+            .None => [.Nil],
+        }
+    } else if nid == LUA_NAT_SETMT {
+        let tid = lua_req_tbl(lua_arg(args, 0), "setmetatable")?
+        let mt_v = lua_arg(args, 1)
+        match mt_v {
+            .Nil => { vm.tables[tid.to_u64()].metatable = .None },
+            .Table(mt) => { vm.tables[tid.to_u64()].metatable = .Some(mt) },
+            _ => fail LuaError { message: "bad argument #2 to 'setmetatable' (nil or table expected)" },
+        }
+        [.Table(tid)]
+    } else if nid == LUA_NAT_STR_LEN {
+        let s = lua_req_str(vm, lua_arg(args, 0), "len")?
+        [.Num(s.len().to_f64())]
+    } else if nid == LUA_NAT_STR_SUB {
+        let s = lua_req_str(vm, lua_arg(args, 0), "sub")?
+        let i = lua_rel_idx(lua_req_num(vm, lua_arg(args, 1), "sub")?.to_i64(), s.len())
+        let j = if args.len() >= 3 && !(args[2] is .Nil) { lua_rel_idx(lua_req_num(vm, args[2], "sub")?.to_i64(), s.len()) } else { s.len().to_i64() }
+        if i < 1 { i = 1 }
+        if j > s.len().to_i64() { j = s.len().to_i64() }
+        if i > j { [lua_str_val(mut vm, "")?] } else { [lua_str_val(mut vm, s[(i - 1).to_u64()..j.to_u64()])?] }
+    } else if nid == LUA_NAT_STR_BYTE {
+        let s = lua_req_str(vm, lua_arg(args, 0), "byte")?
+        let i = if args.len() >= 2 && !(args[1] is .Nil) { lua_rel_idx(lua_req_num(vm, args[1], "byte")?.to_i64(), s.len()) } else { 1 }
+        let j = if args.len() >= 3 && !(args[2] is .Nil) { lua_rel_idx(lua_req_num(vm, args[2], "byte")?.to_i64(), s.len()) } else { i }
+        if i < 1 { i = 1 }
+        if j > s.len().to_i64() { j = s.len().to_i64() }
+        let out: Vec<LuaVal> = []
+        let cur = i
+        while cur <= j { out.push(.Num(s[(cur - 1).to_u64()].to_f64())); cur += 1 }
+        out
+    } else if nid == LUA_NAT_STR_CHAR {
+        let out: Vec<u8> = Vec.with_capacity(args.len())
+        for a in args {
+            let n = lua_req_num(vm, a, "char")?.to_i64()
+            if n < 0 || n > 255 { fail LuaError { message: "bad argument to 'char' (value out of range)" } }
+            out.push(n.to_u8())
+        }
+        [lua_str_val(mut vm, out)?]
+    } else if nid == LUA_NAT_STR_UPPER {
+        let s = lua_req_str(vm, lua_arg(args, 0), "upper")?
+        let out: Vec<u8> = Vec.with_capacity(s.len())
+        for ch in s { out.push(if ch >= 'a' && ch <= 'z' { ch - 32u8 } else { ch }) }
+        [lua_str_val(mut vm, out)?]
+    } else if nid == LUA_NAT_STR_LOWER {
+        let s = lua_req_str(vm, lua_arg(args, 0), "lower")?
+        let out: Vec<u8> = Vec.with_capacity(s.len())
+        for ch in s { out.push(if ch >= 'A' && ch <= 'Z' { ch + 32u8 } else { ch }) }
+        [lua_str_val(mut vm, out)?]
+    } else if nid == LUA_NAT_STR_REP {
+        let s = lua_req_str(vm, lua_arg(args, 0), "rep")?
+        let n = lua_req_num(vm, lua_arg(args, 1), "rep")?.to_i64()
+        if n <= 0 { return [lua_str_val(mut vm, "")?] }
+        if s.len() * n.to_u64() > 16777216 { fail LuaError { message: "string too long" } }
+        let out = std.bytes.Bytes.with_capacity(s.len() * n.to_u64())
+        for _ in 0..n.to_u64() { out.push_bytes(s) }
+        [lua_str_val(mut vm, out)?]
+    } else if nid == LUA_NAT_STR_REV {
+        let s = lua_req_str(vm, lua_arg(args, 0), "reverse")?
+        let out: Vec<u8> = Vec.with_capacity(s.len())
+        let i = s.len()
+        while i > 0 { i -= 1; out.push(s[i]) }
+        [lua_str_val(mut vm, out)?]
+    } else if nid == LUA_NAT_STR_FIND {
+        let s = lua_req_str(vm, lua_arg(args, 0), "find")?
+        let pat = lua_req_str(vm, lua_arg(args, 1), "find")?
+        let init = if args.len() >= 3 && !(args[2] is .Nil) { lua_rel_idx(lua_req_num(vm, args[2], "find")?.to_i64(), s.len()) } else { 1 }
+        if init < 1 { init = 1 }
+        let start = if init.to_u64() - 1 > s.len() { s.len() } else { init.to_u64() - 1 }
+        let plain = args.len() >= 4 && lua_val_truthy(args[3])
+        if plain {
+            let p = start
+            while p + pat.len() <= s.len() {
+                if std.bytes.eq(s[p..p + pat.len()], pat) {
+                    return [.Num((p + 1).to_f64()), .Num((p + pat.len()).to_f64())]
+                }
+                p += 1
+            }
+            return [.Nil]
+        }
+        match lp_find(s, pat, start)? {
+            .Some((st_i, en_i, caps)) => {
+                let out: Vec<LuaVal> = [.Num((st_i + 1).to_f64()), .Num(en_i.to_f64())]
+                for ci in 0..caps.cap_starts.len() {
+                    if caps.cap_ends[ci] >= 0 {
+                        out.push(lua_str_val(mut vm, s[caps.cap_starts[ci]..caps.cap_ends[ci].to_u64()])?)
+                    }
+                }
+                out
+            },
+            .None => [.Nil],
+        }
+    } else if nid == LUA_NAT_STR_MATCH {
+        let s = lua_req_str(vm, lua_arg(args, 0), "match")?
+        let pat = lua_req_str(vm, lua_arg(args, 1), "match")?
+        let init = if args.len() >= 3 && !(args[2] is .Nil) { lua_rel_idx(lua_req_num(vm, args[2], "match")?.to_i64(), s.len()) } else { 1 }
+        if init < 1 { init = 1 }
+        let start = if init.to_u64() - 1 > s.len() { s.len() } else { init.to_u64() - 1 }
+        match lp_find(s, pat, start)? {
+            .Some((st_i, en_i, caps)) => {
+                if caps.cap_starts.is_empty() {
+                    [lua_str_val(mut vm, s[st_i..en_i])?]
+                } else {
+                    let out: Vec<LuaVal> = []
+                    for ci in 0..caps.cap_starts.len() {
+                        if caps.cap_ends[ci] >= 0 {
+                            out.push(lua_str_val(mut vm, s[caps.cap_starts[ci]..caps.cap_ends[ci].to_u64()])?)
+                        }
+                    }
+                    out
+                }
+            },
+            .None => [.Nil],
+        }
+    } else if nid == LUA_NAT_STR_GMATCH {
+        let s = lua_req_str(vm, lua_arg(args, 0), "gmatch")?
+        let pat = lua_req_str(vm, lua_arg(args, 1), "gmatch")?
+        let sid = lua_intern_str(mut vm, s)?
+        let pid = lua_intern_str(mut vm, pat)?
+        let gid = vm.gmatches.len()
+        vm.gmatches.push(LuaGmatchState { str_id: sid, pat_id: pid, pos: 0, done: false })
+        [.GmatchIter(gid.to_u32())]
+    } else if nid == LUA_NAT_STR_GMATCH_ITER {
+        let gid = lua_req_num(vm, lua_arg(args, 0), "gmatch")?.to_u64()
+        if gid >= vm.gmatches.len() || vm.gmatches[gid].done { return [.Nil] }
+        let pos = vm.gmatches[gid].pos
+        let sid_u = vm.gmatches[gid].str_id.to_u64()
+        let pid_u = vm.gmatches[gid].pat_id.to_u64()
+        match lp_find(vm.strings[sid_u], vm.strings[pid_u], pos)? {
+            .Some((st_i, en_i, caps)) => {
+                vm.gmatches[gid].pos = if en_i > st_i { en_i } else { en_i + 1 }
+                if vm.gmatches[gid].pos > vm.strings[sid_u].len() { vm.gmatches[gid].done = true }
+                if caps.cap_starts.is_empty() {
+                    let piece = vm.strings[sid_u][st_i..en_i].to_vec()
+                    [lua_str_val(mut vm, piece)?]
+                } else {
+                    let pieces: Vec<Vec<u8>> = []
+                    for ci in 0..caps.cap_starts.len() {
+                        if caps.cap_ends[ci] >= 0 {
+                            pieces.push(vm.strings[sid_u][caps.cap_starts[ci]..caps.cap_ends[ci].to_u64()].to_vec())
+                        }
+                    }
+                    let out: Vec<LuaVal> = []
+                    for pc in pieces {
+                        out.push(lua_str_val(mut vm, pc)?)
+                    }
+                    out
+                }
+            },
+            .None => { vm.gmatches[gid].done = true; [.Nil] },
+        }
+    } else if nid == LUA_NAT_STR_GSUB {
+        let s = lua_req_str(vm, lua_arg(args, 0), "gsub")?
+        let pat = lua_req_str(vm, lua_arg(args, 1), "gsub")?
+        let repl = lua_arg(args, 2)
+        let max_n: u64 = if args.len() >= 4 && !(args[3] is .Nil) {
+            let mv = lua_req_num(vm, args[3], "gsub")?.to_i64()
+            if mv < 0 { 0 } else { mv.to_u64() }
+        } else { std.u64.MAX }
+        let out = std.bytes.Bytes.new()
+        let pos: u64 = 0
+        let count: u64 = 0
+        while pos <= s.len() && count < max_n {
+            vm.steps += 1
+            if vm.steps > vm.max_steps { fail LuaError { message: "script execution limit exceeded" } }
+            if out.len() > LUA_STR_MAX_BYTES { fail LuaError { message: "gsub result exceeds limit" } }
+            let found = lp_find(s, pat, pos)?
+            let .Some((st_i, en_i, caps)) = found else { break }
+            out.push_bytes(s[pos..st_i])
+            match repl {
+                .Str(_) | .Num(_) => {
+                    let rb = lua_to_string_bytes(vm, repl)
+                    let ri: u64 = 0
+                    while ri < rb.len() {
+                        if rb[ri] == '%' && ri + 1 < rb.len() {
+                            let d = rb[ri + 1]
+                            if d == '0' { out.push_bytes(s[st_i..en_i]) }
+                            else if d >= '1' && d <= '9' {
+                                let ci = (d - '1').to_u64()
+                                if ci == 0 && caps.cap_starts.is_empty() {
+                                    out.push_bytes(s[st_i..en_i])
+                                } else if ci < caps.cap_starts.len() && caps.cap_ends[ci] >= 0 {
+                                    out.push_bytes(s[caps.cap_starts[ci]..caps.cap_ends[ci].to_u64()])
+                                } else {
+                                    fail LuaError { message: "invalid capture index %${ci + 1}" }
+                                }
+                            } else { out.push_byte(d) }
+                            ri += 2
+                        } else {
+                            out.push_byte(rb[ri]); ri += 1
+                        }
+                    }
+                },
+                .Table(tid) => {
+                    let key_bytes = if caps.cap_starts.is_empty() {
+                        s[st_i..en_i]
+                    } else if caps.cap_ends[0] >= 0 {
+                        s[caps.cap_starts[0]..caps.cap_ends[0].to_u64()]
+                    } else {
+                        s[st_i..en_i]
+                    }
+                    let kv = lua_str_val(mut vm, key_bytes)?
+                    let val = lua_table_get(vm, tid, kv)
+                    if val is .Nil || val is .Bool(false) {
+                        out.push_bytes(s[st_i..en_i])
+                    } else {
+                        out.push_bytes(lua_to_string_bytes(vm, val))
+                    }
+                },
+                .Closure(_) | .Native(_) => {
+                    let cargs: Vec<LuaVal> = []
+                    if caps.cap_starts.is_empty() {
+                        cargs.push(lua_str_val(mut vm, s[st_i..en_i])?)
+                    } else {
+                        for ci in 0..caps.cap_starts.len() {
+                            if caps.cap_ends[ci] >= 0 {
+                                cargs.push(lua_str_val(mut vm, s[caps.cap_starts[ci]..caps.cap_ends[ci].to_u64()])?)
+                            }
+                        }
+                    }
+                    let res = lua_vm_call_sync(mut vm, repl, cargs, 1i16)?
+                    if res.is_empty() || res[0] is .Nil || res[0] is .Bool(false) {
+                        out.push_bytes(s[st_i..en_i])
+                    } else {
+                        out.push_bytes(lua_to_string_bytes(vm, res[0]))
+                    }
+                },
+                _ => fail LuaError { message: "bad argument #3 to 'gsub' (string/function expected)" },
+            }
+            count += 1
+            if en_i > st_i {
+                pos = en_i
+            } else {
+                if en_i < s.len() { out.push_byte(s[en_i]) }
+                pos = en_i + 1
+            }
+        }
+        if pos < s.len() { out.push_bytes(s[pos..s.len()]) }
+        [lua_str_val(mut vm, out)?, .Num(count.to_f64())]
+    } else if nid == LUA_NAT_STR_FORMAT {
+        let fmt = lua_req_str(vm, lua_arg(args, 0), "format")?
+        [lua_str_val(mut vm, lua_format(mut vm, fmt, args)?)?]
+    } else if nid == LUA_NAT_TBL_INSERT {
+        let tid = lua_req_tbl(lua_arg(args, 0), "insert")?
+        let n = lua_table_len(vm, tid)
+        if args.len() == 2 {
+            lua_table_set(mut vm, tid, .Num((n + 1).to_f64()), args[1])?
+        } else {
+            let pos = lua_req_num(vm, lua_arg(args, 1), "insert")?.to_i64()
+            if pos < 1 { fail LuaError { message: "bad argument #2 to 'insert' (position out of bounds)" } }
+            let val = lua_arg(args, 2)
+            let cur = n.to_i64()
+            while cur >= pos {
+                vm.steps += 1
+                if vm.steps > vm.max_steps { fail LuaError { message: "script execution limit exceeded" } }
+                let mv = lua_table_get(vm, tid, .Num(cur.to_f64()))
+                lua_table_set(mut vm, tid, .Num((cur + 1).to_f64()), mv)?
+                cur -= 1
+            }
+            lua_table_set(mut vm, tid, .Num(pos.to_f64()), val)?
+        }
+        []
+    } else if nid == LUA_NAT_TBL_REMOVE {
+        let tid = lua_req_tbl(lua_arg(args, 0), "remove")?
+        let n = lua_table_len(vm, tid)
+        let pos = if args.len() >= 2 && !(args[1] is .Nil) { lua_req_num(vm, args[1], "remove")?.to_i64() } else { n.to_i64() }
+        if pos < 1 || pos.to_u64() > n { return [.Nil] }
+        let removed = lua_table_get(vm, tid, .Num(pos.to_f64()))
+        let cur = pos
+        while cur.to_u64() < n {
+            vm.steps += 1
+            if vm.steps > vm.max_steps { fail LuaError { message: "script execution limit exceeded" } }
+            let mv = lua_table_get(vm, tid, .Num((cur + 1).to_f64()))
+            lua_table_set(mut vm, tid, .Num(cur.to_f64()), mv)?
+            cur += 1
+        }
+        lua_table_set(mut vm, tid, .Num(n.to_f64()), .Nil)?
+        [removed]
+    } else if nid == LUA_NAT_TBL_CONCAT {
+        let tid = lua_req_tbl(lua_arg(args, 0), "concat")?
+        let sep: Vec<u8> = if args.len() >= 2 && !(args[1] is .Nil) { lua_req_str(vm, args[1], "concat")? } else { [] }
+        let i: i64 = if args.len() >= 3 && !(args[2] is .Nil) { lua_req_num(vm, args[2], "concat")?.to_i64() } else { 1 }
+        let j: i64 = if args.len() >= 4 && !(args[3] is .Nil) { lua_req_num(vm, args[3], "concat")?.to_i64() } else { lua_table_len(vm, tid).to_i64() }
+        let out = std.bytes.Bytes.new()
+        let cur = i
+        while cur <= j {
+            vm.steps += 1
+            if vm.steps > vm.max_steps { fail LuaError { message: "script execution limit exceeded" } }
+            if cur > i { out.push_bytes(sep) }
+            let v = lua_table_get(vm, tid, .Num(cur.to_f64()))
+            out.push_bytes(lua_req_str(vm, v, "concat")?)
+            if out.len() > LUA_STR_MAX_BYTES { fail LuaError { message: "concat result exceeds limit" } }
+            cur += 1
+        }
+        [lua_str_val(mut vm, out)?]
+    } else if nid == LUA_NAT_TBL_SORT {
+        let tid = lua_req_tbl(lua_arg(args, 0), "sort")?
+        let n = lua_table_len(vm, tid)
+        let cmp_opt: Option<LuaVal> = if args.len() >= 2 && !(args[1] is .Nil) { .Some(args[1]) } else { .None }
+        let items: Vec<LuaVal> = Vec.with_capacity(n)
+        for i in 1..(n + 1) { items.push(lua_table_get(vm, tid, .Num(i.to_f64()))) }
+        lua_mergesort(mut vm, mut items, cmp_opt)?
+        for i in 0..n { lua_table_set(mut vm, tid, .Num((i + 1).to_f64()), items[i])? }
+        []
+    } else if nid == LUA_NAT_TBL_MAXN {
+        let tid = lua_req_tbl(lua_arg(args, 0), "maxn")?
+        let mx: f64 = 0.0
+        for i in 0..vm.tables[tid.to_u64()].arr.len() {
+            if !(vm.tables[tid.to_u64()].arr[i] is .Nil) {
+                let d = (i + 1).to_f64()
+                if d > mx { mx = d }
+            }
+        }
+        for kv in vm.tables[tid.to_u64()].hash {
+            if kv.key is .Num(kn) && !(kv.val is .Nil) && kn > mx { mx = kn }
+        }
+        [.Num(mx)]
+    } else if nid == LUA_NAT_MATH_ABS { [.Num(std.f64.abs(lua_req_num(vm, lua_arg(args, 0), "abs")?))] }
+    else if nid == LUA_NAT_MATH_FLOOR { [.Num(std.f64.floor(lua_req_num(vm, lua_arg(args, 0), "floor")?))] }
+    else if nid == LUA_NAT_MATH_CEIL { [.Num(std.f64.ceil(lua_req_num(vm, lua_arg(args, 0), "ceil")?))] }
+    else if nid == LUA_NAT_MATH_SQRT { [.Num(std.f64.sqrt(lua_req_num(vm, lua_arg(args, 0), "sqrt")?))] }
+    else if nid == LUA_NAT_MATH_POW { [.Num(std.f64.pow(lua_req_num(vm, lua_arg(args, 0), "pow")?, lua_req_num(vm, lua_arg(args, 1), "pow")?))] }
+    else if nid == LUA_NAT_MATH_LOG { [.Num(std.f64.ln(lua_req_num(vm, lua_arg(args, 0), "log")?))] }
+    else if nid == LUA_NAT_MATH_LOG10 { [.Num(std.f64.log10(lua_req_num(vm, lua_arg(args, 0), "log10")?))] }
+    else if nid == LUA_NAT_MATH_EXP { [.Num(std.f64.exp(lua_req_num(vm, lua_arg(args, 0), "exp")?))] }
+    else if nid == LUA_NAT_MATH_SIN { [.Num(std.f64.sin(lua_req_num(vm, lua_arg(args, 0), "sin")?))] }
+    else if nid == LUA_NAT_MATH_COS { [.Num(std.f64.cos(lua_req_num(vm, lua_arg(args, 0), "cos")?))] }
+    else if nid == LUA_NAT_MATH_TAN { [.Num(std.f64.tan(lua_req_num(vm, lua_arg(args, 0), "tan")?))] }
+    else if nid == LUA_NAT_MATH_FMOD {
+        let x = lua_req_num(vm, lua_arg(args, 0), "fmod")?
+        let y = lua_req_num(vm, lua_arg(args, 1), "fmod")?
+        [.Num(x - std.f64.trunc(x / y) * y)]
+    } else if nid == LUA_NAT_MATH_MODF {
+        let x = lua_req_num(vm, lua_arg(args, 0), "modf")?
+        let ip = std.f64.trunc(x)
+        [.Num(ip), .Num(x - ip)]
+    } else if nid == LUA_NAT_MATH_MIN {
+        if args.is_empty() { fail LuaError { message: "bad argument #1 to 'min' (number expected)" } }
+        let m = lua_req_num(vm, args[0], "min")?
+        for i in 1..args.len() { let v = lua_req_num(vm, args[i], "min")?; if v < m { m = v } }
+        [.Num(m)]
+    } else if nid == LUA_NAT_MATH_MAX {
+        if args.is_empty() { fail LuaError { message: "bad argument #1 to 'max' (number expected)" } }
+        let m = lua_req_num(vm, args[0], "max")?
+        for i in 1..args.len() { let v = lua_req_num(vm, args[i], "max")?; if v > m { m = v } }
+        [.Num(m)]
+    } else if nid == LUA_NAT_MATH_RANDOMSEED {
+        let s = lua_req_num(vm, lua_arg(args, 0), "randomseed")?.to_i64().to_u64()
+        vm.rng_state = if s == 0u64 { 0x9e3779b97f4a7c15u64 } else { s }
+        []
+    } else if nid == LUA_NAT_MATH_RANDOM {
+        vm.rng_state = xorshift64(vm.rng_state)
+        let u = (vm.rng_state >> 11).to_f64() / 9007199254740992.0
+        if args.is_empty() { [.Num(u)] }
+        else if args.len() == 1 {
+            let up = lua_req_num(vm, args[0], "random")?.to_i64()
+            if up < 1 { fail LuaError { message: "bad argument #1 to 'random' (interval is empty)" } }
+            [.Num((std.f64.floor(u * up.to_f64()) + 1.0))]
+        } else {
+            let lo = lua_req_num(vm, args[0], "random")?.to_i64()
+            let hi = lua_req_num(vm, args[1], "random")?.to_i64()
+            if lo > hi { fail LuaError { message: "bad argument #2 to 'random' (interval is empty)" } }
+            [.Num(lo.to_f64() + std.f64.floor(u * (hi.to_f64() - lo.to_f64() + 1.0)))]
+        }
+    } else if nid == LUA_NAT_BIT_TOBIT { [.Num(lua_to_u32_bit(lua_req_num(vm, lua_arg(args, 0), "tobit")?).to_i32().to_f64())] }
+    else if nid == LUA_NAT_BIT_BNOT { [.Num((0xffffffffu32 ^ lua_to_u32_bit(lua_req_num(vm, lua_arg(args, 0), "bnot")?)).to_i32().to_f64())] }
+    else if nid == LUA_NAT_BIT_BAND {
+        let r: u32 = 0xffffffffu32
+        for a in args { r = r & lua_to_u32_bit(lua_req_num(vm, a, "band")?) }
+        [.Num(r.to_i32().to_f64())]
+    } else if nid == LUA_NAT_BIT_BOR {
+        let r: u32 = 0u32
+        for a in args { r = r | lua_to_u32_bit(lua_req_num(vm, a, "bor")?) }
+        [.Num(r.to_i32().to_f64())]
+    } else if nid == LUA_NAT_BIT_BXOR {
+        let r: u32 = 0u32
+        for a in args { r = r ^ lua_to_u32_bit(lua_req_num(vm, a, "bxor")?) }
+        [.Num(r.to_i32().to_f64())]
+    } else if nid == LUA_NAT_BIT_LSHIFT {
+        let x = lua_to_u32_bit(lua_req_num(vm, lua_arg(args, 0), "lshift")?)
+        let n = lua_to_u32_bit(lua_req_num(vm, lua_arg(args, 1), "lshift")?) & 31u32
+        [.Num((x << n).to_i32().to_f64())]
+    } else if nid == LUA_NAT_BIT_RSHIFT {
+        let x = lua_to_u32_bit(lua_req_num(vm, lua_arg(args, 0), "rshift")?)
+        let n = lua_to_u32_bit(lua_req_num(vm, lua_arg(args, 1), "rshift")?) & 31u32
+        [.Num((x >> n).to_i32().to_f64())]
+    } else if nid == LUA_NAT_BIT_ARSHIFT {
+        let x = lua_to_u32_bit(lua_req_num(vm, lua_arg(args, 0), "arshift")?).to_i32()
+        let n = lua_to_u32_bit(lua_req_num(vm, lua_arg(args, 1), "arshift")?) & 31u32
+        [.Num((x >> n.to_i32()).to_f64())]
+    } else if nid == LUA_NAT_BIT_ROL {
+        let x = lua_to_u32_bit(lua_req_num(vm, lua_arg(args, 0), "rol")?)
+        let n = lua_to_u32_bit(lua_req_num(vm, lua_arg(args, 1), "rol")?) & 31u32
+        let r = if n == 0u32 { x } else { (x << n) | (x >> (32u32 - n)) }
+        [.Num(r.to_i32().to_f64())]
+    } else if nid == LUA_NAT_BIT_ROR {
+        let x = lua_to_u32_bit(lua_req_num(vm, lua_arg(args, 0), "ror")?)
+        let n = lua_to_u32_bit(lua_req_num(vm, lua_arg(args, 1), "ror")?) & 31u32
+        let r = if n == 0u32 { x } else { (x >> n) | (x << (32u32 - n)) }
+        [.Num(r.to_i32().to_f64())]
+    } else if nid == LUA_NAT_BIT_BSWAP {
+        let x = lua_to_u32_bit(lua_req_num(vm, lua_arg(args, 0), "bswap")?)
+        let r = ((x & 0xffu32) << 24) | ((x & 0xff00u32) << 8) | ((x >> 8) & 0xff00u32) | ((x >> 24) & 0xffu32)
+        [.Num(r.to_i32().to_f64())]
+    } else if nid == LUA_NAT_BIT_TOHEX {
+        let x = lua_to_u32_bit(lua_req_num(vm, lua_arg(args, 0), "tohex")?)
+        let n: i64 = if args.len() >= 2 && !(args[1] is .Nil) { lua_req_num(vm, args[1], "tohex")?.to_i64() } else { 8 }
+        let upper = n < 0
+        let digits = if n < 0 { 0 - n } else { n }
+        if digits > 8 { digits = 8 }
+        let buf = std.bytes.Bytes.with_capacity(digits.to_u64())
+        let i = digits
+        while i > 0 {
+            i -= 1
+            let nib = ((x >> (i.to_u32() * 4u32)) & 0xfu32).to_u8()
+            buf.push_byte(if nib < 10u8 { '0' + nib } else if upper { 'A' + (nib - 10u8) } else { 'a' + (nib - 10u8) })
+        }
+        [lua_str_val(mut vm, buf)?]
+    } else if nid == LUA_NAT_CJSON_ENCODE {
+        let out = std.bytes.Bytes.new()
+        cj_encode_val(vm, lua_arg(args, 0), mut out, 0)?
+        [lua_str_val(mut vm, out)?]
+    } else if nid == LUA_NAT_CJSON_DECODE {
+        let src = lua_req_str(vm, lua_arg(args, 0), "cjson.decode")?
+        let p: u64 = 0
+        let val = cj_decode_val(mut vm, src, mut p, 0)?
+        cj_skip_ws(src, mut p)
+        if p < src.len() { fail LuaError { message: "Trailing data in JSON" } }
+        [val]
+    } else if nid == LUA_NAT_MSGPACK_PACK {
+        let out = std.bytes.Bytes.new()
+        for a in args {
+            mp_pack_val(vm, a, mut out, 0)?
+        }
+        [lua_str_val(mut vm, out)?]
+    } else if nid == LUA_NAT_MSGPACK_UNPACK {
+        let src = lua_req_str(vm, lua_arg(args, 0), "cmsgpack.unpack")?
+        let p: u64 = 0
+        let v = mp_unpack_val(mut vm, src, mut p, 0)?
+        [v]
+    } else if nid == LUA_NAT_STRUCT_SIZE {
+        let fmt = lua_req_str(vm, lua_arg(args, 0), "struct.size")?
+        let sz = st_calc_size(fmt)?
+        [.Num(sz.to_f64())]
+    } else if nid == LUA_NAT_STRUCT_PACK {
+        let fmt = lua_req_str(vm, lua_arg(args, 0), "struct.pack")?
+        let out = std.bytes.Bytes.new()
+        st_pack(vm, fmt, args, mut out)?
+        [lua_str_val(mut vm, out)?]
+    } else if nid == LUA_NAT_STRUCT_UNPACK {
+        let fmt = lua_req_str(vm, lua_arg(args, 0), "struct.unpack")?
+        let src = lua_req_str(vm, lua_arg(args, 1), "struct.unpack")?
+        let start_pos: u64 = if args.len() >= 3 && !(args[2] is .Nil) {
+            let p1 = lua_req_num(vm, args[2], "struct.unpack")?.to_i64()
+            if p1 < 1 { fail LuaError { message: "bad offset" } }
+            (p1 - 1).to_u64()
+        } else { 0 }
+        st_unpack(mut vm, fmt, src, start_pos)?
+    } else {
+        fail LuaError { message: "unknown native function $nid" }
+    }
+}

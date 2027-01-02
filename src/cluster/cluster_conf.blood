@@ -1,0 +1,302 @@
+namespace x2b
+
+// Cluster config file (nodes.conf) serialization, parsing, and persistence tests.
+
+priv fn cluster_node_flags_str(flags: u16) -> str {
+    let out = ""
+    let sep = ""
+    if (flags & CF_MYSELF) != 0u16 { out.push(sep); out.push("myself"); sep = "," }
+    if (flags & CF_MASTER) != 0u16 { out.push(sep); out.push("master"); sep = "," }
+    if (flags & CF_REPLICA) != 0u16 { out.push(sep); out.push("slave"); sep = "," }
+    if (flags & CF_PFAIL) != 0u16 { out.push(sep); out.push("fail?"); sep = "," }
+    if (flags & CF_FAIL) != 0u16 { out.push(sep); out.push("fail"); sep = "," }
+    if (flags & CF_HANDSHAKE) != 0u16 { out.push(sep); out.push("handshake"); sep = "," }
+    if (flags & CF_NOADDR) != 0u16 { out.push(sep); out.push("noaddr"); sep = "," }
+    if out.is_empty() { "noflags" } else { out }
+}
+
+priv fn cluster_format_slot_ranges(c: ClusterState, node_idx: u16, include_mig: bool, mut out: std.bytes.Bytes) {
+    let s: u64 = 0
+    while s < CLUSTER_SLOTS {
+        if c.owners[s] == node_idx {
+            let start = s
+            while s + 1 < CLUSTER_SLOTS && c.owners[s + 1] == node_idx { s += 1 }
+            if start == s { out.push_str(" $start") } else { out.push_str(" $start-$s") }
+        }
+        s += 1
+    }
+    if include_mig {
+        for slot in 0..CLUSTER_SLOTS {
+            let m = c.migrating[slot]
+            if m != CLUSTER_NO_NODE && m.to_u64() < c.nodes.len() && node_idx == c.myself {
+                out.push_str(" [$slot->-")
+                out.push_bytes(c.nodes[m.to_u64()].id)
+                out.push_byte(']')
+            }
+            let im = c.importing[slot]
+            if im != CLUSTER_NO_NODE && im.to_u64() < c.nodes.len() && node_idx == c.myself {
+                out.push_str(" [$slot-<-")
+                out.push_bytes(c.nodes[im.to_u64()].id)
+                out.push_byte(']')
+            }
+        }
+    }
+}
+
+priv fn cluster_format_nodes(c: ClusterState, include_mig: bool, mut out: std.bytes.Bytes) {
+    for i in 0..c.nodes.len() {
+        let n = c.nodes[i]
+        out.push_bytes(n.id)
+        out.push_str(" ${n.addr}:${n.port}@${n.bus_port} ")
+        out.push_str(cluster_node_flags_str(n.flags))
+        out.push_byte(' ')
+        if n.master_idx != CLUSTER_NO_NODE && n.master_idx.to_u64() < c.nodes.len() {
+            out.push_bytes(c.nodes[n.master_idx.to_u64()].id)
+        } else {
+            out.push_byte('-')
+        }
+        let link = if n.link_state == 0u8 { "connected" } else { "disconnected" }
+        out.push_str(" ${n.ping_sent_ms} ${n.pong_recv_ms} ${n.config_epoch} $link")
+        if (n.flags & CF_MASTER) != 0u16 {
+            cluster_format_slot_ranges(c, i.to_u16(), include_mig, mut out)
+        }
+        out.push_byte('\n')
+    }
+}
+
+priv fn cluster_format_nodes_conf(c: ClusterState) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    cluster_format_nodes(c, true, mut out)
+    out.push_str("vars currentEpoch ${c.current_epoch} lastVoteEpoch ${c.last_vote_epoch}\n")
+    out
+}
+
+priv fn cluster_split_ws(line: [u8]) -> Vec<Vec<u8>> {
+    let toks: Vec<Vec<u8>> = []
+    let p: u64 = 0
+    while p < line.len() {
+        while p < line.len() && (line[p] == ' ' || line[p] == '\t' || line[p] == '\r') { p += 1 }
+        let st = p
+        while p < line.len() && line[p] != ' ' && line[p] != '\t' && line[p] != '\r' { p += 1 }
+        if p > st { toks.push(line[st..p].to_vec()) }
+    }
+    toks
+}
+
+priv fn cluster_parse_u64(raw: [u8]) -> Result<u64, str> {
+    if raw.is_empty() { return .Err("empty integer in nodes.conf") }
+    let v: u64 = 0
+    for b in raw {
+        if b < '0' || b > '9' { return .Err("invalid integer in nodes.conf") }
+        let d = (b - '0').to_u64()
+        if v > (std.u64.MAX - d) / 10 { return .Err("integer overflow in nodes.conf") }
+        v = v * 10 + d
+    }
+    .Ok(v)
+}
+
+priv fn cluster_parse_nodes_conf(mut c: ClusterState, text: str) -> Result<(), str> {
+    let raw: [u8] = text
+    if raw.is_empty() { return .Err("empty nodes.conf") }
+    let parsed_nodes: Vec<ClusterNode> = []
+    let master_ids: Vec<Vec<u8>> = []
+    let slot_owner_ids: Vec<Option<Vec<u8>>> = Vec.filled(CLUSTER_SLOTS, .None)
+    let cur_epoch: u64 = 0
+    let last_vote: u64 = 0
+    let seen_vars = false
+    let found_myself = false
+    let p: u64 = 0
+    while p < raw.len() {
+        let st = p
+        while p < raw.len() && raw[p] != '\n' { p += 1 }
+        let line = raw[st..p]
+        if p < raw.len() { p += 1 }
+        let toks = cluster_split_ws(line)
+        if toks.is_empty() { continue }
+        if std.bytes.eq(toks[0], "vars") {
+            if toks.len() != 5 || !std.bytes.eq(toks[1], "currentEpoch") || !std.bytes.eq(toks[3], "lastVoteEpoch") {
+                return .Err("malformed vars line in nodes.conf")
+            }
+            cur_epoch = cluster_parse_u64(toks[2])?
+            last_vote = cluster_parse_u64(toks[4])?
+            seen_vars = true
+            continue
+        }
+        if toks.len() < 8 { return .Err("truncated node line in nodes.conf") }
+        if !cluster_is_hex_id(toks[0]) { return .Err("invalid node id in nodes.conf") }
+        if parsed_nodes.len() >= CLUSTER_MAX_NODES { return .Err("too many nodes in nodes.conf") }
+        let ep = toks[1]
+        let colon: Option<u64> = .None
+        let at: Option<u64> = .None
+        for i in 0..ep.len() {
+            if ep[i] == ':' { colon = .Some(i) }
+            else if ep[i] == '@' { at = .Some(i) }
+        }
+        let (.Some(ci), .Some(ai)) = (colon, at) else { return .Err("invalid endpoint in nodes.conf") }
+        if ci == 0 || ai <= ci + 1 || ai + 1 >= ep.len() { return .Err("malformed endpoint in nodes.conf") }
+        let addr = try { std.bytes.to_str(ep[0..ci])?.clone() } catch { std.Malformed { .. } => return .Err("invalid host utf8 in nodes.conf") }
+        let port_u = cluster_parse_u64(ep[ci + 1..ai])?
+        let bport_u = cluster_parse_u64(ep[ai + 1..ep.len()])?
+        if port_u > 65535 || bport_u > 65535 { return .Err("port out of range in nodes.conf") }
+        let flags: u16 = 0u16
+        let ftok = toks[2]
+        let fp: u64 = 0
+        while fp < ftok.len() {
+            let fst = fp
+            while fp < ftok.len() && ftok[fp] != ',' { fp += 1 }
+            let fl = ftok[fst..fp]
+            if fp < ftok.len() { fp += 1 }
+            if std.bytes.eq(fl, "myself") { flags = flags | CF_MYSELF; found_myself = true }
+            else if std.bytes.eq(fl, "master") { flags = flags | CF_MASTER }
+            else if std.bytes.eq(fl, "slave") { flags = flags | CF_REPLICA }
+            else if std.bytes.eq(fl, "fail?") { flags = flags | CF_PFAIL }
+            else if std.bytes.eq(fl, "fail") { flags = flags | CF_FAIL }
+            else if std.bytes.eq(fl, "handshake") { flags = flags | CF_HANDSHAKE }
+            else if std.bytes.eq(fl, "noaddr") { flags = flags | CF_NOADDR }
+        }
+        let mid_raw = if std.bytes.eq(toks[3], "-") { [] } else {
+            if !cluster_is_hex_id(toks[3]) { return .Err("invalid master id in nodes.conf") }
+            toks[3].clone()
+        }
+        let psent = cluster_parse_u64(toks[4])?.to_i64()
+        let precv = cluster_parse_u64(toks[5])?.to_i64()
+        let cfgep = cluster_parse_u64(toks[6])?
+        let link_st: u8 = if std.bytes.eq(toks[7], "connected") { 0u8 } else if std.bytes.eq(toks[7], "disconnected") { 1u8 } else { return .Err("invalid link state in nodes.conf") }
+        for ti in 8..toks.len() {
+            let st_tok = toks[ti]
+            if st_tok.len() >= 2 && st_tok[0] == '[' && st_tok[st_tok.len() - 1] == ']' { continue }
+            let dash: Option<u64> = .None
+            for bi in 0..st_tok.len() { if st_tok[bi] == '-' { dash = .Some(bi); break } }
+            match dash {
+                .None => {
+                    let sl = cluster_parse_u64(st_tok)?
+                    if sl >= CLUSTER_SLOTS { return .Err("slot out of range in nodes.conf") }
+                    if slot_owner_ids[sl] is .Some(_) { return .Err("duplicate slot in nodes.conf") }
+                    slot_owner_ids[sl] = .Some(toks[0].clone())
+                },
+                .Some(di) => {
+                    let a = cluster_parse_u64(st_tok[0..di])?
+                    let b = cluster_parse_u64(st_tok[di + 1..st_tok.len()])?
+                    if a > b || b >= CLUSTER_SLOTS { return .Err("invalid slot range in nodes.conf") }
+                    for sl in a..(b + 1) {
+                        if slot_owner_ids[sl] is .Some(_) { return .Err("duplicate slot in nodes.conf") }
+                        slot_owner_ids[sl] = .Some(toks[0].clone())
+                    }
+                },
+            }
+        }
+        parsed_nodes.push(ClusterNode {
+            id: toks[0].clone(),
+            addr,
+            port: port_u.to_u16(),
+            bus_port: bport_u.to_u16(),
+            flags,
+            config_epoch: cfgep,
+            ping_sent_ms: psent,
+            pong_recv_ms: precv,
+            link_state: link_st,
+        })
+        master_ids.push(move mid_raw)
+    }
+    if !seen_vars || !found_myself || parsed_nodes.is_empty() {
+        return .Err("incomplete nodes.conf")
+    }
+    c.nodes = move parsed_nodes
+    c.owners = Vec.filled(CLUSTER_SLOTS, CLUSTER_NO_NODE)
+    c.migrating = Vec.filled(CLUSTER_SLOTS, CLUSTER_NO_NODE)
+    c.importing = Vec.filled(CLUSTER_SLOTS, CLUSTER_NO_NODE)
+    if c.slot_keys_written.len() != CLUSTER_SLOTS { c.slot_keys_written = Vec.filled(CLUSTER_SLOTS, 0u64) }
+    if c.slot_cpu_usec.len() != CLUSTER_SLOTS { c.slot_cpu_usec = Vec.filled(CLUSTER_SLOTS, 0u64) }
+    if c.slot_net_bytes.len() != CLUSTER_SLOTS { c.slot_net_bytes = Vec.filled(CLUSTER_SLOTS, 0u64) }
+    c.current_epoch = cur_epoch
+    c.last_vote_epoch = last_vote
+    for i in 0..c.nodes.len() {
+        if (c.nodes[i].flags & CF_MYSELF) != 0u16 {
+            c.myself = i.to_u16()
+            c.bus_port = c.nodes[i].bus_port
+        }
+        if !master_ids[i].is_empty() {
+            if cluster_find_node_by_id(c, master_ids[i]) is .Some(mi) {
+                c.nodes[i].master_idx = mi
+            }
+        }
+    }
+    for sl in 0..CLUSTER_SLOTS {
+        if slot_owner_ids[sl] is .Some(oid) {
+            if cluster_find_node_by_id(c, oid) is .Some(ni) {
+                c.owners[sl] = ni
+            }
+        }
+    }
+    cluster_recompute_state(mut c)
+    .Ok(())
+}
+
+priv fn cluster_save_config(mut c: ClusterState, seq: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if c.config_file.is_empty() { return }
+    let data = cluster_format_nodes_conf(c)
+    write_file_atomic(c.config_file, data, seq)?
+    c.saveconfig_pending = false
+}
+
+test "cluster CRC16 vectors, hash tags, quorum, elections, and nodes.conf round-trip" {
+    assert cluster_crc16("123456789") == 0x31c3u16
+    assert cluster_key_slot("foo") == 12182u16
+    assert cluster_key_slot("{user1000}.following") == cluster_key_slot("{user1000}.followers")
+    assert cluster_key_slot("{}") == cluster_crc16("{}") & 0x3fffu16
+    assert cluster_key_slot("a{b}c{d}") == cluster_key_slot("b")
+
+    let c = ClusterState { enabled: true, config_file: "test_nodes.conf" }
+    let id0: [u8] = "0000000000000000000000000000000000000001"
+    let id1: [u8] = "0000000000000000000000000000000000000002"
+    let id2: [u8] = "0000000000000000000000000000000000000003"
+    let id3: [u8] = "0000000000000000000000000000000000000004"
+    cluster_init_myself(mut c, id0, "127.0.0.1", 7000u16, 17000u16)
+    c.nodes.push(ClusterNode { id: id1.to_vec(), addr: "127.0.0.1", port: 7001u16, bus_port: 17001u16, flags: CF_MASTER })
+    c.nodes.push(ClusterNode { id: id2.to_vec(), addr: "127.0.0.1", port: 7002u16, bus_port: 17002u16, flags: CF_MASTER })
+    // Replica of node 1.
+    c.nodes.push(ClusterNode { id: id3.to_vec(), addr: "127.0.0.1", port: 7003u16, bus_port: 17003u16, flags: CF_REPLICA, master_idx: 1u16 })
+    for s in 0..5500 { c.owners[s] = 0u16 }
+    for s in 5500..11000 { c.owners[s] = 1u16 }
+    for s in 11000..16384 { c.owners[s] = 2u16 }
+    cluster_recompute_state(mut c)
+    assert c.state_ok
+    assert cluster_count_voting_masters(c) == 3
+    assert cluster_quorum(c) == 2
+
+    // Empty master must not affect quorum.
+    let id4: [u8] = "0000000000000000000000000000000000000005"
+    c.nodes.push(ClusterNode { id: id4.to_vec(), addr: "127.0.0.1", port: 7004u16, bus_port: 17004u16, flags: CF_MASTER })
+    assert cluster_count_voting_masters(c) == 3
+    assert !cluster_record_pfail_report(mut c, 1u16, 4u16)
+    assert !cluster_record_pfail_report(mut c, 1u16, 0u16)
+    assert cluster_record_pfail_report(mut c, 1u16, 2u16)
+    assert (c.nodes[1].flags & CF_FAIL) != 0u16
+
+    // Strictly monotonic lastVoteEpoch prevents double voting.
+    provide { std.sys.MemFs() } {
+        assert cluster_grant_vote(mut c, 3u16, 5)
+        assert !cluster_grant_vote(mut c, 3u16, 5)
+        assert !cluster_grant_vote(mut c, 3u16, 4)
+        assert cluster_grant_vote(mut c, 3u16, 6)
+    }
+
+    // nodes.conf round-trip and corrupt refusal.
+    let txt = cluster_format_nodes_conf(c).to_str()?.clone()
+    let c2 = ClusterState { enabled: true }
+    assert cluster_parse_nodes_conf(mut c2, txt) is .Ok(())
+    assert c2.current_epoch == c.current_epoch
+    assert c2.last_vote_epoch == 6
+    assert c2.owners[12000] == 2u16
+    assert cluster_parse_nodes_conf(mut c2, "corrupt truncated line") is .Err(_)
+
+    // Rollback epochs when cluster_save_config fails (invalid path under MemFs).
+    c.config_file = "missing_dir/nodes.conf"
+    let pv = c.last_vote_epoch
+    let pe = c.current_epoch
+    provide { std.sys.MemFs() } {
+        assert !cluster_grant_vote(mut c, 3u16, 9)
+    }
+    assert c.last_vote_epoch == pv
+    assert c.current_epoch == pe
+}

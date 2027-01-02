@@ -1,0 +1,650 @@
+namespace x2b
+
+// Store types, EntryMeta packing, BytePool allocator, and hashing.
+
+// Entry is strictly 24 bytes: 8-byte EntryMeta, 8-byte key PoolRef, and 8-byte value/slot word.
+// SwissTable control arrays append a 32-byte mirror of slots 0..31 so u8x32 probing
+// can wrap around the table end without a branch or mask.
+
+const NO_EXPIRY: i64 = std.i64.MIN
+const ENTRY_OVERHEAD: u64 = 48
+
+// 256 KiB exceeds glibc's default mmap threshold so freed chunks unmap immediately.
+
+priv const META_HASH_MASK: u64 = 0xffffffffu64
+priv const META_KIND_SHIFT: u64 = 32
+priv const META_KIND_MASK: u64 = 0xfu64
+priv const META_EXP_SHIFT: u64 = 36
+priv const META_EXP_BIT: u64 = 1u64 << META_EXP_SHIFT
+priv const META_ACCESS_SHIFT: u64 = 37
+priv const META_ACCESS_MASK: u64 = 0x07ffffffu64
+priv const META_KEEP_LOW: u64 = 0x1fffffffffu64
+
+@derive(Copy)
+enum ValueKind {
+    StrBytes,
+    StrInt,
+    Hash,
+    List,
+    Set,
+    ZSet,
+    HashPacked,
+    ListPacked,
+    Hll,
+    Stream,
+    VectorSet,
+    Array,
+}
+
+@derive(Copy)
+struct WrongType {}
+
+@inline
+priv fn value_kind_code(k: ValueKind) -> u64 {
+    match k {
+        .StrBytes => 0u64,
+        .StrInt => 1u64,
+        .Hash => 2u64,
+        .List => 3u64,
+        .Set => 4u64,
+        .ZSet => 5u64,
+        .HashPacked => 6u64,
+        .ListPacked => 7u64,
+        .Hll => 8u64,
+        .Stream => 9u64,
+        .VectorSet => 10u64,
+        .Array => 11u64,
+    }
+}
+
+@inline
+priv fn value_kind_from_code(c: u64) -> ValueKind {
+    if c == 1u64 { .StrInt }
+    else if c == 2u64 { .Hash }
+    else if c == 3u64 { .List }
+    else if c == 4u64 { .Set }
+    else if c == 5u64 { .ZSet }
+    else if c == 6u64 { .HashPacked }
+    else if c == 7u64 { .ListPacked }
+    else if c == 8u64 { .Hll }
+    else if c == 9u64 { .Stream }
+    else if c == 10u64 { .VectorSet }
+    else if c == 11u64 { .Array }
+    else { .StrBytes }
+}
+
+fn value_kind_name(k: ValueKind) -> str {
+    match k {
+        .StrBytes | .StrInt | .Hll => "string",
+        .Hash | .HashPacked => "hash",
+        .List | .ListPacked => "list",
+        .Set => "set",
+        .ZSet => "zset",
+        .Stream => "stream",
+        .VectorSet => "vectorset",
+        .Array => "array",
+    }
+}
+
+priv const CTRL_EMPTY: u8 = 0u8
+priv const CTRL_TOMB: u8 = 1u8
+
+@derive(Copy)
+struct OutOfMemory {}
+
+
+@derive(Copy)
+@repr(transparent)
+struct EntryMeta {
+    raw: u64,
+}
+
+@inline
+fn EntryMeta.pack_kind(h32: u64, kind: ValueKind, acc: u64) -> EntryMeta {
+    EntryMeta { raw: ((acc & META_ACCESS_MASK) << META_ACCESS_SHIFT) | (value_kind_code(kind) << META_KIND_SHIFT) | (h32 & META_HASH_MASK) }
+}
+
+@inline
+fn EntryMeta.pack(h32: u64, is_int: bool, acc: u64) -> EntryMeta {
+    EntryMeta.pack_kind(h32, if is_int { .StrInt } else { .StrBytes }, acc)
+}
+
+@inline
+fn EntryMeta.h32(m: EntryMeta) -> u64 {
+    m.raw & META_HASH_MASK
+}
+
+@inline
+fn EntryMeta.kind(m: EntryMeta) -> ValueKind {
+    value_kind_from_code((m.raw >> META_KIND_SHIFT) & META_KIND_MASK)
+}
+
+@inline
+fn EntryMeta.is_int(m: EntryMeta) -> bool {
+    ((m.raw >> META_KIND_SHIFT) & META_KIND_MASK) == 1u64
+}
+
+@inline
+fn EntryMeta.is_string(m: EntryMeta) -> bool {
+    ((m.raw >> META_KIND_SHIFT) & META_KIND_MASK) <= 1u64
+}
+
+@inline
+fn EntryMeta.has_expiry(m: EntryMeta) -> bool {
+    (m.raw & META_EXP_BIT) != 0u64
+}
+
+@inline
+fn EntryMeta.with_expiry(m: EntryMeta, has_exp: bool) -> EntryMeta {
+    if has_exp {
+        EntryMeta { raw: m.raw | META_EXP_BIT }
+    } else {
+        EntryMeta { raw: m.raw & (0xffffffffffffffffu64 ^ META_EXP_BIT) }
+    }
+}
+
+@inline
+fn EntryMeta.access(m: EntryMeta) -> u64 {
+    (m.raw >> META_ACCESS_SHIFT) & META_ACCESS_MASK
+}
+
+@inline
+fn EntryMeta.with_access(m: EntryMeta, acc: u64) -> EntryMeta {
+    EntryMeta { raw: ((acc & META_ACCESS_MASK) << META_ACCESS_SHIFT) | (m.raw & META_KEEP_LOW) }
+}
+
+@inline
+fn EntryMeta.with_kind(m: EntryMeta, kind: ValueKind, acc: u64) -> EntryMeta {
+    let exp_bit = m.raw & META_EXP_BIT
+    EntryMeta { raw: ((acc & META_ACCESS_MASK) << META_ACCESS_SHIFT) | exp_bit | (value_kind_code(kind) << META_KIND_SHIFT) | (m.raw & META_HASH_MASK) }
+}
+
+
+@derive(Copy)
+struct FoundSlot {
+    entry: u64,
+    slot: u64,
+}
+
+
+@derive(Copy)
+struct Entry {
+    key_ref: PoolRef,
+    val_word: u64,
+    meta: EntryMeta,
+}
+
+struct Store {
+    entries: Vec<Entry> = [],
+    slots: Vec<u32> = [],
+    ctrl: Vec<u8> = [],
+    old_ctrl: Vec<u8> = [],
+    old_slots: Vec<u32> = [],
+    old_cap: u64 = 0,
+    old_count: u64 = 0,
+    rehash_idx: u64 = 0,
+    exp_heap: Vec<ExpNode> = [],
+    exp_pos: Map<u64, u64> = Map.new(),
+    pool: BytePool = BytePool {},
+    hashes: Vec<HashVal> = [],
+    free_hashes: Vec<u32> = [],
+    lists: Vec<ListVal> = [],
+    free_lists: Vec<u32> = [],
+    sets: Vec<SetVal> = [],
+    free_sets: Vec<u32> = [],
+    zsets: Vec<ZSetVal> = [],
+    free_zsets: Vec<u32> = [],
+    hlls: Vec<HllVal> = [],
+    free_hlls: Vec<u32> = [],
+    streams: Vec<StreamVal> = [],
+    free_streams: Vec<u32> = [],
+    vsets: Vec<VSetVal> = [],
+    free_vsets: Vec<u32> = [],
+    arrays: Vec<ArrayVal> = [],
+    free_arrays: Vec<u32> = [],
+    scratch: Vec<u8> = [],
+    sip_key: std.crypto.SipKey = std.crypto.SipKey.from_bytes([0u8; 16]),
+    compact_cursor: u64 = 0,
+    evict_rng: u64 = 0x9e3779b97f4a7c15u64,
+    peak_len: u64 = 0,
+    used_bytes: u64 = 0,
+    expiring_count: u64 = 0,
+    expiring_hashes: u64 = 0,
+    expiring_sets: u64 = 0,
+    hash_exp_cursor: u64 = 0,
+    expired_subkeys: u64 = 0,
+    expired_keys_active: u64 = 0,
+    keyspace_hits: u64 = 0,
+    keyspace_misses: u64 = 0,
+    watch_epoch: u64 = 0,
+    flush_epoch: u64 = 0,
+    watched_keys: Map<u64, WatchEntry> = Map.new(),
+    watch_clients: u64 = 0,
+    max_memory: u64 = 0,
+    eviction: EvictionPolicy = .NoEviction,
+    evicted_keys: u64 = 0,
+    write_seq: u64 = 0,
+    other_dbs_used: u64 = 0,
+    no_touch: bool = false,
+    track_events: bool = false,
+    evicted_or_expired_keys: Vec<Vec<u8>> = [],
+    scan_cursor: u64 = 0,
+    scan_active: bool = false,
+    scan_rdb: bool = false,
+    scan_revisit: Vec<u64> = [],
+    scan_emitted: Vec<u64> = [],
+    scan_cow_buf: std.bytes.Bytes = std.bytes.Bytes.new(),
+    scan_mono_now_ms: i64 = 0,
+    scan_wall_now_ms: i64 = 0,
+    is_replica: bool = false,
+    cluster_enabled: bool = false,
+    cluster_slot_counts: Vec<u32> = [],
+}
+
+priv fn scan_bit_get(store: Store, idx: u64) -> bool {
+    let w = idx >> 6
+    if w >= store.scan_emitted.len() { return false }
+    (store.scan_emitted[w] & (1u64 << (idx & 63u64))) != 0u64
+}
+
+priv fn scan_bit_set(mut store: Store, idx: u64) {
+    let w = idx >> 6
+    let need = w + 1
+    if store.scan_emitted.len() < need {
+        store.scan_emitted.reserve(need - store.scan_emitted.len())
+        while store.scan_emitted.len() < need {
+            store.scan_emitted.push(0u64)
+        }
+    }
+    store.scan_emitted[w] = store.scan_emitted[w] | (1u64 << (idx & 63u64))
+}
+
+priv fn scan_bit_clear(mut store: Store, idx: u64) {
+    let w = idx >> 6
+    if w >= store.scan_emitted.len() { return }
+    store.scan_emitted[w] = store.scan_emitted[w] & (0xffffffffffffffffu64 ^ (1u64 << (idx & 63u64)))
+}
+
+// CoW snapshot of an unvisited entry before its first mutation or deletion during BGREWRITEAOF.
+@cold
+priv fn scan_cow_entry(mut store: Store, idx: u64) {
+    if !store.scan_active || idx >= store.entries.len() { return }
+    if scan_bit_get(store, idx) { return }
+    scan_bit_set(mut store, idx)
+    if entry_is_expired(store, idx, store.scan_mono_now_ms) { return }
+    if hash_all_fields_expired(store, idx, store.scan_mono_now_ms) { return }
+    if set_all_members_expired(store, idx, store.scan_mono_now_ms) { return }
+    let cow = std.mem.replace(mut store.scan_cow_buf, std.bytes.Bytes.new())
+    if store.scan_rdb {
+        let item = std.bytes.Bytes.new()
+        if rdb_write_value(mut item, store, idx, store.scan_mono_now_ms, store.scan_wall_now_ms) {
+            rdb_append_item(mut cow, store, idx, item, store.scan_mono_now_ms, store.scan_wall_now_ms)
+        }
+    } else {
+        encode_compacted_entry(mut cow, store, idx, store.scan_mono_now_ms, store.scan_wall_now_ms)
+    }
+    store.scan_cow_buf = move cow
+}
+
+@cold
+priv fn scan_cow_key(mut store: Store, key: [u8]) {
+    if !store.scan_active { return }
+    let h32 = hash_key(store.sip_key, key)
+    if table_find_entry(store, key, h32) is .Some(found) {
+        scan_cow_entry(mut store, found.entry)
+    }
+}
+
+fn store_new(max_memory: u64, eviction: EvictionPolicy) -> Store needs { std.sys.Random } fails { std.os.Errno } {
+    let sip_key = std.crypto.SipKey.random()?
+    let evict_rng = sip_key.hash13("evict") | 1u64
+    Store { sip_key, evict_rng, max_memory, eviction }
+}
+
+
+@inline(always)
+@overflow(wrap)
+priv fn hash_key(sip_key: std.crypto.SipKey, key: [u8]) -> u64 {
+    let n = key.len()
+    let h = if n == 8 {
+        sip_key.hash13_le(std.bytes.load_u64_le(key, 0), 8)
+    } else if n == 4 {
+        sip_key.hash13_le(std.bytes.load_u32_le(key, 0).to_u64(), 4)
+    } else if n <= 8 {
+        let v: u64 = 0u64
+        for i in 0..n {
+            v = v | (key[i].to_u64() << (i * 8u64))
+        }
+        sip_key.hash13_le(v, n)
+    } else {
+        sip_key.hash13(key)
+    }
+    (h ^ (h >> 32)) & META_HASH_MASK
+}
+
+
+@inline(always)
+@overflow(wrap)
+fn abs_i64_to_u64(v: i64) -> u64 {
+    if v == std.i64.MIN {
+        0x8000000000000000u64
+    } else if v < 0 {
+        (0 - v).to_u64()
+    } else {
+        v.to_u64()
+    }
+}
+
+
+@inline
+fn table_cap(store: Store) -> u64 {
+    let n = store.ctrl.len()
+    if n <= 32 { 0 } else { n - 32 }
+}
+
+@inline
+@overflow(wrap)
+priv fn set_ctrl(mut ctrl: Vec<u8>, cap: u64, slot: u64, val: u8) requires cap >= 32 && slot < cap && ctrl.len() == cap + 32 {
+    ctrl[slot] = val
+    if slot < 32 {
+        ctrl[cap + slot] = val
+    }
+}
+
+@inline
+priv fn ctrl_tag(h32: u64) -> u8 {
+    ((h32 >> 24) | 0x80u64).to_u8()
+}
+
+@overflow(wrap)
+priv fn xorshift64(state: u64) -> u64 {
+    let s = if state == 0u64 { 0x9e3779b97f4a7c15u64 } else { state }
+    s = s ^ (s << 13)
+    s = s ^ (s >> 7)
+    s = s ^ (s << 17)
+    s
+}
+
+@inline
+fn store_len(store: Store) -> u64 {
+    store.entries.len()
+}
+
+fn entry_bytes_in_store(store: Store, idx: u64) -> u64 {
+    let e = store.entries[idx]
+    let k = e.meta.kind()
+    match k {
+        .StrBytes | .HashPacked | .ListPacked => ENTRY_OVERHEAD + e.key_ref.len() + ref_from_word(e.val_word).len(),
+        .StrInt => ENTRY_OVERHEAD + e.key_ref.len(),
+        .Hash => ENTRY_OVERHEAD + e.key_ref.len() + store.hashes[e.val_word].byte_cost,
+        .List => ENTRY_OVERHEAD + e.key_ref.len() + store.lists[e.val_word].byte_cost,
+        .Set => ENTRY_OVERHEAD + e.key_ref.len() + store.sets[e.val_word].byte_cost,
+        .ZSet => ENTRY_OVERHEAD + e.key_ref.len() + store.zsets[e.val_word].byte_cost,
+        .Hll => ENTRY_OVERHEAD + e.key_ref.len() + store.hlls[e.val_word].byte_cost,
+        .Stream => ENTRY_OVERHEAD + e.key_ref.len() + store.streams[e.val_word].byte_cost,
+        .VectorSet => ENTRY_OVERHEAD + e.key_ref.len() + store.vsets[e.val_word].byte_cost,
+        .Array => ENTRY_OVERHEAD + e.key_ref.len() + store.arrays[e.val_word].byte_cost,
+    }
+}
+
+priv fn alloc_hash_slot(mut store: Store, move h: HashVal) -> u32 {
+    if !store.free_hashes.is_empty() {
+        let last = store.free_hashes.len() - 1
+        let id = store.free_hashes[last]
+        store.free_hashes.truncate(last)
+        store.hashes[id.to_u64()] = move h
+        id
+    } else {
+        let id = store.hashes.len().to_u32()
+        store.hashes.push(move h)
+        id
+    }
+}
+
+priv fn alloc_list_slot(mut store: Store, move l: ListVal) -> u32 {
+    if !store.free_lists.is_empty() {
+        let last = store.free_lists.len() - 1
+        let id = store.free_lists[last]
+        store.free_lists.truncate(last)
+        store.lists[id.to_u64()] = move l
+        id
+    } else {
+        let id = store.lists.len().to_u32()
+        store.lists.push(move l)
+        id
+    }
+}
+
+priv fn alloc_set_slot(mut store: Store, move s: SetVal) -> u32 {
+    if !store.free_sets.is_empty() {
+        let last = store.free_sets.len() - 1
+        let id = store.free_sets[last]
+        store.free_sets.truncate(last)
+        store.sets[id.to_u64()] = move s
+        id
+    } else {
+        let id = store.sets.len().to_u32()
+        store.sets.push(move s)
+        id
+    }
+}
+
+priv fn alloc_zset_slot(mut store: Store, move z: ZSetVal) -> u32 {
+    if !store.free_zsets.is_empty() {
+        let last = store.free_zsets.len() - 1
+        let id = store.free_zsets[last]
+        store.free_zsets.truncate(last)
+        store.zsets[id.to_u64()] = move z
+        id
+    } else {
+        let id = store.zsets.len().to_u32()
+        store.zsets.push(move z)
+        id
+    }
+}
+
+priv fn alloc_hll_slot(mut store: Store, move h: HllVal) -> u32 {
+    if !store.free_hlls.is_empty() {
+        let last = store.free_hlls.len() - 1
+        let id = store.free_hlls[last]
+        store.free_hlls.truncate(last)
+        store.hlls[id.to_u64()] = move h
+        id
+    } else {
+        let id = store.hlls.len().to_u32()
+        store.hlls.push(move h)
+        id
+    }
+}
+
+priv fn alloc_stream_slot(mut store: Store, move s: StreamVal) -> u32 {
+    if !store.free_streams.is_empty() {
+        let last = store.free_streams.len() - 1
+        let id = store.free_streams[last]
+        store.free_streams.truncate(last)
+        store.streams[id.to_u64()] = move s
+        id
+    } else {
+        let id = store.streams.len().to_u32()
+        store.streams.push(move s)
+        id
+    }
+}
+
+priv fn alloc_vset_slot(mut store: Store, move vs: VSetVal) -> u32 {
+    if !store.free_vsets.is_empty() {
+        let last = store.free_vsets.len() - 1
+        let id = store.free_vsets[last]
+        store.free_vsets.truncate(last)
+        store.vsets[id.to_u64()] = move vs
+        id
+    } else {
+        let id = store.vsets.len().to_u32()
+        store.vsets.push(move vs)
+        id
+    }
+}
+
+priv fn alloc_array_slot(mut store: Store, move a: ArrayVal) -> u32 {
+    if !store.free_arrays.is_empty() {
+        let last = store.free_arrays.len() - 1
+        let id = store.free_arrays[last]
+        store.free_arrays.truncate(last)
+        store.arrays[id.to_u64()] = move a
+        id
+    } else {
+        let id = store.arrays.len().to_u32()
+        store.arrays.push(move a)
+        id
+    }
+}
+
+priv fn note_set_exp_transition(mut store: Store, old_cnt: u64, new_cnt: u64) {
+    if old_cnt == 0 && new_cnt > 0 {
+        store.expiring_sets += 1
+    } else if old_cnt > 0 && new_cnt == 0 && store.expiring_sets > 0 {
+        store.expiring_sets -= 1
+    }
+}
+
+priv fn release_payload_only(mut store: Store, kind: ValueKind, val_word: u64) -> u64 {
+    match kind {
+        .StrBytes | .HashPacked | .ListPacked => {
+            let r = ref_from_word(val_word)
+            let len = r.len()
+            pool_free(mut store.pool, r)
+            len
+        },
+        .StrInt => 0,
+        .Hash => {
+            let id = val_word
+            let cost = store.hashes[id].byte_cost
+            if store.hashes[id].field_exp_count > 0 && store.expiring_hashes > 0 {
+                store.expiring_hashes -= 1
+            }
+            hash_val_reset(mut store.hashes[id])
+            store.free_hashes.push(id.to_u32())
+            cost
+        },
+        .List => {
+            let id = val_word
+            let cost = store.lists[id].byte_cost
+            list_val_reset(mut store.lists[id])
+            store.free_lists.push(id.to_u32())
+            cost
+        },
+        .Set => {
+            let id = val_word
+            let cost = store.sets[id].byte_cost
+            if store.sets[id].member_exp_count > 0 && store.expiring_sets > 0 {
+                store.expiring_sets -= 1
+            }
+            set_val_reset(mut store.sets[id])
+            store.free_sets.push(id.to_u32())
+            cost
+        },
+        .ZSet => {
+            let id = val_word
+            let cost = store.zsets[id].byte_cost
+            zset_val_reset(mut store.zsets[id])
+            store.free_zsets.push(id.to_u32())
+            cost
+        },
+        .Hll => {
+            let id = val_word
+            let cost = store.hlls[id].byte_cost
+            hll_reset(mut store.hlls[id])
+            store.free_hlls.push(id.to_u32())
+            cost
+        },
+        .Stream => {
+            let id = val_word
+            let cost = store.streams[id].byte_cost
+            stream_reset(mut store.streams[id])
+            store.free_streams.push(id.to_u32())
+            cost
+        },
+        .VectorSet => {
+            let id = val_word
+            let cost = store.vsets[id].byte_cost
+            vset_reset(mut store.vsets[id])
+            store.free_vsets.push(id.to_u32())
+            cost
+        },
+        .Array => {
+            let id = val_word
+            let cost = store.arrays[id].byte_cost
+            array_reset(mut store.arrays[id])
+            store.free_arrays.push(id.to_u32())
+            cost
+        },
+    }
+}
+
+@inline
+priv fn cluster_slot_inc(mut store: Store, key: [u8]) {
+    if store.cluster_enabled && !store.cluster_slot_counts.is_empty() {
+        let sl = cluster_key_slot(key).to_u64()
+        store.cluster_slot_counts[sl] += 1u32
+    }
+}
+
+priv fn insert_raw_entry_with_hash(mut store: Store, key: [u8], h32: u64, kind: ValueKind, val_word: u64, payload_bytes: u64, expires_at_ms: i64, now_ms: i64) -> u64 {
+    table_ensure_cap(mut store)
+    let kref = pool_alloc(mut store.pool, key)
+    let idx = store.entries.len()
+    store.entries.push(Entry {
+        key_ref: kref,
+        val_word,
+        meta: EntryMeta.pack_kind(h32, kind, init_access(store.eviction, now_ms)),
+    })
+    if expires_at_ms != NO_EXPIRY {
+        exp_set_raw(mut store, idx, expires_at_ms)
+    }
+    table_insert_slot(mut store, idx, h32)
+    store.used_bytes += ENTRY_OVERHEAD + key.len() + payload_bytes
+    store.write_seq += 1
+    if store.scan_active {
+        scan_bit_set(mut store, idx)
+    }
+    if store.entries.len() > store.peak_len {
+        store.peak_len = store.entries.len()
+    }
+    cluster_slot_inc(mut store, key)
+    idx
+}
+
+priv fn insert_raw_entry(mut store: Store, key: [u8], kind: ValueKind, val_word: u64, payload_bytes: u64, expires_at_ms: i64, now_ms: i64) -> u64 {
+    let h32 = hash_key(store.sip_key, key)
+    insert_raw_entry_with_hash(mut store, key, h32, kind, val_word, payload_bytes, expires_at_ms, now_ms)
+}
+
+@inline
+fn entry_kind(store: Store, idx: u64) -> ValueKind {
+    store.entries[idx].meta.kind()
+}
+
+@inline
+fn entry_is_string(store: Store, idx: u64) -> bool {
+    store.entries[idx].meta.is_string()
+}
+
+@inline
+fn entry_key(store: Store, idx: u64) -> [u8] from { store } {
+    pool_slice(store.pool, store.entries[idx].key_ref)
+}
+
+@inline(always)
+fn entry_expiry(store: Store, idx: u64) -> i64 {
+    if !store.entries[idx].meta.has_expiry() { return NO_EXPIRY }
+    match exp_pos_get(store, idx) {
+        .Some(pos) => store.exp_heap[pos].deadline_ms,
+        .None => NO_EXPIRY,
+    }
+}
+
+@inline(always)
+fn entry_is_expired(store: Store, idx: u64, now_ms: i64) -> bool {
+    if now_ms == NO_EXPIRY || !store.entries[idx].meta.has_expiry() { return false }
+    now_ms >= entry_expiry(store, idx)
+}

@@ -1,0 +1,467 @@
+namespace x2b
+
+// Bitmap command handlers (GETBIT, SETBIT, BITCOUNT, BITPOS, BITOP, BITFIELD).
+
+priv fn exec_bitmap_cmd(
+    mut store: Store,
+    session: Session,
+    mut aof: Aof,
+    cmd: Cmd,
+    bytes: [u8],
+    spans: [Span],
+    now_ms: i64,
+    wall_offset_ms: i64,
+    limits: Limits,
+    mut out: std.bytes.Bytes,
+) fails { SyntaxError, InvalidInteger, OutOfMemory, WrongType } {
+    let count = spans.len()
+    match cmd {
+        .GetBit => {
+            if count != 3 { return wrong_arity(mut out, "getbit") }
+            let offset = integer(arg(bytes, spans, 2))?
+            if offset < 0 {
+                out.push_str("-ERR bit offset is not an integer or out of range\r\n")
+                return
+            }
+            let .Some(idx) = lookup(mut store, arg(bytes, spans, 1), now_ms) else {
+                number(mut out, 0)
+                return
+            }
+            let tmp = std.bytes.Bytes.new()
+            let val = bitmap_read_bytes(store, idx, mut tmp)?
+            let byte_idx = offset.to_u64() / 8
+            if byte_idx >= val.len() {
+                number(mut out, 0)
+                return
+            }
+            let bit: i64 = if (val[byte_idx] & bitmap_mask_bit(offset.to_u64() % 8)) != 0u8 { 1 } else { 0 }
+            number(mut out, bit)
+        },
+        .SetBit => {
+            if count != 4 { return wrong_arity(mut out, "setbit") }
+            let offset = integer(arg(bytes, spans, 2))?
+            let max_bits = (limits.bulk_limit * 8).to_i64()
+            if offset < 0 || offset >= max_bits {
+                out.push_str("-ERR bit offset is not an integer or out of range\r\n")
+                return
+            }
+            let bit_val = integer(arg(bytes, spans, 3))?
+            if bit_val != 0 && bit_val != 1 {
+                out.push_str("-ERR bit is not an integer or out of range\r\n")
+                return
+            }
+            let key = arg(bytes, spans, 1)
+            let byte_idx = offset.to_u64() / 8
+            let mask = bitmap_mask_bit(offset.to_u64() % 8)
+            let existing = lookup(mut store, key, now_ms)
+            let old_len: u64 = 0
+            let old_bit: i64 = 0
+            if existing is .Some(idx) {
+                let is_str_bytes = entry_kind(store, idx) is .StrBytes
+                if is_str_bytes {
+                    let vref = ref_from_word(store.entries[idx].val_word)
+                    if byte_idx < vref.len() {
+                        let cur_byte = pool_slice(store.pool, vref)[byte_idx]
+                        let old_b: i64 = if (cur_byte & mask) != 0u8 { 1 } else { 0 }
+                        let new_byte = if bit_val == 1 { cur_byte | mask } else { cur_byte & (mask ^ 0xffu8) }
+                        if new_byte != cur_byte {
+                            pool_set_byte(mut store.pool, vref, byte_idx, new_byte)
+                            note_key_mutated(mut store, key)
+                            if aof_enabled(aof) {
+                                aof_put(mut aof, key, entry_bytes_val(store, idx), wall_expiry(entry_expiry(store, idx), wall_offset_ms))
+                            }
+                        }
+                        number(mut out, old_b)
+                        return
+                    }
+                }
+                if !entry_is_string(store, idx) { fail WrongType {} }
+                old_len = entry_value_len(store, idx)
+            }
+            let new_len = if byte_idx + 1 > old_len { byte_idx + 1 } else { old_len }
+            if store.max_memory > 0 {
+                let delta = entry_growth_bytes(store, existing, key, new_len)
+                ensure_memory(mut store, mut aof, delta, now_ms, existing is .Some(_), key)?
+                existing = lookup(mut store, key, now_ms)
+            }
+            if existing is .Some(idx) {
+                let tmp = std.bytes.Bytes.new()
+                let cur = bitmap_read_bytes(store, idx, mut tmp)?
+                let byte = if byte_idx < cur.len() { cur[byte_idx] } else { 0u8 }
+                if (byte & mask) != 0u8 { old_bit = 1 }
+                let next = if bit_val == 1 { byte | mask } else { byte & (mask ^ 0xffu8) }
+                bitmap_patch(mut store, mut aof, idx, key, byte_idx, [next], now_ms, wall_offset_ms)
+            } else {
+                let buf: Vec<u8> = Vec.filled(new_len, 0u8)
+                if bit_val == 1 { buf[byte_idx] = mask }
+                set(mut store, key, buf, NO_EXPIRY, now_ms)
+                if aof_enabled(aof) { aof_put(mut aof, key, buf, NO_EXPIRY) }
+            }
+            number(mut out, old_bit)
+        },
+        .BitCount => {
+            if count != 2 && count != 4 && count != 5 {
+                if count == 3 {
+                    fail SyntaxError {}
+                }
+                return wrong_arity(mut out, "bitcount")
+            }
+            let bit_mode = if count == 5 { parse_bit_mode(bytes, spans, 4)? } else { false }
+            let .Some(idx) = lookup(mut store, arg(bytes, spans, 1), now_ms) else {
+                number(mut out, 0)
+                return
+            }
+            let tmp = std.bytes.Bytes.new()
+            let val = bitmap_read_bytes(store, idx, mut tmp)?
+            if val.len() == 0 {
+                number(mut out, 0)
+                return
+            }
+            if count == 2 {
+                number(mut out, simd_popcount_slice(val).to_i64())
+                return
+            }
+            let start_raw = integer(arg(bytes, spans, 2))?
+            let end_raw = integer(arg(bytes, spans, 3))?
+            if bit_mode {
+                let .Some((s, e)) = bitmap_clamp_range((val.len() * 8).to_i64(), start_raw, end_raw) else {
+                    number(mut out, 0)
+                    return
+                }
+                number(mut out, bitcount_bits(val, s, e).to_i64())
+            } else {
+                let .Some((s, e)) = bitmap_clamp_range(val.len().to_i64(), start_raw, end_raw) else {
+                    number(mut out, 0)
+                    return
+                }
+                number(mut out, simd_popcount_slice(val[s..e + 1]).to_i64())
+            }
+        },
+        .BitPos => {
+            if count < 3 || count > 6 { return wrong_arity(mut out, "bitpos") }
+            let bit_arg = integer(arg(bytes, spans, 2))?
+            if bit_arg != 0 && bit_arg != 1 {
+                out.push_str("-ERR The bit argument must be 1 or 0.\r\n")
+                return
+            }
+            let want_one = bit_arg == 1
+            let start_raw: i64 = if count >= 4 { integer(arg(bytes, spans, 3))? } else { 0 }
+            let has_end = count >= 5
+            let end_raw: i64 = if has_end { integer(arg(bytes, spans, 4))? } else { -1 }
+            let bit_mode = if count == 6 { parse_bit_mode(bytes, spans, 5)? } else { false }
+            let .Some(idx) = lookup(mut store, arg(bytes, spans, 1), now_ms) else {
+                number(mut out, if want_one { -1 } else { 0 })
+                return
+            }
+            let tmp = std.bytes.Bytes.new()
+            let val = bitmap_read_bytes(store, idx, mut tmp)?
+            if val.len() == 0 {
+                number(mut out, -1)
+                return
+            }
+            if bit_mode {
+                let nbits = (val.len() * 8).to_i64()
+                let .Some((s, e)) = bitmap_clamp_range(nbits, start_raw, end_raw) else {
+                    number(mut out, -1)
+                    return
+                }
+                match bitpos_bits(val, want_one, s, e) {
+                    .Some(pos) => number(mut out, pos.to_i64()),
+                    .None => number(mut out, -1),
+                }
+            } else {
+                let nbytes = val.len().to_i64()
+                let .Some((s, e)) = bitmap_clamp_range(nbytes, start_raw, end_raw) else {
+                    number(mut out, -1)
+                    return
+                }
+                match simd_bitpos_slice(val[s..e + 1], want_one) {
+                    .Some(rel) => number(mut out, (s * 8 + rel).to_i64()),
+                    .None => {
+                        if !want_one && !has_end {
+                            number(mut out, (val.len() * 8).to_i64())
+                        } else {
+                            number(mut out, -1)
+                        }
+                    },
+                }
+            }
+        },
+        .BitOp => {
+            if count < 4 { return wrong_arity(mut out, "bitop") }
+            let op_bytes = arg(bytes, spans, 1)
+            let is_not = eq_letters(op_bytes, "not")
+            let op: u8 = if eq_letters(op_bytes, "and") { 0u8 }
+                else if eq_letters(op_bytes, "or") { 1u8 }
+                else if eq_letters(op_bytes, "xor") { 2u8 }
+                else if is_not { 3u8 }
+                else if eq_letters(op_bytes, "diff") { 4u8 }
+                else if eq_ascii_ci(op_bytes, "diff1") { 5u8 }
+                else if eq_letters(op_bytes, "andor") { 6u8 }
+                else if eq_letters(op_bytes, "one") { 7u8 }
+                else { fail SyntaxError {} }
+            if is_not && count != 4 {
+                out.push_str("-ERR BITOP NOT must be called with a single source key.\r\n")
+                return
+            }
+            if (op == 4u8 || op == 5u8 || op == 6u8) && count < 5 {
+                let name = if op == 4u8 { "DIFF" } else if op == 5u8 { "DIFF1" } else { "ANDOR" }
+                out.push_str("-ERR BITOP $name must be called with at least 2 source keys.\r\n")
+                return
+            }
+            let destkey = arg(bytes, spans, 2)
+            let max_len: u64 = 0
+            // Validate all source keys and compute max result length.
+            for i in 3..count {
+                if lookup(mut store, arg(bytes, spans, i), now_ms) is .Some(idx) {
+                    if !entry_is_string(store, idx) { fail WrongType {} }
+                    let l = entry_value_len(store, idx)
+                    if l > max_len { max_len = l }
+                }
+            }
+            if max_len == 0 {
+                if lookup_slot(mut store, destkey, now_ms) is .Some(si) {
+                    remove_slot_and_shrink(mut store, si.entry, si.slot)
+                    aof_del(mut aof, destkey)
+                }
+                number(mut out, 0)
+                return
+            }
+            let result: Vec<u8> = []
+            if is_not {
+                let .Some(idx) = lookup(mut store, arg(bytes, spans, 3), now_ms) else {
+                    number(mut out, 0)
+                    return
+                }
+                let tmp = std.bytes.Bytes.new()
+                let src = bitmap_read_bytes(store, idx, mut tmp)?
+                result = bitop_not_simd(src)
+            } else if op == 5u8 || op == 6u8 {
+                result = Vec.filled(max_len, 0u8)
+                for i in 4..count {
+                    if lookup(mut store, arg(bytes, spans, i), now_ms) is .Some(idx) {
+                        let tmp = std.bytes.Bytes.new()
+                        let src = bitmap_read_bytes(store, idx, mut tmp)?
+                        bitop_apply_simd(mut result, src, 1u8)
+                    }
+                }
+                let first_opt = lookup(mut store, arg(bytes, spans, 3), now_ms)
+                match first_opt {
+                    .Some(idx) => {
+                        let tmp = std.bytes.Bytes.new()
+                        let k0 = bitmap_read_bytes(store, idx, mut tmp)?
+                        if op == 5u8 {
+                            bitop_apply_simd(mut result, k0, 4u8)
+                        } else {
+                            bitop_apply_simd(mut result, k0, 0u8)
+                        }
+                    },
+                    .None => {
+                        if op == 6u8 {
+                            let empty: [u8] = ""
+                            bitop_apply_simd(mut result, empty, 0u8)
+                        }
+                    },
+                }
+            } else if op == 7u8 {
+                let once: Vec<u8> = Vec.filled(max_len, 0u8)
+                let multi: Vec<u8> = Vec.filled(max_len, 0u8)
+                if lookup(mut store, arg(bytes, spans, 3), now_ms) is .Some(idx) {
+                    let tmp = std.bytes.Bytes.new()
+                    let k0 = bitmap_read_bytes(store, idx, mut tmp)?
+                    if k0.len() > 0 {
+                        std.Vec.copy_from_slice(mut once, 0, k0, 0, k0.len())
+                    }
+                }
+                for i in 4..count {
+                    if lookup(mut store, arg(bytes, spans, i), now_ms) is .Some(idx) {
+                        let tmp = std.bytes.Bytes.new()
+                        let src = bitmap_read_bytes(store, idx, mut tmp)?
+                        bitop_one_simd(mut once, mut multi, src)
+                    }
+                }
+                result = move once
+            } else {
+                result = Vec.filled(max_len, 0u8)
+                let first_idx = lookup(mut store, arg(bytes, spans, 3), now_ms)
+                if first_idx is .Some(idx) {
+                    let tmp = std.bytes.Bytes.new()
+                    let src = bitmap_read_bytes(store, idx, mut tmp)?
+                    if src.len() > 0 {
+                        std.Vec.copy_from_slice(mut result, 0, src, 0, src.len())
+                    }
+                }
+                for i in 4..count {
+                    let cur_opt = lookup(mut store, arg(bytes, spans, i), now_ms)
+                    match cur_opt {
+                        .Some(idx) => {
+                            let tmp = std.bytes.Bytes.new()
+                            let src = bitmap_read_bytes(store, idx, mut tmp)?
+                            bitop_apply_simd(mut result, src, op)
+                        },
+                        .None => {
+                            if op == 0u8 {
+                                let empty: [u8] = ""
+                                bitop_apply_simd(mut result, empty, 0u8)
+                            }
+                        },
+                    }
+                }
+            }
+            let existing = lookup(mut store, destkey, now_ms)
+            if store.max_memory > 0 {
+                let delta = entry_growth_bytes(store, existing, destkey, result.len())
+                ensure_memory(mut store, mut aof, delta, now_ms, existing is .Some(_), destkey)?
+            }
+            set(mut store, destkey, result, NO_EXPIRY, now_ms)
+            if aof_enabled(aof) {
+                aof_put(mut aof, destkey, result, NO_EXPIRY)
+            }
+            number(mut out, result.len().to_i64())
+        },
+        .BitField | .BitFieldRo => {
+            let is_ro = cmd is .BitFieldRo
+            if count < 2 { return wrong_arity(mut out, cmd_name(cmd)) }
+            let key = arg(bytes, spans, 1)
+            let ops: Vec<BitfieldOp> = []
+            let overflow: u8 = 0u8
+            let max_write_bytes: u64 = 0
+            let first = std.u64.MAX
+            let last: u64 = 0
+            let p: u64 = 2
+            while p < count {
+                let sub = arg(bytes, spans, p)
+                let read = eq_letters(sub, "get")
+                let write = eq_letters(sub, "set")
+                if read || write || eq_letters(sub, "incrby") {
+                    if is_ro && !read {
+                        out.push_str("-ERR BITFIELD_RO only supports the GET subcommand\r\n")
+                        return
+                    }
+                    let width: u64 = if read { 3 } else { 4 }
+                    if p + width > count { fail SyntaxError {} }
+                    let .Some((signed, bits)) = bf_parse_type(arg(bytes, spans, p + 1)) else {
+                        out.push_str("-ERR Invalid bitfield type. Use something like i16 u8. Note that u64 is not supported but i64 is.\r\n")
+                        return
+                    }
+                    let .Some(offset) = bf_parse_offset(arg(bytes, spans, p + 2), bits) else {
+                        out.push_str("-ERR bit offset is not an integer or out of range\r\n")
+                        return
+                    }
+                    let bw = bits.to_u64()
+                    if offset > std.u64.MAX - bw - 7 {
+                        out.push_str("-ERR value exceeds limit\r\n")
+                        return
+                    }
+                    let end_bytes = (offset + bw + 7) / 8
+                    if offset / 8 < first { first = offset / 8 }
+                    if end_bytes > last { last = end_bytes }
+                    if end_bytes > limits.bulk_limit {
+                        out.push_str("-ERR value exceeds limit\r\n")
+                        return
+                    }
+                    let val = if read { 0i64 } else { integer(arg(bytes, spans, p + 3))? }
+                    let kind: u8 = if read { 0u8 } else if write { 1u8 } else { 2u8 }
+                    ops.push(BitfieldOp { kind, signed, bits, offset, value: val, overflow })
+                    if !read && end_bytes > max_write_bytes { max_write_bytes = end_bytes }
+                    p += width
+                } else if eq_letters(sub, "overflow") {
+                    if is_ro {
+                        out.push_str("-ERR BITFIELD_RO only supports the GET subcommand\r\n")
+                        return
+                    }
+                    if p + 1 >= count { fail SyntaxError {} }
+                    let mode_s = arg(bytes, spans, p + 1)
+                    overflow = if eq_letters(mode_s, "wrap") { 0u8 }
+                        else if eq_letters(mode_s, "sat") { 1u8 }
+                        else if eq_letters(mode_s, "fail") { 2u8 }
+                        else { fail SyntaxError {} }
+                    p += 2
+                } else {
+                    fail SyntaxError {}
+                }
+            }
+            let existing = lookup(mut store, key, now_ms)
+            let old_len: u64 = 0
+            if existing is .Some(idx) {
+                if !entry_is_string(store, idx) { fail WrongType {} }
+                old_len = entry_value_len(store, idx)
+            }
+            let has_writes = max_write_bytes > 0
+            let target_len = if max_write_bytes > old_len { max_write_bytes } else { old_len }
+            if has_writes && store.max_memory > 0 {
+                let delta = entry_growth_bytes(store, existing, key, target_len)
+                ensure_memory(mut store, mut aof, delta, now_ms, existing is .Some(_), key)?
+                existing = lookup(mut store, key, now_ms)
+                old_len = if existing is .Some(idx) { entry_value_len(store, idx) } else { 0 }
+                target_len = if max_write_bytes > old_len { max_write_bytes } else { old_len }
+            }
+            // Stage only the touched bytes until the reply fits.
+            let start = if has_writes && existing is .Some(_) { first } else { 0 }
+            let end = if last < target_len { last } else { target_len }
+            let buf: Vec<u8> = []
+            let tmp_src = std.bytes.Bytes.new()
+            let cur_ro: [u8] = ""
+            if existing is .Some(idx) {
+                let cur = bitmap_read_bytes(store, idx, mut tmp_src)?
+                if has_writes {
+                    if start < cur.len() {
+                        let stop = if end < cur.len() { end } else { cur.len() }
+                        buf.push_bytes(cur[start..stop])
+                    }
+                } else {
+                    cur_ro = cur
+                }
+            }
+            let resp = std.bytes.Bytes.new()
+            if has_writes { buf.resize_u8(end - start, 0u8) }
+            let n_replies = ops.len()
+            resp.push_str("*$n_replies\r\n")
+            // Redis extends the string before checking INCRBY overflow.
+            let changed = target_len > old_len
+            for op in ops {
+                let raw = if has_writes {
+                    bf_get_bits(buf, op.offset - start * 8, op.bits)
+                } else {
+                    bf_get_bits(cur_ro, op.offset, op.bits)
+                }
+                let value = op.value.to_u64()
+                let apply = op.kind == 1u8
+                if op.kind != 2u8 {
+                    number(mut resp, if op.signed { bf_sign_extend(raw, op.bits) } else { raw.to_i64() })
+                } else {
+                    let result: Option<u64> = if op.signed {
+                        match bf_incr_signed(raw, op.value, op.bits, op.overflow) {
+                            .Some(next) => .Some(next.to_u64()),
+                            .None => .None,
+                        }
+                    } else {
+                        bf_incr_unsigned(raw, op.value, op.bits, op.overflow)
+                    }
+                    if result is .Some(next) {
+                        number(mut resp, next.to_i64())
+                        value = next
+                        apply = true
+                    } else {
+                        write_null(mut resp, session.proto)
+                    }
+                }
+                if apply && bf_set_bits(mut buf, op.offset - start * 8, op.bits, value) { changed = true }
+                if resp.len() > limits.reply_limit {
+                    out.push_str("-ERR reply exceeds limit\r\n")
+                    return
+                }
+            }
+            if changed {
+                if existing is .Some(idx) {
+                    bitmap_patch(mut store, mut aof, idx, key, start, buf, now_ms, wall_offset_ms)
+                } else {
+                    set(mut store, key, buf, NO_EXPIRY, now_ms)
+                    if aof_enabled(aof) { aof_put(mut aof, key, buf, NO_EXPIRY) }
+                }
+            }
+            out.push_bytes(resp)
+        },
+        _ => {},
+    }
+}

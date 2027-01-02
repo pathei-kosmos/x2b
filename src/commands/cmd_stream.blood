@@ -1,0 +1,490 @@
+namespace x2b
+
+// Stream command handlers (XADD, XLEN, XRANGE, XDEL, XTRIM, XSETID, XINFO, XDELEX, XACKDEL).
+
+@cold
+priv fn exec_stream_cmd(
+    mut store: Store,
+    mut session: Session,
+    mut aof: Aof,
+    mut ctrl: ServerControl,
+    cmd: Cmd,
+    bytes: [u8],
+    spans: [Span],
+    now_ms: i64,
+    wall_offset_ms: i64,
+    in_tx_exec: bool,
+    mut out: std.bytes.Bytes,
+) fails { SyntaxError, InvalidInteger, OutOfMemory, WrongType } {
+    let count = spans.len()
+    let reply_limit = ctrl.limits.reply_limit
+    let wall_now_ms = now_ms + wall_offset_ms
+    match cmd {
+        .Xadd => {
+            if count < 5 { return wrong_arity(mut out, "xadd") }
+            let key = arg(bytes, spans, 1)
+            let nomkstream = false
+            let pos: u64 = 2
+            if pos < count && eq_letters(arg(bytes, spans, pos), "nomkstream") {
+                nomkstream = true
+                pos += 1
+            }
+            let has_idmp = false
+            let idmp_auto = false
+            let idmp_pid: Vec<u8> = []
+            let idmp_iid: Vec<u8> = []
+            if pos < count && eq_letters(arg(bytes, spans, pos), "idmpauto") {
+                if pos + 1 >= count { fail SyntaxError {} }
+                has_idmp = true
+                idmp_auto = true
+                idmp_pid = arg(bytes, spans, pos + 1).to_vec()
+                pos += 2
+            } else if pos < count && eq_letters(arg(bytes, spans, pos), "idmp") {
+                if pos + 2 >= count { fail SyntaxError {} }
+                has_idmp = true
+                idmp_pid = arg(bytes, spans, pos + 1).to_vec()
+                idmp_iid = arg(bytes, spans, pos + 2).to_vec()
+                pos += 3
+            }
+            let (has_trim, is_maxlen, threshold, min_id, approx, limit) = stream_parse_trim_opts(bytes, spans, mut pos, count)?
+            if pos >= count { fail SyntaxError {} }
+            let id_spec = arg(bytes, spans, pos)
+            pos += 1
+            let rem = count - pos
+            if rem < 2 || rem % 2 != 0 { return wrong_arity(mut out, "xadd") }
+            let existing = lookup(mut store, key, now_ms)
+            if existing is .Some(idx) && !(entry_kind(store, idx) is .Stream) { fail WrongType {} }
+            if nomkstream && existing is .None {
+                write_null(mut out, session.proto)
+                return
+            }
+            let fields: Vec<Vec<u8>> = Vec.with_capacity(rem / 2)
+            let vals: Vec<Vec<u8>> = Vec.with_capacity(rem / 2)
+            let payload = rem / 2 * 6
+            let dict_bytes = rem / 2 * 8
+            let fi = pos
+            while fi + 1 < count {
+                let f = arg(bytes, spans, fi)
+                let v = arg(bytes, spans, fi + 1)
+                payload += v.len()
+                dict_bytes += f.len()
+                fields.push(f.to_vec())
+                vals.push(v.to_vec())
+                fi += 2
+            }
+            if has_idmp && idmp_auto {
+                idmp_iid = stream_auto_iid(fields, vals)
+            }
+            if has_idmp {
+                if existing is .Some(idx) {
+                    let sid = store.entries[idx].val_word
+                    if stream_idmp_find(store.streams[sid], idmp_pid, idmp_iid) is .Some(dup_id) {
+                        bulk(mut out, sid_format(dup_id))
+                        return
+                    }
+                }
+            }
+            let cur_s_ref: Option<u64> = match existing {
+                .Some(idx) => .Some(store.entries[idx].val_word),
+                .None => .None,
+            }
+            let temp_empty = StreamVal {}
+            let id_res = match cur_s_ref {
+                .Some(sid) => stream_generate_id(store.streams[sid], id_spec, wall_now_ms),
+                .None => stream_generate_id(temp_empty, id_spec, wall_now_ms),
+            }
+            let .Some((new_id, ok_order)) = id_res else {
+                out.push_str("-ERR Invalid stream ID specified as stream command argument\r\n")
+                return
+            }
+            if !ok_order {
+                if sid_is_zero(new_id) {
+                    out.push_str("-ERR The ID specified in XADD must be greater than 0-0\r\n")
+                } else {
+                    out.push_str("-ERR The ID specified in XADD is equal or smaller than the target stream top item\r\n")
+                }
+                return
+            }
+            if store.max_memory > 0 {
+                let delta = 64 + 32 + payload + dict_bytes
+                if has_idmp { delta += 32 + idmp_pid.len() + idmp_iid.len() }
+                let freed: u64 = 0
+                if cur_s_ref is .None {
+                    delta += ENTRY_OVERHEAD + key.len() + 64
+                } else if !fits_memory(store, delta) && cur_s_ref is .Some(sid) {
+                    // Field reuse only matters near the memory limit.
+                    let s = store.streams[sid]
+                    if has_idmp && s.idmp.len() == STREAM_IDMP_MAX {
+                        let old = s.idmp[s.idmp_head]
+                        freed = 32 + old.pid.len() + old.iid.len()
+                    }
+                    if !s.blocks.is_empty() {
+                        let last = s.blocks[s.blocks.len() - 1]
+                        if block_can_fit_entry(last, fields, payload) {
+                            freed += 64
+                            for f in fields {
+                                if block_find_field(last, f) is .Some(_) { freed += 8 + f.len() }
+                            }
+                        }
+                    }
+                }
+                if delta > freed && !fits_memory(store, delta - freed) {
+                    ensure_memory(mut store, mut aof, delta - freed, now_ms, existing is .Some(_), key)?
+                    existing = lookup(mut store, key, now_ms)
+                }
+            }
+            let is_new = existing is .None
+            let wrap_tx = !aof.in_tx && aof_enabled(aof) && (has_trim || is_new || has_idmp)
+            if wrap_tx { aof_tx_begin(mut aof) }
+            defer if wrap_tx { aof_tx_commit(mut aof) }
+            match existing {
+                .Some(idx) => {
+                    let sid = store.entries[idx].val_word
+                    let old_cost = store.streams[sid].byte_cost
+                    stream_append_kv(mut store.streams[sid], new_id, fields, vals)?
+                    if has_idmp {
+                        stream_idmp_put(mut store.streams[sid], idmp_pid, idmp_iid, new_id)
+                    }
+                    if has_trim {
+                        let _ = stream_trim(mut store.streams[sid], is_maxlen, threshold, min_id, approx, limit)
+                    }
+                    adjust_used_bytes(mut store, old_cost, store.streams[sid].byte_cost)
+                    touch_entry(mut store, idx, now_ms)
+                    note_key_mutated(mut store, key)
+                },
+                .None => {
+                    let ns = StreamVal {}
+                    stream_append_kv(mut ns, new_id, fields, vals)?
+                    if has_idmp {
+                        stream_idmp_put(mut ns, idmp_pid, idmp_iid, new_id)
+                    }
+                    if has_trim {
+                        let _ = stream_trim(mut ns, is_maxlen, threshold, min_id, approx, limit)
+                    }
+                    let cost = ns.byte_cost
+                    let sid = alloc_stream_slot(mut store, move ns)
+                    let _ = insert_raw_entry(mut store, key, .Stream, sid.to_u64(), cost, NO_EXPIRY, now_ms)
+                    note_key_mutated(mut store, key)
+                },
+            }
+            if is_new { aof_del(mut aof, key) }
+            aof_xadd(mut aof, key, new_id, fields, vals)
+            if has_idmp && aof_enabled(aof) { encode_xidmp(mut aof.tx_buf, key, new_id, idmp_pid, idmp_iid) }
+            if has_trim {
+                aof_xtrim(mut aof, key, is_maxlen, approx, threshold, min_id, limit)
+            }
+            bulk(mut out, sid_format(new_id))
+        },
+        .Xlen => {
+            if count != 2 { return wrong_arity(mut out, "xlen") }
+            let .Some(idx) = lookup(mut store, arg(bytes, spans, 1), now_ms) else {
+                number(mut out, 0)
+                return
+            }
+            if !(entry_kind(store, idx) is .Stream) { fail WrongType {} }
+            number(mut out, store.streams[store.entries[idx].val_word].length.to_i64())
+        },
+        .Xrange | .XrevRange => {
+            let rev = cmd is .XrevRange
+            if count != 4 && count != 6 { return wrong_arity(mut out, cmd_name(cmd)) }
+            let key = arg(bytes, spans, 1)
+            let raw_a = arg(bytes, spans, 2)
+            let raw_b = arg(bytes, spans, 3)
+            let .Some((s_id, s_excl)) = sid_parse_range(if rev { raw_b } else { raw_a }, false) else {
+                out.push_str("-ERR Invalid stream ID specified as stream command argument\r\n")
+                return
+            }
+            let .Some((e_id, e_excl)) = sid_parse_range(if rev { raw_a } else { raw_b }, true) else {
+                out.push_str("-ERR Invalid stream ID specified as stream command argument\r\n")
+                return
+            }
+            let has_count = false
+            let max_count: u64 = 0
+            if count == 6 {
+                if !eq_letters(arg(bytes, spans, 4), "count") { fail SyntaxError {} }
+                let ci = integer(arg(bytes, spans, 5))?
+                if ci < 0 { fail InvalidInteger {} }
+                has_count = true
+                max_count = ci.to_u64()
+            }
+            let .Some(idx) = lookup(mut store, key, now_ms) else {
+                out.push_str("*0\r\n")
+                return
+            }
+            if !(entry_kind(store, idx) is .Stream) { fail WrongType {} }
+            stream_write_range(store.streams[store.entries[idx].val_word], s_id, s_excl, e_id, e_excl, rev, has_count, max_count, reply_limit, mut out)
+        },
+        .Xdel => {
+            if count < 3 { return wrong_arity(mut out, "xdel") }
+            let key = arg(bytes, spans, 1)
+            let .Some(idx) = lookup(mut store, key, now_ms) else {
+                number(mut out, 0)
+                return
+            }
+            if !(entry_kind(store, idx) is .Stream) { fail WrongType {} }
+            let parsed_ids: Vec<StreamId> = Vec.with_capacity(count - 2)
+            for i in 2..count {
+                let .Some(id) = sid_parse(arg(bytes, spans, i)) else {
+                    out.push_str("-ERR Invalid stream ID specified as stream command argument\r\n")
+                    return
+                }
+                parsed_ids.push(id)
+            }
+            let sid = store.entries[idx].val_word
+            let deleted: i64 = 0
+            let wrap_tx = !aof.in_tx && aof_enabled(aof) && parsed_ids.len() > 1
+            if wrap_tx { aof_tx_begin(mut aof) }
+            defer if wrap_tx { aof_tx_commit(mut aof) }
+            for id in parsed_ids {
+                let old_cost = store.streams[sid].byte_cost
+                if stream_del_id(mut store.streams[sid], id) {
+                    adjust_used_bytes(mut store, old_cost, store.streams[sid].byte_cost)
+                    aof_xdel(mut aof, key, id)
+                    deleted += 1
+                }
+            }
+            if deleted > 0 { note_key_mutated(mut store, key) }
+            number(mut out, deleted)
+        },
+        .Xtrim => {
+            if count < 4 { return wrong_arity(mut out, "xtrim") }
+            let key = arg(bytes, spans, 1)
+            let pos: u64 = 2
+            let (has_trim, is_maxlen, threshold, min_id, approx, limit) = stream_parse_trim_opts(bytes, spans, mut pos, count)?
+            if !has_trim || pos != count { fail SyntaxError {} }
+            let .Some(idx) = lookup(mut store, key, now_ms) else {
+                number(mut out, 0)
+                return
+            }
+            if !(entry_kind(store, idx) is .Stream) { fail WrongType {} }
+            let sid = store.entries[idx].val_word
+            let old_cost = store.streams[sid].byte_cost
+            let removed = stream_trim(mut store.streams[sid], is_maxlen, threshold, min_id, approx, limit)
+            adjust_used_bytes(mut store, old_cost, store.streams[sid].byte_cost)
+            if removed > 0 {
+                aof_xtrim(mut aof, key, is_maxlen, approx, threshold, min_id, limit)
+                note_key_mutated(mut store, key)
+            }
+            number(mut out, removed.to_i64())
+        },
+        .XsetId => {
+            if count < 3 { return wrong_arity(mut out, "xsetid") }
+            let key = arg(bytes, spans, 1)
+            let .Some(last_id) = sid_parse(arg(bytes, spans, 2)) else {
+                out.push_str("-ERR Invalid stream ID specified as stream command argument\r\n")
+                return
+            }
+            let has_ea = false
+            let ea: u64 = 0
+            let has_md = false
+            let md = sid_zero()
+            let p: u64 = 3
+            while p < count {
+                let opt = arg(bytes, spans, p)
+                if eq_letters(opt, "entriesadded") {
+                    if p + 1 >= count { fail SyntaxError {} }
+                    let v = integer(arg(bytes, spans, p + 1))?
+                    if v < 0 { fail InvalidInteger {} }
+                    has_ea = true
+                    ea = v.to_u64()
+                    p += 2
+                } else if eq_letters(opt, "maxdeletedid") {
+                    if p + 1 >= count { fail SyntaxError {} }
+                    let .Some(idv) = sid_parse(arg(bytes, spans, p + 1)) else { fail SyntaxError {} }
+                    has_md = true
+                    md = idv
+                    p += 2
+                } else {
+                    fail SyntaxError {}
+                }
+            }
+            let .Some(idx) = lookup(mut store, key, now_ms) else {
+                out.push_str("-ERR no such key\r\n")
+                return
+            }
+            if !(entry_kind(store, idx) is .Stream) { fail WrongType {} }
+            let sid = store.entries[idx].val_word
+            if sid_cmp(last_id, store.streams[sid].last_id) < 0 {
+                out.push_str("-ERR The ID specified in XSETID is smaller than the target stream top item\r\n")
+                return
+            }
+            store.streams[sid].last_id = last_id
+            if has_ea { store.streams[sid].entries_added = ea }
+            if has_md { store.streams[sid].max_deleted_id = md }
+            aof_xsetid(mut aof, key, last_id, has_ea, ea, has_md, md)
+            note_key_mutated(mut store, key)
+            out.push_str("+OK\r\n")
+        },
+        .Xinfo => {
+            if count < 3 { return wrong_arity(mut out, "xinfo") }
+            let sub = arg(bytes, spans, 1)
+            let key = arg(bytes, spans, 2)
+            let .Some(idx) = lookup(mut store, key, now_ms) else {
+                out.push_str("-ERR no such key\r\n")
+                return
+            }
+            if !(entry_kind(store, idx) is .Stream) { fail WrongType {} }
+            let s = store.streams[store.entries[idx].val_word]
+            let out_start = out.len()
+            if eq_letters(sub, "stream") {
+                write_map_header(mut out, 6, session.proto)
+                out.push_str("$6\r\nlength\r\n")
+                number(mut out, s.length.to_i64())
+                out.push_str("$6\r\ngroups\r\n")
+                number(mut out, s.groups.len().to_i64())
+                out.push_str("$17\r\nlast-generated-id\r\n")
+                bulk(mut out, sid_format(s.last_id))
+                bulk(mut out, "max-deleted-entry-id")
+                bulk(mut out, sid_format(s.max_deleted_id))
+                out.push_str("$13\r\nentries-added\r\n")
+                number(mut out, s.entries_added.to_i64())
+                out.push_str("$11\r\nfirst-entry\r\n")
+                if !s.blocks.is_empty() && s.length > 0 {
+                    let found_first = false
+                    for blk in s.blocks {
+                        for sl in blk.entries {
+                            if !sl.deleted {
+                                stream_write_entry(mut out, blk, sl)
+                                found_first = true
+                                break
+                            }
+                        }
+                        if found_first { break }
+                    }
+                    if !found_first { write_null(mut out, session.proto) }
+                } else {
+                    write_null(mut out, session.proto)
+                }
+                if check_reply_limit(mut out, out_start, reply_limit) { return }
+            } else if eq_letters(sub, "groups") {
+                out.push_str("*${s.groups.len()}\r\n")
+                for g in s.groups {
+                    write_map_header(mut out, 5, session.proto)
+                    out.push_str("$4\r\nname\r\n")
+                    bulk(mut out, g.name)
+                    out.push_str("$9\r\nconsumers\r\n")
+                    number(mut out, g.consumers.len().to_i64())
+                    out.push_str("$7\r\npending\r\n")
+                    number(mut out, g.pel.len().to_i64())
+                    out.push_str("$17\r\nlast-delivered-id\r\n")
+                    bulk(mut out, sid_format(g.last_id))
+                    out.push_str("$12\r\nentries-read\r\n")
+                    number(mut out, g.entries_read.to_i64())
+                    if check_reply_limit(mut out, out_start, reply_limit) { return }
+                }
+            } else if eq_letters(sub, "consumers") {
+                if count != 4 { return wrong_arity(mut out, "xinfo|consumers") }
+                let gname = arg(bytes, spans, 3)
+                let .Some(gi) = stream_find_group(s, gname) else {
+                    out.push_str("-NOGROUP No such consumer group '")
+                    out.push_bytes(gname)
+                    out.push_str("' for key name\r\n")
+                    return
+                }
+                let g = s.groups[gi]
+                out.push_str("*${g.consumers.len()}\r\n")
+                for c in g.consumers {
+                    write_map_header(mut out, 4, session.proto)
+                    out.push_str("$4\r\nname\r\n")
+                    bulk(mut out, c.name)
+                    out.push_str("$7\r\npending\r\n")
+                    number(mut out, c.pel_count.to_i64())
+                    out.push_str("$4\r\nidle\r\n")
+                    number(mut out, if now_ms > c.seen_ms { now_ms - c.seen_ms } else { 0 })
+                    out.push_str("$8\r\ninactive\r\n")
+                    number(mut out, if now_ms > c.active_ms { now_ms - c.active_ms } else { 0 })
+                    if check_reply_limit(mut out, out_start, reply_limit) { return }
+                }
+            } else {
+                fail SyntaxError {}
+            }
+        },
+        .Xgroup | .Xread | .XreadGroup | .Xack | .Xpending | .Xclaim | .XautoClaim => exec_stream_group_cmd(mut store, mut session, mut aof, mut ctrl, cmd, bytes, spans, now_ms, wall_offset_ms, in_tx_exec, mut out)?,
+        .Xdelex | .Xackdel => {
+            let is_ackdel = cmd is .Xackdel
+            if count < (if is_ackdel { 6 } else { 5 }) { return wrong_arity(mut out, cmd_name(cmd)) }
+            let key = arg(bytes, spans, 1)
+            let p: u64 = 2
+            let gname: [u8] = []
+            if is_ackdel {
+                gname = arg(bytes, spans, p)
+                p += 1
+            }
+            let mode: u8 = 0u8
+            if p < count && eq_letters(arg(bytes, spans, p), "keepref") {
+                mode = 0u8; p += 1
+            } else if p < count && eq_letters(arg(bytes, spans, p), "delref") {
+                mode = 1u8; p += 1
+            } else if p < count && eq_letters(arg(bytes, spans, p), "acked") {
+                mode = 2u8; p += 1
+            }
+            if p >= count || !eq_letters(arg(bytes, spans, p), "ids") { fail SyntaxError {} }
+            p += 1
+            if p >= count { fail SyntaxError {} }
+            let nids_i = integer(arg(bytes, spans, p))?
+            if nids_i <= 0 || p + 1 + nids_i.to_u64() != count { fail SyntaxError {} }
+            let nids = nids_i.to_u64()
+            let parsed_ids: Vec<StreamId> = Vec.with_capacity(nids)
+            for i in 0..nids {
+                let .Some(id) = sid_parse(arg(bytes, spans, p + 1 + i)) else {
+                    out.push_str("-ERR Invalid stream ID specified as stream command argument\r\n")
+                    return
+                }
+                parsed_ids.push(id)
+            }
+            let .Some(idx) = lookup(mut store, key, now_ms) else {
+                out.push_str("*$nids\r\n")
+                for _ in 0..nids { number(mut out, -1) }
+                return
+            }
+            if !(entry_kind(store, idx) is .Stream) { fail WrongType {} }
+            let sid = store.entries[idx].val_word
+            let group: Option<u64> = if is_ackdel { stream_find_group(store.streams[sid], gname) } else { .None }
+            let old_cost = store.streams[sid].byte_cost
+            let wrap_tx = !aof.in_tx && aof_enabled(aof)
+            if wrap_tx { aof_tx_begin(mut aof) }
+            defer if wrap_tx { aof_tx_commit(mut aof) }
+            let mutated = false
+            out.push_str("*$nids\r\n")
+            for id in parsed_ids {
+                if is_ackdel {
+                    let .Some(gi) = group else {
+                        number(mut out, -1)
+                        continue
+                    }
+                    if !stream_ack(mut store.streams[sid].groups[gi], id) {
+                        number(mut out, -1)
+                        continue
+                    }
+                    aof_xack(mut aof, key, gname, id)
+                    mutated = true
+                }
+                if mode == 2u8 && stream_referenced(store.streams[sid], id) {
+                    number(mut out, 2)
+                    continue
+                }
+                if mode == 1u8 {
+                    for gi in 0..store.streams[sid].groups.len() {
+                        if stream_ack(mut store.streams[sid].groups[gi], id) {
+                            aof_xack(mut aof, key, store.streams[sid].groups[gi].name, id)
+                            mutated = true
+                        }
+                    }
+                }
+                if stream_del_id(mut store.streams[sid], id) {
+                    aof_xdel(mut aof, key, id)
+                    mutated = true
+                    number(mut out, 1)
+                } else {
+                    number(mut out, if is_ackdel { 1 } else { -1 })
+                }
+            }
+            if mutated {
+                stream_recompute_cost(mut store.streams[sid])
+                adjust_used_bytes(mut store, old_cost, store.streams[sid].byte_cost)
+                note_key_mutated(mut store, key)
+            }
+        },
+        _ => out.push_str("-ERR unknown command\r\n"),
+    }
+}

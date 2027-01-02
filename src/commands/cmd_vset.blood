@@ -1,0 +1,527 @@
+namespace x2b
+
+// Vector set command handlers (VADD, VSIM, VREM, VEMB, VINFO).
+
+@cold
+priv fn exec_vset_cmd(
+    mut store: Store,
+    session: Session,
+    mut aof: Aof,
+    cmd: Cmd,
+    bytes: [u8],
+    spans: [Span],
+    now_ms: i64,
+    limits: Limits,
+    mut out: std.bytes.Bytes,
+) fails { SyntaxError, InvalidInteger, OutOfMemory, WrongType } {
+    let count = spans.len()
+    let reply_limit = limits.reply_limit
+    match cmd {
+        .Vadd => {
+            if count < 5 { return wrong_arity(mut out, "vadd") }
+            let key = arg(bytes, spans, 1)
+            let pos: u64 = 2
+            let reduce_dim: u32 = 0u32
+            if pos < count && eq_letters(arg(bytes, spans, pos), "reduce") {
+                if pos + 1 >= count { fail SyntaxError {} }
+                let rd = integer(arg(bytes, spans, pos + 1))?
+                if rd <= 0 || rd.to_u64() > VSET_MAX_DIM.to_u64() {
+                    out.push_str("-ERR invalid REDUCE dimension\r\n"); return
+                }
+                reduce_dim = rd.to_u32()
+                pos += 2
+            }
+            let .Some(vec_raw) = v_parse_vec_input(bytes, spans, mut pos)? else {
+                out.push_str("-ERR invalid vector values\r\n"); return
+            }
+            if reduce_dim > 0u32 && reduce_dim.to_u64() < vec_raw.len() {
+                vec_raw.truncate(reduce_dim.to_u64())
+            }
+            if pos >= count { fail SyntaxError {} }
+            let elem = arg(bytes, spans, pos)
+            pos += 1
+            let quant = VQUANT_Q8
+            let ef_build = VSET_DEFAULT_EF_BUILD
+            let m_links = VSET_DEFAULT_M
+            let attr_json: [u8] = ""
+            while pos < count {
+                let opt = arg(bytes, spans, pos)
+                if eq_letters(opt, "cas") { pos += 1 }
+                else if eq_letters(opt, "noquant") { quant = VQUANT_NOQUANT; pos += 1 }
+                else if eq_ascii_ci(opt, "q8") { quant = VQUANT_Q8; pos += 1 }
+                else if eq_letters(opt, "bin") { quant = VQUANT_BIN; pos += 1 }
+                else if eq_letters(opt, "ef") {
+                    if pos + 1 >= count { fail SyntaxError {} }
+                    let v = integer(arg(bytes, spans, pos + 1))?
+                    if v <= 0 || v > 65535 { fail InvalidInteger {} }
+                    ef_build = v.to_u16()
+                    pos += 2
+                } else if eq_letters(opt, "m") {
+                    if pos + 1 >= count { fail SyntaxError {} }
+                    let v = integer(arg(bytes, spans, pos + 1))?
+                    if v <= 0 || v > 256 { fail InvalidInteger {} }
+                    m_links = v.to_u16()
+                    pos += 2
+                } else if eq_letters(opt, "setattr") {
+                    if pos + 1 >= count { fail SyntaxError {} }
+                    attr_json = arg(bytes, spans, pos + 1)
+                    pos += 2
+                } else { fail SyntaxError {} }
+            }
+            let dim = vec_raw.len().to_u32()
+            let existing = lookup(mut store, key, now_ms)
+            if existing is .Some(idx) {
+                if !(entry_kind(store, idx) is .VectorSet) { fail WrongType {} }
+                if store.vsets[store.entries[idx].val_word].dim != dim {
+                    out.push_str("-ERR vector dimension mismatch\r\n"); return
+                }
+            }
+            if store.max_memory > 0 {
+                let link_m: u64 = match existing {
+                    .Some(idx) => store.vsets[store.entries[idx].val_word].m.to_u64(),
+                    .None => m_links.to_u64(),
+                }
+                let base_ov: u64 = if existing is .Some(_) { 0 } else { ENTRY_OVERHEAD + key.len() }
+                let delta = base_ov + elem.len() + attr_json.len() + dim.to_u64() * 4 + link_m * 8 + 64
+                ensure_memory(mut store, mut aof, delta, now_ms, existing is .Some(_), key)?
+                existing = lookup(mut store, key, now_ms)
+            }
+            let is_new = existing is .None
+            let wrap_tx = !aof.in_tx && aof_enabled(aof) && is_new
+            if wrap_tx { aof_tx_begin(mut aof) }
+            defer if wrap_tx { aof_tx_commit(mut aof) }
+            let added = true
+            let final_quant = quant
+            let final_m = m_links
+            let final_ef = ef_build
+            match existing {
+                .Some(idx) => {
+                    let vid = store.entries[idx].val_word
+                    let old_cost = store.vsets[vid].byte_cost
+                    final_quant = store.vsets[vid].quant
+                    final_m = store.vsets[vid].m
+                    final_ef = store.vsets[vid].ef_construction
+                    added = v_insert_elem(mut store.vsets[vid], store.sip_key, elem, vec_raw, attr_json)?
+                    adjust_used_bytes(mut store, old_cost, store.vsets[vid].byte_cost)
+                    touch_entry(mut store, idx, now_ms)
+                },
+                .None => {
+                    let vs = VSetVal { dim, quant, m: m_links, ef_construction: ef_build }
+                    added = v_insert_elem(mut vs, store.sip_key, elem, vec_raw, attr_json)?
+                    let cost = vs.byte_cost
+                    let vid = alloc_vset_slot(mut store, move vs)
+                    let _ = insert_raw_entry(mut store, key, .VectorSet, vid.to_u64(), cost, NO_EXPIRY, now_ms)
+                },
+            }
+            let raw_bytes = v_f32_to_le_bytes(vec_raw)
+            if is_new { aof_del(mut aof, key) }
+            aof_vadd(mut aof, key, elem, attr_json, final_quant, final_m, final_ef, dim, raw_bytes)
+            note_key_mutated(mut store, key)
+            number(mut out, if added { 1 } else { 0 })
+        },
+        .Vsim => {
+            if count < 4 { return wrong_arity(mut out, "vsim") }
+            let key = arg(bytes, spans, 1)
+            let pos: u64 = 2
+            let query_is_ele = false
+            let query_ele: [u8] = ""
+            let query_vec: Vec<f32> = []
+            if eq_letters(arg(bytes, spans, pos), "ele") {
+                if pos + 1 >= count { fail SyntaxError {} }
+                query_is_ele = true
+                query_ele = arg(bytes, spans, pos + 1)
+                pos += 2
+            } else {
+                let .Some(qv) = v_parse_vec_input(bytes, spans, mut pos)? else {
+                    out.push_str("-ERR invalid vector values\r\n"); return
+                }
+                query_vec = move qv
+            }
+            let withscores = false
+            let withattribs = false
+            let want_count: u64 = 10
+            let epsilon: f32 = -1.0f32
+            let ef_search: u64 = VSET_DEFAULT_EF_SEARCH
+            let has_filter = false
+            let filter_expr: [u8] = ""
+            let filter_ef: u64 = 0
+            let truth = false
+            while pos < count {
+                let opt = arg(bytes, spans, pos)
+                if eq_letters(opt, "withscores") { withscores = true; pos += 1 }
+                else if eq_letters(opt, "withattribs") { withattribs = true; pos += 1 }
+                else if eq_letters(opt, "truth") { truth = true; pos += 1 }
+                else if eq_letters(opt, "nothread") { pos += 1 }
+                else if eq_letters(opt, "count") {
+                    if pos + 1 >= count { fail SyntaxError {} }
+                    let v = integer(arg(bytes, spans, pos + 1))?
+                    if v < 0 { fail InvalidInteger {} }
+                    want_count = v.to_u64()
+                    pos += 2
+                } else if eq_letters(opt, "epsilon") {
+                    if pos + 1 >= count { fail SyntaxError {} }
+                    let ev = try { parse_redis_f64(arg(bytes, spans, pos + 1))?.to_f32() } catch { InvalidFloat {} => { out.push_str("-ERR invalid epsilon\r\n"); return } }
+                    epsilon = ev
+                    pos += 2
+                } else if eq_letters(opt, "ef") {
+                    if pos + 1 >= count { fail SyntaxError {} }
+                    let v = integer(arg(bytes, spans, pos + 1))?
+                    if v <= 0 { fail InvalidInteger {} }
+                    ef_search = v.to_u64()
+                    pos += 2
+                } else if eq_letters(opt, "filter") {
+                    if pos + 1 >= count { fail SyntaxError {} }
+                    has_filter = true
+                    filter_expr = arg(bytes, spans, pos + 1)
+                    pos += 2
+                } else if eq_ascii_ci(opt, "filter-ef") {
+                    if pos + 1 >= count { fail SyntaxError {} }
+                    let v = integer(arg(bytes, spans, pos + 1))?
+                    if v < 0 { fail InvalidInteger {} }
+                    filter_ef = v.to_u64()
+                    pos += 2
+                } else { fail SyntaxError {} }
+            }
+            let .Some(idx) = lookup(mut store, key, now_ms) else {
+                out.push_str("*0\r\n"); return
+            }
+            if !(entry_kind(store, idx) is .VectorSet) { fail WrongType {} }
+            let vs = store.vsets[store.entries[idx].val_word]
+            if query_is_ele {
+                let .Some(qnid) = v_find_node(vs, store.sip_key, query_ele) else {
+                    out.push_str("-ERR element not found in set\r\n"); return
+                }
+                query_vec = v_decode_node_f32(vs, qnid.to_u64())
+            } else if query_vec.len() != vs.dim.to_u64() {
+                out.push_str("-ERR vector dimension mismatch\r\n"); return
+            }
+            v_l2_normalize(mut query_vec)
+            let qq: Vec<i8> = []
+            let qs: f32 = 1.0f32
+            let qb: Vec<u8> = []
+            if vs.quant == VQUANT_Q8 {
+                let (qv, sc) = v_quantize_q8(query_vec)
+                qq = move qv
+                qs = sc
+            } else if vs.quant == VQUANT_BIN {
+                qb = v_quantize_bin(query_vec)
+            }
+            let min_sim: f32 = if epsilon >= 0.0f32 { 1.0f32 - epsilon } else { -1.0f32 }
+            let cands: Vec<VCand> = []
+            if truth || vs.entry_point < 0 || vs.live_count <= 64 {
+                for ni in 0..vs.nodes.len() {
+                    if vs.nodes[ni].deleted { continue }
+                    if has_filter && !v_eval_filter(filter_expr, v_node_attr(vs, ni)) { continue }
+                    let sc = v_sim_to_node(vs, ni, query_vec, qq, qs, qb)
+                    if sc >= min_sim {
+                        v_topk_push(mut cands, VCand { id: ni.to_u32(), sim: sc }, want_count)
+                    }
+                }
+                v_sort_cands_desc(mut cands)
+            } else {
+                let ep = vs.entry_point.to_u32()
+                let cur_sim = v_sim_to_node(vs, ep.to_u64(), query_vec, qq, qs, qb)
+                let l = vs.max_level.to_u64()
+                while l > 0 {
+                    let improved = true
+                    while improved {
+                        improved = false
+                        if l < vs.nodes[ep.to_u64()].links.len() {
+                            for nb in vs.nodes[ep.to_u64()].links[l] {
+                                let ns = v_sim_to_node(vs, nb.to_u64(), query_vec, qq, qs, qb)
+                                if ns > cur_sim { cur_sim = ns; ep = nb; improved = true }
+                            }
+                        }
+                    }
+                    l -= 1
+                }
+                let eff_ef = if filter_ef > ef_search { filter_ef } else { ef_search }
+                let search_ef = if want_count > eff_ef { want_count } else { eff_ef }
+                let raw_cands = v_search_layer(mut store.vsets[store.entries[idx].val_word], query_vec, qq, qs, qb, ep, search_ef, 0)
+                vs = store.vsets[store.entries[idx].val_word]
+                for rc in raw_cands {
+                    if vs.nodes[rc.id.to_u64()].deleted { continue }
+                    if rc.sim < min_sim { continue }
+                    if has_filter && !v_eval_filter(filter_expr, v_node_attr(vs, rc.id.to_u64())) { continue }
+                    cands.push(rc)
+                }
+            }
+            if cands.len() > want_count { cands.truncate(want_count) }
+            let out_start = out.len()
+            let mult: u64 = 1 + (if withscores { 1 } else { 0 }) + (if withattribs { 1 } else { 0 })
+            out.push_str("*${cands.len() * mult}\r\n")
+            for c in cands {
+                bulk(mut out, v_node_name(vs, c.id.to_u64()))
+                if withscores {
+                    write_resp3_double(mut out, format_zscore(c.sim.to_f64()), session.proto)
+                }
+                if withattribs {
+                    let at = v_node_attr(vs, c.id.to_u64())
+                    if at.is_empty() { write_null(mut out, session.proto) } else { bulk(mut out, at) }
+                }
+                if check_reply_limit(mut out, out_start, reply_limit) { return }
+            }
+        },
+        .Vrem => {
+            if count != 3 { return wrong_arity(mut out, "vrem") }
+            let key = arg(bytes, spans, 1)
+            let elem = arg(bytes, spans, 2)
+            let .Some(idx) = lookup(mut store, key, now_ms) else { number(mut out, 0); return }
+            if !(entry_kind(store, idx) is .VectorSet) { fail WrongType {} }
+            let vid = store.entries[idx].val_word
+            let old_cost = store.vsets[vid].byte_cost
+            if v_rem_elem(mut store.vsets[vid], store.sip_key, elem) {
+                adjust_used_bytes(mut store, old_cost, store.vsets[vid].byte_cost)
+                if store.vsets[vid].live_count == 0 {
+                    let _ = remove_key(mut store, key)
+                }
+                aof_vrem(mut aof, key, elem)
+                note_key_mutated(mut store, key)
+                number(mut out, 1)
+            } else {
+                number(mut out, 0)
+            }
+        },
+        .Vcard => {
+            if count != 2 { return wrong_arity(mut out, "vcard") }
+            let .Some(idx) = lookup(mut store, arg(bytes, spans, 1), now_ms) else { number(mut out, 0); return }
+            if !(entry_kind(store, idx) is .VectorSet) { fail WrongType {} }
+            number(mut out, store.vsets[store.entries[idx].val_word].live_count.to_i64())
+        },
+        .Vdim => {
+            if count != 2 { return wrong_arity(mut out, "vdim") }
+            let .Some(idx) = lookup(mut store, arg(bytes, spans, 1), now_ms) else { number(mut out, 0); return }
+            if !(entry_kind(store, idx) is .VectorSet) { fail WrongType {} }
+            number(mut out, store.vsets[store.entries[idx].val_word].dim.to_i64())
+        },
+        .VisMember => {
+            if count != 3 { return wrong_arity(mut out, "vismember") }
+            let .Some(idx) = lookup(mut store, arg(bytes, spans, 1), now_ms) else { number(mut out, 0); return }
+            if !(entry_kind(store, idx) is .VectorSet) { fail WrongType {} }
+            let found = v_find_node(store.vsets[store.entries[idx].val_word], store.sip_key, arg(bytes, spans, 2)) is .Some(_)
+            number(mut out, if found { 1 } else { 0 })
+        },
+        .Vemb => {
+            if count != 3 && count != 4 { return wrong_arity(mut out, "vemb") }
+            let raw_mode = false
+            if count == 4 {
+                if eq_letters(arg(bytes, spans, 3), "raw") { raw_mode = true } else { fail SyntaxError {} }
+            }
+            let .Some(idx) = lookup(mut store, arg(bytes, spans, 1), now_ms) else { write_null(mut out, session.proto); return }
+            if !(entry_kind(store, idx) is .VectorSet) { fail WrongType {} }
+            let vs = store.vsets[store.entries[idx].val_word]
+            let .Some(nid) = v_find_node(vs, store.sip_key, arg(bytes, spans, 2)) else { write_null(mut out, session.proto); return }
+            let out_start = out.len()
+            if raw_mode {
+                let qname = if vs.quant == VQUANT_NOQUANT { "fp32" } else if vs.quant == VQUANT_Q8 { "int8" } else { "bin" }
+                let dim = vs.dim.to_u64()
+                let off = vs.nodes[nid.to_u64()].vec_off.to_u64()
+                let raw = std.bytes.Bytes.new()
+                let norm: f64 = 1.0
+                if vs.quant == VQUANT_NOQUANT {
+                    for i in 0..dim { raw.push_u32_le(std.f32.to_bits(vs.f32_arena[off + i])) }
+                } else if vs.quant == VQUANT_Q8 {
+                    for i in 0..dim { raw.push_byte(vs.q8_arena[off + i].to_u8()) }
+                    norm = vs.q8_scales[off / dim].to_f64()
+                } else {
+                    raw.push_bytes(vs.bin_arena[off..off + v_bin_stride(vs.dim)])
+                }
+                out.push_str("*3\r\n")
+                bulk(mut out, qname)
+                bulk(mut out, raw)
+                write_resp3_double(mut out, format_zscore(norm), session.proto)
+                let _ = check_reply_limit(mut out, out_start, reply_limit)
+            } else {
+                let vec = v_decode_node_f32(vs, nid.to_u64())
+                out.push_str("*${vec.len()}\r\n")
+                for x in vec {
+                    write_resp3_double(mut out, format_zscore(x.to_f64()), session.proto)
+                    if check_reply_limit(mut out, out_start, reply_limit) { return }
+                }
+            }
+        },
+        .Vinfo => {
+            if count != 2 { return wrong_arity(mut out, "vinfo") }
+            let .Some(idx) = lookup(mut store, arg(bytes, spans, 1), now_ms) else { write_null(mut out, session.proto); return }
+            if !(entry_kind(store, idx) is .VectorSet) { fail WrongType {} }
+            let vs = store.vsets[store.entries[idx].val_word]
+            let qname = if vs.quant == VQUANT_NOQUANT { "noquant" } else if vs.quant == VQUANT_Q8 { "int8" } else { "bin" }
+            write_map_header(mut out, 6, session.proto)
+            bulk(mut out, "quant-type")
+            bulk(mut out, qname)
+            out.push_str("$10\r\nvector-dim\r\n")
+            number(mut out, vs.dim.to_i64())
+            out.push_str("$4\r\nsize\r\n")
+            number(mut out, vs.live_count.to_i64())
+            out.push_str("$9\r\nmax-level\r\n")
+            number(mut out, vs.max_level.to_i64())
+            bulk(mut out, "hnsw-max-m")
+            number(mut out, vs.m.to_i64())
+            out.push_str("$16\r\nattributes-count\r\n")
+            number(mut out, vs.attr_count.to_i64())
+        },
+        .Vlinks => {
+            if count != 3 && count != 4 { return wrong_arity(mut out, "vlinks") }
+            let withscores = false
+            if count == 4 {
+                if eq_letters(arg(bytes, spans, 3), "withscores") { withscores = true } else { fail SyntaxError {} }
+            }
+            let .Some(idx) = lookup(mut store, arg(bytes, spans, 1), now_ms) else { write_null(mut out, session.proto); return }
+            if !(entry_kind(store, idx) is .VectorSet) { fail WrongType {} }
+            let vs = store.vsets[store.entries[idx].val_word]
+            let .Some(nid) = v_find_node(vs, store.sip_key, arg(bytes, spans, 2)) else { write_null(mut out, session.proto); return }
+            let nu = nid.to_u64()
+            let out_start = out.len()
+            let lvls = vs.nodes[nu].links.len()
+            out.push_str("*$lvls\r\n")
+            for l in 0..lvls {
+                let nbs = vs.nodes[nu].links[l]
+                let live_nbs: Vec<u32> = []
+                for nb in nbs { if !vs.nodes[nb.to_u64()].deleted { live_nbs.push(nb) } }
+                if withscores {
+                    write_map_header(mut out, live_nbs.len(), session.proto)
+                    for nb in live_nbs {
+                        bulk(mut out, v_node_name(vs, nb.to_u64()))
+                        write_resp3_double(mut out, format_zscore(v_sim_nodes(vs, nu, nb.to_u64()).to_f64()), session.proto)
+                        if check_reply_limit(mut out, out_start, reply_limit) { return }
+                    }
+                } else {
+                    out.push_str("*${live_nbs.len()}\r\n")
+                    for nb in live_nbs {
+                        bulk(mut out, v_node_name(vs, nb.to_u64()))
+                        if check_reply_limit(mut out, out_start, reply_limit) { return }
+                    }
+                }
+                if check_reply_limit(mut out, out_start, reply_limit) { return }
+            }
+        },
+        .VrandMember => {
+            if count != 2 && count != 3 { return wrong_arity(mut out, "vrandmember") }
+            let with_count = count == 3
+            let req: i64 = if with_count { integer(arg(bytes, spans, 2))? } else { 1 }
+            let .Some(idx) = lookup(mut store, arg(bytes, spans, 1), now_ms) else {
+                if with_count { out.push_str("*0\r\n") } else { write_null(mut out, session.proto) }
+                return
+            }
+            if !(entry_kind(store, idx) is .VectorSet) { fail WrongType {} }
+            let vid = store.entries[idx].val_word
+            let live_ids: Vec<u32> = []
+            for ni in 0..store.vsets[vid].nodes.len() {
+                if !store.vsets[vid].nodes[ni].deleted { live_ids.push(ni.to_u32()) }
+            }
+            if live_ids.is_empty() || (with_count && req == 0) {
+                if with_count { out.push_str("*0\r\n") } else { write_null(mut out, session.proto) }
+                return
+            }
+            if !with_count {
+                store.vsets[vid].rng = xorshift64(store.vsets[vid].rng)
+                let pick = live_ids[store.vsets[vid].rng % live_ids.len()]
+                bulk(mut out, v_node_name(store.vsets[vid], pick.to_u64()))
+            } else if req < 0 {
+                if req == std.i64.MIN {
+                    out.push_str("-ERR reply exceeds limit\r\n")
+                    return
+                }
+                let n = (0i64 - req).to_u64()
+                if n > reply_limit / 4 + 1 {
+                    out.push_str("-ERR reply exceeds limit\r\n")
+                    return
+                }
+                let out_start = out.len()
+                out.push_str("*$n\r\n")
+                for _ in 0..n {
+                    store.vsets[vid].rng = xorshift64(store.vsets[vid].rng)
+                    let pick = live_ids[store.vsets[vid].rng % live_ids.len()]
+                    bulk(mut out, v_node_name(store.vsets[vid], pick.to_u64()))
+                    if check_reply_limit(mut out, out_start, reply_limit) { return }
+                }
+            } else {
+                let take = if req.to_u64() < live_ids.len() { req.to_u64() } else { live_ids.len() }
+                for i in 0..take {
+                    store.vsets[vid].rng = xorshift64(store.vsets[vid].rng)
+                    let j = i + (store.vsets[vid].rng % (live_ids.len() - i))
+                    let tmp = live_ids[i]; live_ids[i] = live_ids[j]; live_ids[j] = tmp
+                }
+                let out_start = out.len()
+                out.push_str("*$take\r\n")
+                for i in 0..take {
+                    bulk(mut out, v_node_name(store.vsets[vid], live_ids[i].to_u64()))
+                    if check_reply_limit(mut out, out_start, reply_limit) { return }
+                }
+            }
+        },
+        .VgetAttr => {
+            if count != 3 { return wrong_arity(mut out, "vgetattr") }
+            let .Some(idx) = lookup(mut store, arg(bytes, spans, 1), now_ms) else { write_null(mut out, session.proto); return }
+            if !(entry_kind(store, idx) is .VectorSet) { fail WrongType {} }
+            let vs = store.vsets[store.entries[idx].val_word]
+            let .Some(nid) = v_find_node(vs, store.sip_key, arg(bytes, spans, 2)) else { write_null(mut out, session.proto); return }
+            let at = v_node_attr(vs, nid.to_u64())
+            if at.is_empty() { write_null(mut out, session.proto) } else { bulk(mut out, at) }
+        },
+        .VsetAttr => {
+            if count != 4 { return wrong_arity(mut out, "vsetattr") }
+            let key = arg(bytes, spans, 1)
+            let elem = arg(bytes, spans, 2)
+            let attr = arg(bytes, spans, 3)
+            let .Some(idx) = lookup(mut store, key, now_ms) else { number(mut out, 0); return }
+            if !(entry_kind(store, idx) is .VectorSet) { fail WrongType {} }
+            let vid = store.entries[idx].val_word
+            let .Some(nid) = v_find_node(store.vsets[vid], store.sip_key, elem) else { number(mut out, 0); return }
+            let nu = nid.to_u64()
+            let old_len = store.vsets[vid].nodes[nu].attr_len.to_u64()
+            let had_attr = old_len > 0
+            let old_cost = store.vsets[vid].byte_cost
+            if attr.len() > old_len && store.max_memory > 0 {
+                ensure_memory(mut store, mut aof, attr.len() - old_len, now_ms, true, key)?
+                let .Some(idx2) = lookup(mut store, key, now_ms) else { number(mut out, 0); return }
+                if !(entry_kind(store, idx2) is .VectorSet) { fail WrongType {} }
+                vid = store.entries[idx2].val_word
+                let .Some(nid2) = v_find_node(store.vsets[vid], store.sip_key, elem) else { number(mut out, 0); return }
+                nu = nid2.to_u64()
+                old_len = store.vsets[vid].nodes[nu].attr_len.to_u64()
+                had_attr = old_len > 0
+                old_cost = store.vsets[vid].byte_cost
+            }
+            let prev_attr_len = store.vsets[vid].attrs.len()
+            if attr.is_empty() {
+                store.vsets[vid].nodes[nu].attr_len = 0u32
+                store.vsets[vid].attr_dead_bytes += old_len
+                if had_attr && store.vsets[vid].attr_count > 0 { store.vsets[vid].attr_count -= 1 }
+            } else if attr.len() <= old_len {
+                let ao = store.vsets[vid].nodes[nu].attr_off.to_u64()
+                for ai in 0..attr.len() { store.vsets[vid].attrs[ao + ai] = attr[ai] }
+                store.vsets[vid].nodes[nu].attr_len = attr.len().to_u32()
+                store.vsets[vid].attr_dead_bytes += old_len - attr.len()
+            } else {
+                if store.vsets[vid].attrs.len() > 2147483647u64 - attr.len() {
+                    v_compact_attrs(mut store.vsets[vid])
+                    prev_attr_len = store.vsets[vid].attrs.len()
+                    if store.vsets[vid].attrs.len() > 2147483647u64 - attr.len() { fail OutOfMemory {} }
+                }
+                let off = store.vsets[vid].attrs.len().to_u32()
+                store.vsets[vid].attrs.push_bytes(attr)
+                store.vsets[vid].nodes[nu].attr_off = off
+                store.vsets[vid].nodes[nu].attr_len = attr.len().to_u32()
+                store.vsets[vid].attr_dead_bytes += old_len
+                if !had_attr { store.vsets[vid].attr_count += 1 }
+            }
+            if store.vsets[vid].attr_dead_bytes > 256 && store.vsets[vid].attr_dead_bytes * 2 >= store.vsets[vid].attrs.len() {
+                v_compact_attrs(mut store.vsets[vid])
+                vset_recompute_cost(mut store.vsets[vid])
+            } else {
+                let new_attr_len = store.vsets[vid].attrs.len()
+                if new_attr_len >= prev_attr_len {
+                    store.vsets[vid].byte_cost = old_cost + (new_attr_len - prev_attr_len)
+                } else {
+                    store.vsets[vid].byte_cost = old_cost - (prev_attr_len - new_attr_len)
+                }
+            }
+            adjust_used_bytes(mut store, old_cost, store.vsets[vid].byte_cost)
+            aof_vsetattr(mut aof, key, elem, attr)
+            note_key_mutated(mut store, key)
+            number(mut out, 1)
+        },
+        _ => out.push_str("-ERR unknown command\r\n"),
+    }
+}

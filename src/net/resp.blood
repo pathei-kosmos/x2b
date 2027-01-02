@@ -1,0 +1,361 @@
+namespace x2b
+
+// Zero-copy RESP2/RESP3 and inline command parser emitting byte Spans into the caller's input buffer.
+// Enforces pre-auth bounds before allocating argument storage or parsing oversized bulk strings.
+
+const DEFAULT_ARG_LIMIT: u64 = 1024
+const DEFAULT_BULK_LIMIT: u64 = 1048576
+const DEFAULT_REQ_LIMIT: u64 = 4194304
+const DEFAULT_PUBSUB_LIMIT: u64 = 524288
+const MAX_BULK_CAP: u64 = 536870912
+const PRE_AUTH_LIMITS: Limits = Limits {
+    arg_limit: 10,
+    bulk_limit: 16384,
+    req_limit: 32768,
+    reply_limit: 65536,
+    tx_bytes: 32768,
+    pubsub_limit: 65536,
+}
+
+@derive(Copy)
+struct Limits {
+    arg_limit: u64 = DEFAULT_ARG_LIMIT,
+    bulk_limit: u64 = DEFAULT_BULK_LIMIT,
+    req_limit: u64 = DEFAULT_REQ_LIMIT,
+    reply_limit: u64 = DEFAULT_REQ_LIMIT,
+    tx_bytes: u64 = DEFAULT_REQ_LIMIT,
+    pubsub_limit: u64 = DEFAULT_PUBSUB_LIMIT,
+}
+
+@derive(Copy)
+enum Proto {
+    Resp2,
+    Resp3,
+}
+
+@derive(Copy)
+struct Incomplete {}
+
+@derive(Copy)
+struct Invalid {}
+
+@derive(Copy)
+struct Span {
+    start: u64,
+    end: u64,
+}
+
+@inline(always)
+fn arg(bytes: [u8], spans: [Span], index: u64) -> [u8] from { bytes } {
+    let s = spans[index]
+    bytes[s.start..s.end]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn crlf(bytes: [u8], mut at: u64) fails { Incomplete, Invalid } {
+    if at + 2 > bytes.len() {
+        if at < bytes.len() && bytes[at] != '\r' { fail Invalid {} }
+        fail Incomplete {}
+    }
+    if bytes[at] != '\r' || bytes[at + 1] != '\n' { fail Invalid {} }
+    at += 2
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn length(bytes: [u8], mut at: u64, marker: u8, limit: u64) -> u64 fails { Incomplete, Invalid } {
+    let len = bytes.len()
+    if at >= len { fail Incomplete {} }
+    if bytes[at] != marker { fail Invalid {} }
+    at += 1
+    if at >= len { fail Incomplete {} }
+    let d0 = bytes[at].wrapping_sub(48u8)
+    if d0 > 9u8 { fail Invalid {} }
+    if at + 2 < len && bytes[at + 1] == '\r' && bytes[at + 2] == '\n' {
+        let n = d0.to_u64()
+        if n > limit { fail Invalid {} }
+        at += 3
+        return n
+    }
+    if d0 != 0u8 && at + 3 < len && bytes[at + 2] == '\r' && bytes[at + 3] == '\n' {
+        let d1 = bytes[at + 1].wrapping_sub(48u8)
+        if d1 > 9u8 { fail Invalid {} }
+        let n = d0.to_u64() * 10u64 + d1.to_u64()
+        if n > limit { fail Invalid {} }
+        at += 4
+        return n
+    }
+    at += 1
+    let n: u64 = d0.to_u64()
+    if at < len && bytes[at] != '\r' {
+        if d0 == 0u8 { fail Invalid {} }
+        while at < len {
+            let b = bytes[at]
+            if b == '\r' { break }
+            let d = b.wrapping_sub(48u8)
+            if d > 9u8 { fail Invalid {} }
+            if n > limit { fail Invalid {} }
+            n = n * 10u64 + d.to_u64()
+            at += 1
+        }
+    }
+    if n > limit { fail Invalid {} }
+    crlf(bytes, mut at)?
+    n
+}
+
+@cold
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10u8) }
+    else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10u8) }
+    else { .None }
+}
+
+@cold
+fn inline_unescape_bytes(raw: [u8], mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    let n = raw.len()
+    while i < n {
+        let c = raw[i]
+        if c == '\\' && i + 1 < n {
+            let e = raw[i + 1]
+            if e == 'n' { out.push_byte('\n'); i += 2 }
+            else if e == 'r' { out.push_byte('\r'); i += 2 }
+            else if e == 't' { out.push_byte('\t'); i += 2 }
+            else if e == 'b' { out.push_byte(8u8); i += 2 }
+            else if e == 'a' { out.push_byte(7u8); i += 2 }
+            else if e == '"' { out.push_byte('"'); i += 2 }
+            else if e == '\'' { out.push_byte('\''); i += 2 }
+            else if e == '\\' { out.push_byte('\\'); i += 2 }
+            else if e == 'x' && i + 3 < n {
+                match (hex_val(raw[i + 2]), hex_val(raw[i + 3])) {
+                    (.Some(hi), .Some(lo)) => {
+                        out.push_byte((hi << 4) | lo)
+                        i += 4
+                    },
+                    _ => { out.push_byte(c); i += 1 },
+                }
+            } else {
+                out.push_byte(e)
+                i += 2
+            }
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+}
+
+@cold
+priv fn inline_has_escape(raw: [u8]) -> bool {
+    for b in raw {
+        if b == '\\' { return true }
+    }
+    false
+}
+
+@cold
+fn inline_materialize_escapes(bytes: [u8], spans: [Span], mut scratch: std.bytes.Bytes, mut out_spans: Vec<Span>) -> bool {
+    let any = for sp in spans {
+        if sp.start > 0 && bytes[sp.start - 1] == '"' && inline_has_escape(bytes[sp.start..sp.end]) {
+            break true
+        }
+    } else { false }
+    if !any { return false }
+    scratch.clear()
+    out_spans.clear()
+    for sp in spans {
+        let s = scratch.len()
+        let raw = bytes[sp.start..sp.end]
+        if sp.start > 0 && bytes[sp.start - 1] == '"' && inline_has_escape(raw) {
+            inline_unescape_bytes(raw, mut scratch)
+        } else {
+            scratch.push_bytes(raw)
+        }
+        out_spans.push(Span { start: s, end: scratch.len() })
+    }
+    true
+}
+
+@cold
+priv fn read_inline(bytes: [u8], mut at: u64, mut spans: Vec<Span>, limits: Limits) fails { Incomplete, Invalid } {
+    let len = bytes.len()
+    let line_start = at
+    let scan_end = if len - line_start > limits.bulk_limit + 1 { line_start + limits.bulk_limit + 1 } else { len }
+    let nl_pos = std.bytes.find_byte(bytes, line_start, scan_end, '\n')
+    if nl_pos == scan_end {
+        if scan_end - line_start > limits.bulk_limit { fail Invalid {} }
+        fail Incomplete {}
+    }
+    let line_end = if nl_pos > line_start && bytes[nl_pos - 1] == '\r' { nl_pos - 1 } else { nl_pos }
+    let p = line_start
+    while p < line_end {
+        while p < line_end && (bytes[p] == ' ' || bytes[p] == '\t') {
+            p += 1
+        }
+        if p >= line_end { break }
+        if spans.len() >= limits.arg_limit { fail Invalid {} }
+        let b = bytes[p]
+        if b == '"' || b == '\'' {
+            let quote = b
+            p += 1
+            let start = p
+            while p < line_end && bytes[p] != quote {
+                if quote == '"' && bytes[p] == '\\' && p + 1 < line_end {
+                    p += 2
+                } else {
+                    p += 1
+                }
+            }
+            if p >= line_end { fail Invalid {} }
+            spans.push(Span { start, end: p })
+            p += 1
+            if p < line_end && bytes[p] != ' ' && bytes[p] != '\t' {
+                fail Invalid {}
+            }
+        } else {
+            let start = p
+            while p < line_end && bytes[p] != ' ' && bytes[p] != '\t' {
+                if bytes[p] == '"' || bytes[p] == '\'' { fail Invalid {} }
+                p += 1
+            }
+            spans.push(Span { start, end: p })
+        }
+    }
+    at = nl_pos + 1
+}
+
+@inline
+@overflow(wrap)
+fn read_frame(bytes: [u8], mut at: u64, mut spans: Vec<Span>, limits: Limits) fails { Incomplete, Invalid } {
+    spans.clear()
+    let len = bytes.len()
+    if at >= len { fail Incomplete {} }
+    if bytes[at] != '*' {
+        read_inline(bytes, mut at, mut spans, limits)?
+        return
+    }
+    let count = length(bytes, mut at, '*', limits.arg_limit)?
+    if count == 0 { fail Invalid {} }
+    for _ in 0..count {
+        let n = length(bytes, mut at, '$', limits.bulk_limit)?
+        if at > len || n > len - at { fail Incomplete {} }
+        spans.push(Span { start: at, end: at + n })
+        at += n
+        crlf(bytes, mut at)?
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+fn bulk(mut out: std.bytes.Bytes, value: [u8]) {
+    out.reserve(value.len() + 24)
+    out.push_byte('$')
+    out.push_u64(value.len())
+    out.push_str("\r\n")
+    out.push_bytes(value)
+    out.push_str("\r\n")
+}
+
+@inline(always)
+@overflow(wrap)
+fn number(mut out: std.bytes.Bytes, value: i64) {
+    out.reserve(24)
+    out.push_byte(':')
+    out.push_i64(value)
+    out.push_str("\r\n")
+}
+
+@inline(always)
+fn write_null(mut out: std.bytes.Bytes, proto: Proto) {
+    if proto is .Resp3 {
+        out.push_str("_\r\n")
+    } else {
+        out.push_str("$-1\r\n")
+    }
+}
+
+@inline(always)
+fn write_map_header(mut out: std.bytes.Bytes, pairs: u64, proto: Proto) {
+    if proto is .Resp3 {
+        out.push_str("%$pairs\r\n")
+    } else {
+        out.push_str("*${pairs * 2}\r\n")
+    }
+}
+
+@inline(always)
+fn write_set_header(mut out: std.bytes.Bytes, len: u64, proto: Proto) {
+    if proto is .Resp3 {
+        out.push_str("~$len\r\n")
+    } else {
+        out.push_str("*$len\r\n")
+    }
+}
+
+@inline(always)
+fn write_resp3_double(mut out: std.bytes.Bytes, formatted: str, proto: Proto) {
+    if proto is .Resp3 {
+        out.push_str(",$formatted\r\n")
+    } else {
+        bulk(mut out, formatted)
+    }
+}
+
+test "oversized declarations fail before their payload arrives" {
+    let lim = Limits { arg_limit: 64, bulk_limit: 65536, req_limit: 131072, reply_limit: 65600, tx_bytes: 131072, pubsub_limit: 524288 }
+    let frames: Vec<str> = ["*65\r\n", "*1\r\n$65537\r\n", "*1\r\n$18446744073709551616\r\n"]
+    let spans: Vec<Span> = Vec.with_capacity(64)
+    for frame in frames {
+        let at: u64 = 0
+        let rejected = try {
+            read_frame(frame, mut at, mut spans, lim)?
+            false
+        } catch { Invalid {} => true, Incomplete {} => false }
+        assert rejected
+    }
+}
+
+test "inline commands parse whitespace, quotes, blanks, and reject malformed input" {
+    let lim = Limits {}
+    let spans: Vec<Span> = Vec.with_capacity(64)
+    let at: u64 = 0
+    read_frame("PING\r\n", mut at, mut spans, lim)?
+    assert at == 6 && spans.len() == 1
+    assert std.bytes.eq(arg("PING\r\n", spans, 0), "PING")
+
+    let line = "  SET  \"hello world\"  'val' \n"
+    at = 0
+    read_frame(line, mut at, mut spans, lim)?
+    assert at == line.len() && spans.len() == 3
+    assert std.bytes.eq(arg(line, spans, 0), "SET")
+    assert std.bytes.eq(arg(line, spans, 1), "hello world")
+    assert std.bytes.eq(arg(line, spans, 2), "val")
+
+    at = 0
+    read_frame("   \r\n", mut at, mut spans, lim)?
+    assert at == 5 && spans.is_empty()
+
+    at = 0
+    let inc = try {
+        read_frame("PING", mut at, mut spans, lim)?
+        false
+    } catch { Incomplete {} => true, Invalid {} => false }
+    assert inc
+
+    at = 0
+    let unbal = try {
+        read_frame("SET \"oops\r\n", mut at, mut spans, lim)?
+        false
+    } catch { Invalid {} => true, Incomplete {} => false }
+    assert unbal
+
+    let out = std.bytes.Bytes.new()
+    write_null(mut out, .Resp2)
+    write_null(mut out, .Resp3)
+    write_map_header(mut out, 7, .Resp2)
+    write_map_header(mut out, 7, .Resp3)
+    assert out.to_str()? == "$-1\r\n_\r\n*14\r\n%7\r\n"
+}

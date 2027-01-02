@@ -1,0 +1,432 @@
+namespace x2b
+
+// Shared command argument parsing, memory accounting, glob matching, and HELLO helpers.
+
+priv fn adjust_used_bytes(mut store: Store, old_cost: u64, new_cost: u64) {
+    if new_cost >= old_cost {
+        store.used_bytes += new_cost - old_cost
+    } else {
+        let drop = old_cost - new_cost
+        store.used_bytes = if store.used_bytes > drop { store.used_bytes - drop } else { 0 }
+    }
+}
+
+@inline
+priv fn bulk_resp_len(n: u64) -> u64 {
+    1 + u64_digits(n) + 2 + n + 2
+}
+
+@inline
+priv fn is_hash(k: ValueKind) -> bool {
+    k is .Hash || k is .HashPacked
+}
+
+
+@inline
+priv fn sample_size(n: u64, count: i64, reply_limit: u64) -> Option<u64> {
+    let take = if count < 0 { abs_i64_to_u64(count) } else if count.to_u64() < n { count.to_u64() } else { n }
+    // Even an empty bulk string takes six bytes.
+    if take > reply_limit / 6 { .None } else { .Some(take) }
+}
+
+@inline
+priv fn sample_index(mut rng: u64, mut chosen: Set<u64>, n: u64, take: u64, repeat: bool, i: u64) -> u64 {
+    if !repeat && take == n { return i }
+    rng = xorshift64(rng)
+    if repeat || take == 1 { return rng % n }
+    // Floyd's algorithm samples distinct indices without shuffling the collection.
+    let j = n - take + i
+    let t = rng % (j + 1)
+    if chosen.insert(t) { return t }
+    let _ = chosen.insert(j)
+    j
+}
+
+@inline
+priv fn check_reply_limit(mut out: std.bytes.Bytes, out_start: u64, reply_limit: u64) -> bool {
+    if out.len() - out_start > reply_limit {
+        out.truncate(out_start)
+        out.push_str("-ERR reply exceeds limit\r\n")
+        return true
+    }
+    false
+}
+
+priv fn parse_cursor(bytes: [u8], spans: [Span], mut out: std.bytes.Bytes) -> Option<u64> {
+    let raw_cur = try { integer(arg(bytes, spans, 2))? } catch {
+        InvalidInteger {} => {
+            out.push_str("-ERR invalid cursor\r\n")
+            return .None
+        },
+    }
+    if raw_cur < 0 {
+        out.push_str("-ERR invalid cursor\r\n")
+        return .None
+    }
+    .Some(raw_cur.to_u64())
+}
+
+priv fn parse_pop_count(bytes: [u8], spans: [Span], idx: u64, mut out: std.bytes.Bytes) -> Option<u64> fails { InvalidInteger } {
+    let n = integer(arg(bytes, spans, idx))?
+    if n < 0 {
+        out.push_str("-ERR value is out of range, must be positive\r\n")
+        return .None
+    }
+    .Some(n.to_u64())
+}
+
+
+priv fn parse_zscore(bytes: [u8]) -> f64 fails { InvalidFloat } {
+    let v = parse_redis_f64(bytes)?
+    if std.f64.is_nan(v) { fail InvalidFloat {} }
+    v
+}
+
+priv fn trim_sci_zeros(s: str) -> str {
+    let b: [u8] = s
+    let exp_pos = for i in 0..b.len() {
+        if b[i] == 'e' || b[i] == 'E' { break i }
+    } else { return s.clone() }
+    let dot = for i in 0..exp_pos {
+        if b[i] == '.' { break true }
+    } else { false }
+    if !dot { return s.clone() }
+    let end = exp_pos
+    while end > 0 && b[end - 1] == '0' { end -= 1 }
+    if end > 0 && b[end - 1] == '.' { end -= 1 }
+    "${s[0..end]}${s[exp_pos..b.len()]}"
+}
+
+priv fn format_zscore(v: f64) -> str {
+    if std.f64.is_infinite(v) {
+        return if v < 0.0 { "-inf" } else { "inf" }
+    }
+    let cand = format_redis_f64(v)
+    let exact = try { parse_redis_f64(cand)? == v } catch { InvalidFloat {} => false }
+    if exact { return cand }
+    trim_sci_zeros(std.text.fmt_f64_sci(v, 16))
+}
+
+priv fn parse_list_dir(bytes: [u8]) -> Option<bool> {
+    if eq_letters(bytes, "left") { .Some(true) }
+    else if eq_letters(bytes, "right") { .Some(false) }
+    else { .None }
+}
+
+priv fn parse_scan_opts(bytes: [u8], spans: [Span], start: u64) -> (bool, u64, u64) fails { SyntaxError, InvalidInteger } {
+    let has_match = false
+    let pat_idx: u64 = 0
+    let scan_count: u64 = 10
+    let p = start
+    while p < spans.len() {
+        let opt = arg(bytes, spans, p)
+        if eq_letters(opt, "match") {
+            if p + 1 >= spans.len() { fail SyntaxError {} }
+            has_match = true
+            pat_idx = p + 1
+            p += 2
+        } else if eq_letters(opt, "count") {
+            if p + 1 >= spans.len() { fail SyntaxError {} }
+            let n = integer(arg(bytes, spans, p + 1))?
+            if n <= 0 { fail SyntaxError {} }
+            scan_count = if n > 1000 { 1000 } else { n.to_u64() }
+            p += 2
+        } else {
+            fail SyntaxError {}
+        }
+    }
+    (has_match, pat_idx, scan_count)
+}
+
+priv fn write_scan_reply(next_cur: u64, emitted: u64, items: std.bytes.Bytes, mut out: std.bytes.Bytes) {
+    out.push_str("*2\r\n")
+    bulk(mut out, "$next_cur")
+    out.push_str("*$emitted\r\n")
+    out.push_bytes(items)
+}
+
+// Collection command dispatcher
+
+
+@derive(Copy)
+priv struct InvalidFloat {}
+
+priv fn parse_redis_f64(bytes: [u8]) -> f64 fails { InvalidFloat } {
+    let n = bytes.len()
+    if n == 0 { fail InvalidFloat {} }
+    let first = bytes[0]
+    let last = bytes[n - 1]
+    if first == ' ' || first == '\t' || first == '\r' || first == '\n'
+        || last == ' ' || last == '\t' || last == '\r' || last == '\n' {
+        fail InvalidFloat {}
+    }
+    if n >= 2 && bytes[0] == '0' && (bytes[1] == 'x' || bytes[1] == 'X') {
+        fail InvalidFloat {}
+    }
+    try { std.num.parse_f64_bytes(bytes)? } catch { std.Malformed { .. } => fail InvalidFloat {} }
+}
+
+priv fn trim_fixed_zeros(s: str) -> str {
+    let b: [u8] = s
+    let has_dot = for c in b { if c == '.' { break true } } else { false }
+    if !has_dot { return s.clone() }
+    let end = b.len()
+    while end > 0 && b[end - 1] == '0' {
+        end -= 1
+    }
+    if end > 0 && b[end - 1] == '.' {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+priv fn format_redis_f64(v: f64) -> str {
+    let x = if v == 0.0 { 0.0 } else { v }
+    if x == 0.0 { return "0" }
+    let ax = std.f64.abs(x)
+    if ax < 0.000001 || ax >= 100000000000000000.0 {
+        return std.text.fmt_f64_sci(x, 15)
+    }
+    trim_fixed_zeros(std.text.fmt_f64_fixed(x, 15))
+}
+
+@cold
+priv fn glob_match(pat: [u8], text: [u8]) -> bool {
+    let pi: u64 = 0
+    let ti: u64 = 0
+    let has_star = false
+    let star_pi: u64 = 0
+    let star_ti: u64 = 0
+    while ti < text.len() {
+        if pi < pat.len() && pat[pi] == '*' {
+            has_star = true
+            star_pi = pi + 1
+            star_ti = ti
+            pi += 1
+        } else if pi < pat.len() && pat[pi] == '?' {
+            pi += 1
+            ti += 1
+        } else if pi < pat.len() && pat[pi] == '\\' && pi + 1 < pat.len() {
+            if pat[pi + 1] == text[ti] {
+                pi += 2
+                ti += 1
+            } else if has_star {
+                star_ti += 1
+                ti = star_ti
+                pi = star_pi
+            } else {
+                return false
+            }
+        } else if pi < pat.len() && pat[pi] == '[' {
+            let cur = pi + 1
+            let negate = false
+            if cur < pat.len() && pat[cur] == '^' {
+                negate = true
+                cur += 1
+            }
+            let matched = false
+            let closed = false
+            while cur < pat.len() {
+                if pat[cur] == ']' {
+                    closed = true
+                    cur += 1
+                    break
+                }
+                let lo = pat[cur]
+                if lo == '\\' && cur + 1 < pat.len() {
+                    cur += 1
+                    lo = pat[cur]
+                }
+                if cur + 2 < pat.len() && pat[cur + 1] == '-' && pat[cur + 2] != ']' {
+                    let hi = pat[cur + 2]
+                    if text[ti] >= lo && text[ti] <= hi {
+                        matched = true
+                    }
+                    cur += 3
+                } else {
+                    if text[ti] == lo {
+                        matched = true
+                    }
+                    cur += 1
+                }
+            }
+            if !closed {
+                if text[ti] == '[' {
+                    pi += 1
+                    ti += 1
+                } else if has_star {
+                    star_ti += 1
+                    ti = star_ti
+                    pi = star_pi
+                } else {
+                    return false
+                }
+            } else if matched != negate {
+                pi = cur
+                ti += 1
+            } else if has_star {
+                star_ti += 1
+                ti = star_ti
+                pi = star_pi
+            } else {
+                return false
+            }
+        } else if pi < pat.len() && pat[pi] == text[ti] {
+            pi += 1
+            ti += 1
+        } else if has_star {
+            star_ti += 1
+            ti = star_ti
+            pi = star_pi
+        } else {
+            return false
+        }
+    }
+    while pi < pat.len() && pat[pi] == '*' {
+        pi += 1
+    }
+    pi == pat.len()
+}
+
+@cold
+priv fn hello(mut session: Session, mut ctrl: ServerControl, wall_us: i64, bytes: [u8], spans: [Span], mut out: std.bytes.Bytes) {
+    let target_proto = session.proto
+    if spans.len() >= 2 {
+        let proto = try { integer(arg(bytes, spans, 1))? } catch {
+            InvalidInteger {} => {
+                out.push_str("-ERR Protocol version is not an integer or out of range\r\n")
+                return
+            },
+        }
+        if proto == 2 {
+            target_proto = .Resp2
+        } else if proto == 3 {
+            target_proto = .Resp3
+        } else {
+            out.push_str("-NOPROTO unsupported protocol version\r\n")
+            return
+        }
+    }
+    let pending_name: Option<u64> = .None
+    let auth_ok = false
+    let auth_seen = false
+    let auth_user: Vec<u8> = []
+    let i: u64 = 2
+    while i < spans.len() {
+        let opt = arg(bytes, spans, i)
+        if eq_letters(opt, "setname") {
+            if i + 1 >= spans.len() {
+                out.push_str("-ERR Syntax error in HELLO option 'SETNAME'\r\n")
+                return
+            }
+            if !valid_token(arg(bytes, spans, i + 1)) {
+                out.push_str("-ERR Client names cannot contain spaces, newlines or special characters.\r\n")
+                return
+            }
+            pending_name = .Some(i + 1)
+            i += 2
+        } else if eq_letters(opt, "auth") {
+            if i + 2 >= spans.len() {
+                out.push_str("-ERR Syntax error in HELLO option 'AUTH'\r\n")
+                return
+            }
+            if !ctrl.acl.enforce && ctrl.requirepass.is_empty() {
+                out.push_str("-ERR Client sent AUTH, but no password is set\r\n")
+                return
+            }
+            let user = arg(bytes, spans, i + 1)
+            let pass = arg(bytes, spans, i + 2)
+            if !acl_verify_password(ctrl.acl, ctrl.requirepass, user, pass) {
+                acl_log_record(mut ctrl.acl, "auth", "toplevel", "hello", user, wall_us / 1000)
+                out.push_str("-WRONGPASS invalid username-password pair or user is disabled.\r\n")
+                return
+            }
+            auth_seen = true
+            auth_ok = true
+            if std.bytes.eq(user, "default") { auth_user.clear() } else { auth_user = user.to_vec() }
+            i += 3
+        } else {
+            if short_label(opt) is .Some(label) {
+                out.push_str("-ERR Syntax error in HELLO option '$label'\r\n")
+            } else {
+                out.push_str("-ERR syntax error\r\n")
+            }
+            return
+        }
+    }
+    if !session.authenticated && !auth_seen {
+        out.push_str("-NOAUTH Authentication required.\r\n")
+        return
+    }
+    if auth_ok {
+        session.authenticated = true
+        session.user = move auth_user
+        session_refresh_plain(mut session)
+    }
+    session.proto = target_proto
+    if pending_name is .Some(idx) {
+        session.name = arg(bytes, spans, idx).to_vec()
+    }
+    let pnum: i64 = if session.proto is .Resp3 { 3 } else { 2 }
+    write_map_header(mut out, 7, session.proto)
+    out.push_str("$6\r\nserver\r\n$3\r\nx2b\r\n$7\r\nversion\r\n$6\r\n0.10.0\r\n$5\r\nproto\r\n:$pnum\r\n$2\r\nid\r\n")
+    number(mut out, session.id.to_i64())
+    if ctrl.cluster.enabled {
+        out.push_str("$4\r\nmode\r\n$7\r\ncluster\r\n$4\r\nrole\r\n$6\r\nmaster\r\n$7\r\nmodules\r\n*0\r\n")
+    } else {
+        out.push_str("$4\r\nmode\r\n$10\r\nstandalone\r\n$4\r\nrole\r\n$6\r\nmaster\r\n$7\r\nmodules\r\n*0\r\n")
+    }
+}
+
+@cold
+priv fn client(
+    mut session: Session,
+    mut pubsub: PubSub,
+    mut ctrl: ServerControl,
+    bytes: [u8],
+    spans: [Span],
+    now_ms: i64,
+    mut out: std.bytes.Bytes,
+) fails { SyntaxError, InvalidInteger } {
+    if spans.len() < 2 { return wrong_arity(mut out, "client") }
+    let sub = arg(bytes, spans, 1)
+    if eq_letters(sub, "setname") {
+        if spans.len() != 3 { return wrong_arity(mut out, "client|setname") }
+        let name = arg(bytes, spans, 2)
+        if !valid_token(name) {
+            out.push_str("-ERR Client names cannot contain spaces, newlines or special characters.\r\n")
+            return
+        }
+        session.name = name.to_vec()
+        client_meta_update_name(mut ctrl, session.id, name)
+        out.push_str("+OK\r\n")
+    } else if eq_letters(sub, "getname") {
+        if spans.len() != 2 { return wrong_arity(mut out, "client|getname") }
+        if session.name.is_empty() {
+            write_null(mut out, session.proto)
+        } else {
+            bulk(mut out, session.name)
+        }
+    } else if eq_letters(sub, "id") {
+        if spans.len() != 2 { return wrong_arity(mut out, "client|id") }
+        number(mut out, session.id.to_i64())
+    } else if eq_letters(sub, "setinfo") {
+        if spans.len() != 4 { return wrong_arity(mut out, "client|setinfo") }
+        let opt = arg(bytes, spans, 2)
+        let val = arg(bytes, spans, 3)
+        if eq_ascii_ci(opt, "lib-name") || eq_ascii_ci(opt, "lib-ver") {
+            if !valid_token(val) {
+                let attr = if eq_ascii_ci(opt, "lib-name") { "LIB-NAME" } else { "LIB-VER" }
+                out.push_str("-ERR $attr cannot contain spaces, newlines or special characters.\r\n")
+            } else {
+                out.push_str("+OK\r\n")
+            }
+        } else if short_label(opt) is .Some(attr) {
+            out.push_str("-ERR Unrecognized option '$attr'\r\n")
+        } else {
+            out.push_str("-ERR Unrecognized option\r\n")
+        }
+    } else {
+        exec_client_admin(mut session, mut pubsub, mut ctrl, bytes, spans, now_ms, mut out)?
+    }
+}

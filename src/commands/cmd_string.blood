@@ -1,0 +1,704 @@
+namespace x2b
+
+// String command handlers (GETDEL, GETEX, MSET, INCRBY, SETEX, DELEX).
+
+@cold
+priv fn exec_string_cmd(
+    mut store: Store,
+    session: Session,
+    mut aof: Aof,
+    cmd: Cmd,
+    bytes: [u8],
+    spans: [Span],
+    now_ms: i64,
+    wall_offset_ms: i64,
+    limits: Limits,
+    mut out: std.bytes.Bytes,
+) fails { SyntaxError, InvalidInteger, InvalidExpiry, OutOfMemory, WrongType, std.Overflow } {
+    let count = spans.len()
+    let reply_limit = limits.reply_limit
+    match cmd {
+        .SetNx => {
+            if count != 3 { return wrong_arity(mut out, cmd_name(cmd)) }
+            let key = arg(bytes, spans, 1)
+            let value = arg(bytes, spans, 2)
+            if lookup(mut store, key, now_ms) is .Some(_) {
+                number(mut out, 0)
+                return
+            }
+            if store.max_memory > 0 {
+                ensure_memory(mut store, mut aof, ENTRY_OVERHEAD + key.len() + value.len(), now_ms, false, "")?
+            }
+            set(mut store, key, value, NO_EXPIRY, now_ms)
+            if aof_enabled(aof) {
+                aof_put(mut aof, key, value, NO_EXPIRY)
+            }
+            number(mut out, 1)
+        },
+        .GetDel => {
+            if count != 2 { return wrong_arity(mut out, cmd_name(cmd)) }
+            let key = arg(bytes, spans, 1)
+            if lookup(mut store, key, now_ms) is .Some(idx) {
+                if !entry_is_string(store, idx) { fail WrongType {} }
+                write_bulk_value(store, idx, mut out)
+                remove_at_and_shrink(mut store, idx)
+                aof_del(mut aof, key)
+            } else {
+                write_null(mut out, session.proto)
+            }
+        },
+        .GetEx => {
+            if count < 2 { return wrong_arity(mut out, cmd_name(cmd)) }
+            let mode: u8 = 0u8
+            let end_ms = NO_EXPIRY
+            if count == 3 {
+                if eq_letters(arg(bytes, spans, 2), "persist") {
+                    mode = 1u8
+                } else {
+                    fail SyntaxError {}
+                }
+            } else if count == 4 {
+                let opt = arg(bytes, spans, 2)
+                if eq_letters(opt, "ex") || eq_letters(opt, "px") {
+                    let unit_ms: i64 = if eq_letters(opt, "ex") { 1000 } else { 1 }
+                    let duration = integer(arg(bytes, spans, 3))?
+                    if duration <= 0 { fail InvalidExpiry {} }
+                    end_ms = deadline_checked(now_ms, duration, unit_ms, wall_offset_ms)?
+                    mode = 2u8
+                } else if eq_letters(opt, "exat") || eq_letters(opt, "pxat") {
+                    let unit_ms: i64 = if eq_letters(opt, "exat") { 1000 } else { 1 }
+                    let ts = integer(arg(bytes, spans, 3))?
+                    if ts <= 0 { fail InvalidExpiry {} }
+                    end_ms = abs_deadline_checked(now_ms, ts, unit_ms, wall_offset_ms)?
+                    mode = 2u8
+                } else {
+                    fail SyntaxError {}
+                }
+            } else if count != 2 {
+                fail SyntaxError {}
+            }
+            let key = arg(bytes, spans, 1)
+            let .Some(idx) = lookup(mut store, key, now_ms) else {
+                write_null(mut out, session.proto)
+                return
+            }
+            if !entry_is_string(store, idx) { fail WrongType {} }
+            write_bulk_value(store, idx, mut out)
+            if mode == 1u8 {
+                if entry_expiry(store, idx) != NO_EXPIRY {
+                    set_entry_expiry(mut store, idx, NO_EXPIRY)
+                    aof_persist(mut aof, key)
+                }
+            } else if mode == 2u8 {
+                if end_ms <= now_ms {
+                    remove_at_and_shrink(mut store, idx)
+                    aof_del(mut aof, key)
+                } else {
+                    set_entry_expiry(mut store, idx, end_ms)
+                    aof_expire(mut aof, key, wall_expiry(end_ms, wall_offset_ms))
+                }
+            }
+        },
+        .Strlen => {
+            if count != 2 { return wrong_arity(mut out, cmd_name(cmd)) }
+            if lookup(mut store, arg(bytes, spans, 1), now_ms) is .Some(idx) {
+                if !entry_is_string(store, idx) { fail WrongType {} }
+                number(mut out, entry_value_len(store, idx).to_i64())
+            } else {
+                number(mut out, 0)
+            }
+        },
+        .Append => {
+            if count != 3 { return wrong_arity(mut out, cmd_name(cmd)) }
+            let key = arg(bytes, spans, 1)
+            let suffix = arg(bytes, spans, 2)
+            if lookup(mut store, key, now_ms) is .Some(idx) {
+                if !entry_is_string(store, idx) { fail WrongType {} }
+                let old_len = entry_value_len(store, idx)
+                if suffix.len() > limits.bulk_limit || old_len > limits.bulk_limit - suffix.len() {
+                    out.push_str("-ERR value exceeds limit\r\n")
+                    return
+                }
+                if suffix.len() == 0 {
+                    number(mut out, old_len.to_i64())
+                    return
+                }
+                let live_idx = idx
+                if store.max_memory > 0 {
+                    let delta: u64 = if entry_is_int(store, idx) { old_len + suffix.len() } else { suffix.len() }
+                    ensure_memory(mut store, mut aof, delta, now_ms, true, key)?
+                    let .Some(relooked) = lookup(mut store, key, now_ms) else {
+                        set(mut store, key, suffix, NO_EXPIRY, now_ms)
+                        if aof_enabled(aof) { aof_put(mut aof, key, suffix, NO_EXPIRY) }
+                        number(mut out, suffix.len().to_i64())
+                        return
+                    }
+                    live_idx = relooked
+                }
+                let new_len = setrange_value(mut store, live_idx, old_len, suffix, now_ms)
+                if aof_enabled(aof) {
+                    aof_put(mut aof, key, entry_bytes_val(store, live_idx), wall_expiry(entry_expiry(store, live_idx), wall_offset_ms))
+                }
+                number(mut out, new_len.to_i64())
+            } else {
+                if store.max_memory > 0 {
+                    ensure_memory(mut store, mut aof, ENTRY_OVERHEAD + key.len() + suffix.len(), now_ms, false, "")?
+                }
+                set(mut store, key, suffix, NO_EXPIRY, now_ms)
+                if aof_enabled(aof) {
+                    aof_put(mut aof, key, suffix, NO_EXPIRY)
+                }
+                number(mut out, suffix.len().to_i64())
+            }
+        },
+        .MsetNx => {
+            if count < 3 || count % 2 == 0 { return wrong_arity(mut out, cmd_name(cmd)) }
+            let p: u64 = 1
+            while p < count {
+                if lookup(mut store, arg(bytes, spans, p), now_ms) is .Some(_) {
+                    number(mut out, 0)
+                    return
+                }
+                p += 2
+            }
+            if store.max_memory > 0 {
+                let (total_delta, _) = mset_memory_budget(mut store, bytes, spans, now_ms, false)
+                if total_delta > store.max_memory {
+                    fail OutOfMemory {}
+                }
+                ensure_memory(mut store, mut aof, total_delta, now_ms, false, "")?
+            }
+            let i: u64 = 1
+            while i < count {
+                let key = arg(bytes, spans, i)
+                let value = arg(bytes, spans, i + 1)
+                set(mut store, key, value, NO_EXPIRY, now_ms)
+                i += 2
+            }
+            aof_mset(mut aof, bytes, spans)
+            number(mut out, 1)
+        },
+        .Mset => {
+            if count < 3 || count % 2 == 0 { return wrong_arity(mut out, cmd_name(cmd)) }
+            if store.max_memory > 0 {
+                let (final_bytes, existing_bytes) = mset_memory_budget(mut store, bytes, spans, now_ms, true)
+                if final_bytes > store.max_memory {
+                    fail OutOfMemory {}
+                }
+                let needed: u64 = if final_bytes > existing_bytes { final_bytes - existing_bytes } else { 0 }
+                ensure_memory_except_spans(mut store, mut aof, needed, now_ms, bytes, spans)?
+            }
+            let i: u64 = 1
+            while i < count {
+                let key = arg(bytes, spans, i)
+                let value = arg(bytes, spans, i + 1)
+                set(mut store, key, value, NO_EXPIRY, now_ms)
+                i += 2
+            }
+            aof_mset(mut aof, bytes, spans)
+            out.push_str("+OK\r\n")
+        },
+        .IncrBy | .DecrBy => {
+            if count != 3 { return wrong_arity(mut out, cmd_name(cmd)) }
+            let delta = integer(arg(bytes, spans, 2))?
+            let key = arg(bytes, spans, 1)
+            if store.max_memory > 0 && lookup(mut store, key, now_ms) is .None {
+                let _ = if cmd is .DecrBy { 0i64.checked_sub(delta)? } else { 0i64.checked_add(delta)? }
+                ensure_memory(mut store, mut aof, ENTRY_OVERHEAD + key.len(), now_ms, false, "")?
+            }
+            let res = add(mut store, key, delta, cmd is .DecrBy, now_ms)?
+            if aof_enabled(aof) {
+                aof_put_i64(mut aof, key, res.value, wall_expiry(res.expires_at_ms, wall_offset_ms))
+            }
+            number(mut out, res.value)
+        },
+        .IncrByFloat => {
+            if count != 3 { return wrong_arity(mut out, "incrbyfloat") }
+            let key = arg(bytes, spans, 1)
+            let inc = try { parse_redis_f64(arg(bytes, spans, 2))? } catch {
+                InvalidFloat {} => {
+                    out.push_str("-ERR value is not a valid float\r\n")
+                    return
+                },
+            }
+            if !std.f64.is_finite(inc) {
+                out.push_str("-ERR increment would produce NaN or Infinity\r\n")
+                return
+            }
+            let existing = lookup(mut store, key, now_ms)
+            let cur: f64 = match existing {
+                .Some(idx) => {
+                    if !entry_is_string(store, idx) { fail WrongType {} }
+                    let cur_val = if entry_is_int(store, idx) {
+                        entry_int(store, idx).to_f64()
+                    } else {
+                        try { parse_redis_f64(entry_bytes_val(store, idx))? } catch {
+                            InvalidFloat {} => {
+                                out.push_str("-ERR value is not a valid float\r\n")
+                                return
+                            },
+                        }
+                    }
+                    cur_val
+                },
+                .None => 0.0,
+            }
+            let next = cur + inc
+            if !std.f64.is_finite(next) {
+                out.push_str("-ERR increment would produce NaN or Infinity\r\n")
+                return
+            }
+            let normalized = if next == 0.0 { 0.0 } else { next }
+            let formatted = format_redis_f64(normalized)
+            let exp = match existing {
+                .Some(idx) => entry_expiry(store, idx),
+                .None => NO_EXPIRY,
+            }
+            if store.max_memory > 0 {
+                let delta = entry_growth_bytes(store, existing, key, formatted.len())
+                ensure_memory(mut store, mut aof, delta, now_ms, existing is .Some(_), key)?
+                existing = lookup(mut store, key, now_ms)
+            }
+            if existing is .Some(idx) {
+                update_entry(mut store, idx, formatted, exp, now_ms)
+            } else {
+                set(mut store, key, formatted, exp, now_ms)
+            }
+            if aof_enabled(aof) {
+                aof_put(mut aof, key, formatted, wall_expiry(exp, wall_offset_ms))
+            }
+            bulk(mut out, formatted)
+        },
+        .GetRange => {
+            if count != 4 { return wrong_arity(mut out, "getrange") }
+            let start_raw = integer(arg(bytes, spans, 2))?
+            let end_raw = integer(arg(bytes, spans, 3))?
+            let .Some(idx) = lookup(mut store, arg(bytes, spans, 1), now_ms) else {
+                out.push_str("$0\r\n\r\n")
+                return
+            }
+            if !entry_is_string(store, idx) { fail WrongType {} }
+            let tmp_int = std.bytes.Bytes.new()
+            let val: [u8] = if entry_is_int(store, idx) {
+                tmp_int.push_i64(entry_int(store, idx))
+                tmp_int
+            } else {
+                entry_bytes_val(store, idx)
+            }
+            let vlen = val.len().to_i64()
+            if vlen == 0 {
+                out.push_str("$0\r\n\r\n")
+                return
+            }
+            let s = if start_raw < 0 { vlen + start_raw } else { start_raw }
+            let e = if end_raw < 0 { vlen + end_raw } else { end_raw }
+            if s < 0 { s = 0 }
+            if e < 0 || s >= vlen || s > e {
+                out.push_str("$0\r\n\r\n")
+                return
+            }
+            if e >= vlen { e = vlen - 1 }
+            bulk(mut out, val[s.to_u64()..(e + 1).to_u64()])
+        },
+        .SetRange => {
+            if count != 4 { return wrong_arity(mut out, "setrange") }
+            let offset_raw = integer(arg(bytes, spans, 2))?
+            if offset_raw < 0 {
+                out.push_str("-ERR offset is out of range\r\n")
+                return
+            }
+            let offset = offset_raw.to_u64()
+            let val = arg(bytes, spans, 3)
+            if offset > limits.bulk_limit || val.len() > limits.bulk_limit - offset {
+                out.push_str("-ERR string exceeds maximum allowed size\r\n")
+                return
+            }
+            let key = arg(bytes, spans, 1)
+            let existing = lookup(mut store, key, now_ms)
+            if existing is .Some(idx) {
+                if !entry_is_string(store, idx) { fail WrongType {} }
+            }
+            if val.len() == 0 {
+                let cur_len: i64 = match existing {
+                    .Some(idx) => entry_value_len(store, idx).to_i64(),
+                    .None => 0,
+                }
+                number(mut out, cur_len)
+                return
+            }
+            let old_len: u64 = match existing {
+                .Some(idx) => entry_value_len(store, idx),
+                .None => 0,
+            }
+            let new_len: u64 = if offset + val.len() > old_len { offset + val.len() } else { old_len }
+            if store.max_memory > 0 {
+                let delta = entry_growth_bytes(store, existing, key, new_len)
+                ensure_memory(mut store, mut aof, delta, now_ms, existing is .Some(_), key)?
+                existing = lookup(mut store, key, now_ms)
+            }
+            match existing {
+                .Some(idx) => {
+                    let final_len = setrange_value(mut store, idx, offset, val, now_ms)
+                    if aof_enabled(aof) {
+                        aof_put(mut aof, key, entry_bytes_val(store, idx), wall_expiry(entry_expiry(store, idx), wall_offset_ms))
+                    }
+                    number(mut out, final_len.to_i64())
+                },
+                .None => {
+                    let buf: Vec<u8> = Vec.filled(new_len, 0u8)
+                    if val.len() > 0 {
+                        std.Vec.copy_from_slice(mut buf, offset, val, 0, val.len())
+                    }
+                    set(mut store, key, buf, NO_EXPIRY, now_ms)
+                    if aof_enabled(aof) {
+                        aof_put(mut aof, key, buf, NO_EXPIRY)
+                    }
+                    number(mut out, new_len.to_i64())
+                },
+            }
+        },
+        .GetSet => {
+            if count != 3 { return wrong_arity(mut out, "getset") }
+            let key = arg(bytes, spans, 1)
+            let value = arg(bytes, spans, 2)
+            let existing = lookup(mut store, key, now_ms)
+            if existing is .Some(idx) && !entry_is_string(store, idx) { fail WrongType {} }
+            if store.max_memory > 0 {
+                let delta = entry_growth_bytes(store, existing, key, value.len())
+                ensure_memory(mut store, mut aof, delta, now_ms, existing is .Some(_), key)?
+                existing = lookup(mut store, key, now_ms)
+            }
+            if existing is .Some(idx) {
+                write_bulk_value(store, idx, mut out)
+            } else {
+                write_null(mut out, session.proto)
+            }
+            set(mut store, key, value, NO_EXPIRY, now_ms)
+            if aof_enabled(aof) {
+                aof_put(mut aof, key, value, NO_EXPIRY)
+            }
+        },
+        .SetEx | .PsetEx => {
+            if count != 4 { return wrong_arity(mut out, cmd_name(cmd)) }
+            let key = arg(bytes, spans, 1)
+            let unit_ms: i64 = if cmd is .SetEx { 1000 } else { 1 }
+            let duration = integer(arg(bytes, spans, 2))?
+            if duration <= 0 { fail InvalidExpiry {} }
+            let value = arg(bytes, spans, 3)
+            let end_ms = deadline_checked(now_ms, duration, unit_ms, wall_offset_ms)?
+            if store.max_memory > 0 {
+                let existing = lookup(mut store, key, now_ms)
+                let delta = entry_growth_bytes(store, existing, key, value.len())
+                ensure_memory(mut store, mut aof, delta, now_ms, existing is .Some(_), key)?
+            }
+            set(mut store, key, value, end_ms, now_ms)
+            if aof_enabled(aof) {
+                aof_put(mut aof, key, value, wall_expiry(end_ms, wall_offset_ms))
+            }
+            out.push_str("+OK\r\n")
+        },
+        .DelEx => {
+            if count != 2 && count != 4 { return wrong_arity(mut out, "delex") }
+            let key = arg(bytes, spans, 1)
+            if count == 2 {
+                if lookup_slot(mut store, key, now_ms) is .Some(found) {
+                    remove_slot_and_shrink(mut store, found.entry, found.slot)
+                    aof_del(mut aof, key)
+                    number(mut out, 1)
+                } else {
+                    number(mut out, 0)
+                }
+                return
+            }
+            let opt = arg(bytes, spans, 2)
+            let want_eq = if eq_letters(opt, "ifeq") { true }
+                else if eq_letters(opt, "ifne") { false }
+                else { fail SyntaxError {} }
+            let target = arg(bytes, spans, 3)
+            let .Some(found) = lookup_slot(mut store, key, now_ms) else {
+                number(mut out, 0)
+                return
+            }
+            let tmp = std.bytes.Bytes.new()
+            let cur = bitmap_read_bytes(store, found.entry, mut tmp)?
+            let eq = std.bytes.eq(cur, target)
+            if eq == want_eq {
+                remove_slot_and_shrink(mut store, found.entry, found.slot)
+                aof_del(mut aof, key)
+                number(mut out, 1)
+            } else {
+                number(mut out, 0)
+            }
+        },
+        .MsetEx => {
+            if count < 4 { return wrong_arity(mut out, "msetex") }
+            let numkeys_i = integer(arg(bytes, spans, 1))?
+            if numkeys_i <= 0 {
+                out.push_str("-ERR numkeys must be > 0\r\n")
+                return
+            }
+            let numkeys = numkeys_i.to_u64()
+            if numkeys > (count - 2) / 2 { fail SyntaxError {} }
+            let opts_start = 2 + numkeys * 2
+            let nx = false
+            let xx = false
+            let keep_ttl = false
+            let exp_set = false
+            let expires_at_ms = NO_EXPIRY
+            let op_i = opts_start
+            while op_i < count {
+                let opt = arg(bytes, spans, op_i)
+                if eq_letters(opt, "nx") {
+                    nx = true
+                    op_i += 1
+                } else if eq_letters(opt, "xx") {
+                    xx = true
+                    op_i += 1
+                } else if eq_letters(opt, "keepttl") {
+                    if exp_set { fail SyntaxError {} }
+                    keep_ttl = true
+                    exp_set = true
+                    op_i += 1
+                } else if eq_letters(opt, "ex") || eq_letters(opt, "px") {
+                    if exp_set || op_i + 1 >= count { fail SyntaxError {} }
+                    let unit_ms: i64 = if eq_letters(opt, "ex") { 1000 } else { 1 }
+                    let dur = integer(arg(bytes, spans, op_i + 1))?
+                    if dur <= 0 { fail InvalidExpiry {} }
+                    expires_at_ms = deadline_checked(now_ms, dur, unit_ms, wall_offset_ms)?
+                    exp_set = true
+                    op_i += 2
+                } else if eq_letters(opt, "exat") || eq_letters(opt, "pxat") {
+                    if exp_set || op_i + 1 >= count { fail SyntaxError {} }
+                    let unit_ms: i64 = if eq_letters(opt, "exat") { 1000 } else { 1 }
+                    let ts = integer(arg(bytes, spans, op_i + 1))?
+                    if ts <= 0 { fail InvalidExpiry {} }
+                    expires_at_ms = abs_deadline_checked(now_ms, ts, unit_ms, wall_offset_ms)?
+                    exp_set = true
+                    op_i += 2
+                } else {
+                    fail SyntaxError {}
+                }
+            }
+            if nx && xx { fail SyntaxError {} }
+            if nx || xx {
+                for ki in 0..numkeys {
+                    let exists_k = lookup(mut store, arg(bytes, spans, 2 + ki * 2), now_ms) is .Some(_)
+                    if (nx && exists_k) || (xx && !exists_k) {
+                        number(mut out, 0)
+                        return
+                    }
+                }
+            }
+            let wrap_tx = !aof.in_tx && aof_enabled(aof)
+            if exp_set && !keep_ttl && expires_at_ms <= now_ms {
+                if wrap_tx { aof_tx_begin(mut aof) }
+                defer if wrap_tx { aof_tx_commit(mut aof) }
+                for ki in 0..numkeys {
+                    let key = arg(bytes, spans, 2 + ki * 2)
+                    if lookup_slot(mut store, key, now_ms) is .Some(found) {
+                        remove_slot_and_shrink(mut store, found.entry, found.slot)
+                        aof_del(mut aof, key)
+                    }
+                }
+                number(mut out, 1)
+                return
+            }
+            if store.max_memory > 0 {
+                let (final_bytes, existing_bytes) = mset_memory_budget(mut store, bytes, spans[1..opts_start], now_ms, true)
+                if final_bytes > store.max_memory { fail OutOfMemory {} }
+                let needed: u64 = if final_bytes > existing_bytes { final_bytes - existing_bytes } else { 0 }
+                if needed > 0 {
+                    ensure_memory_except_spans(mut store, mut aof, needed, now_ms, bytes, spans[1..opts_start])?
+                }
+            }
+            if wrap_tx { aof_tx_begin(mut aof) }
+            defer if wrap_tx { aof_tx_commit(mut aof) }
+            for ki in 0..numkeys {
+                let p = 2 + ki * 2
+                let key = arg(bytes, spans, p)
+                let val = arg(bytes, spans, p + 1)
+                let final_exp = if keep_ttl {
+                    match lookup(mut store, key, now_ms) {
+                        .Some(idx) => entry_expiry(store, idx),
+                        .None => NO_EXPIRY,
+                    }
+                } else {
+                    expires_at_ms
+                }
+                set(mut store, key, val, final_exp, now_ms)
+                if aof_enabled(aof) {
+                    aof_put(mut aof, key, val, wall_expiry(final_exp, wall_offset_ms))
+                }
+            }
+            number(mut out, 1)
+        },
+        .Lcs => exec_lcs_cmd(mut store, session, bytes, spans, now_ms, reply_limit, mut out)?,
+        .Sort | .SortRo => exec_sort_cmd(mut store, session, mut aof, cmd is .SortRo, bytes, spans, now_ms, reply_limit, mut out)?,
+        .Increx => {
+            if count < 2 { return wrong_arity(mut out, "increx") }
+            let key = arg(bytes, spans, 1)
+            let by_int: i64 = 1
+            let is_float = false
+            let by_float: f64 = 0.0
+            let has_int = false
+            let has_lb = false
+            let lb_span: u64 = 0
+            let lb_i: i64 = std.i64.MIN
+            let lb_f: f64 = -1.0e308
+            let has_ub = false
+            let ub_span: u64 = 0
+            let ub_i: i64 = std.i64.MAX
+            let ub_f: f64 = 1.0e308
+            let saturate = false
+            let exp_set = false
+            let do_persist = false
+            let enx = false
+            let end_ms = NO_EXPIRY
+            let p: u64 = 2
+            while p < count {
+                let opt = arg(bytes, spans, p)
+                if eq_letters(opt, "byint") {
+                    if is_float || has_int || p + 1 >= count { fail SyntaxError {} }
+                    by_int = integer(arg(bytes, spans, p + 1))?
+                    has_int = true; p += 2
+                } else if eq_letters(opt, "byfloat") {
+                    if has_int || is_float || p + 1 >= count { fail SyntaxError {} }
+                    let fv = try { parse_redis_f64(arg(bytes, spans, p + 1))? } catch {
+                        InvalidFloat {} => { out.push_str("-ERR value is not a valid float\r\n"); return },
+                    }
+                    if !std.f64.is_finite(fv) { out.push_str("-ERR increment would produce NaN or Infinity\r\n"); return }
+                    by_float = fv
+                    is_float = true; p += 2
+                } else if eq_letters(opt, "lbound") {
+                    if p + 1 >= count { fail SyntaxError {} }
+                    has_lb = true
+                    lb_span = p + 1
+                    p += 2
+                } else if eq_letters(opt, "ubound") {
+                    if p + 1 >= count { fail SyntaxError {} }
+                    has_ub = true
+                    ub_span = p + 1
+                    p += 2
+                } else if eq_letters(opt, "saturate") {
+                    saturate = true; p += 1
+                } else if eq_letters(opt, "enx") {
+                    enx = true; p += 1
+                } else if eq_letters(opt, "persist") {
+                    if exp_set { fail SyntaxError {} }
+                    do_persist = true; p += 1
+                } else if eq_letters(opt, "ex") || eq_letters(opt, "px") || eq_letters(opt, "exat") || eq_letters(opt, "pxat") {
+                    if exp_set || do_persist || p + 1 >= count { fail SyntaxError {} }
+                    let raw = integer(arg(bytes, spans, p + 1))?
+                    if raw <= 0 { fail InvalidExpiry {} }
+                    let is_abs = eq_letters(opt, "exat") || eq_letters(opt, "pxat")
+                    let unit_ms: i64 = if eq_letters(opt, "ex") || eq_letters(opt, "exat") { 1000 } else { 1 }
+                    end_ms = if is_abs {
+                        abs_deadline_checked(now_ms, raw, unit_ms, wall_offset_ms)?
+                    } else {
+                        deadline_checked(now_ms, raw, unit_ms, wall_offset_ms)?
+                    }
+                    exp_set = true; p += 2
+                } else { fail SyntaxError {} }
+            }
+            if has_lb {
+                if is_float {
+                    lb_f = try { parse_redis_f64(arg(bytes, spans, lb_span))? } catch { InvalidFloat {} => { out.push_str("-ERR value is not a valid float\r\n"); return } }
+                } else {
+                    lb_i = integer(arg(bytes, spans, lb_span))?
+                }
+            }
+            if has_ub {
+                if is_float {
+                    ub_f = try { parse_redis_f64(arg(bytes, spans, ub_span))? } catch { InvalidFloat {} => { out.push_str("-ERR value is not a valid float\r\n"); return } }
+                } else {
+                    ub_i = integer(arg(bytes, spans, ub_span))?
+                }
+            }
+            if has_lb && has_ub {
+                if is_float && lb_f > ub_f {
+                    out.push_str("-ERR LBOUND cannot be greater than UBOUND\r\n"); return
+                }
+                if !is_float && lb_i > ub_i {
+                    out.push_str("-ERR LBOUND cannot be greater than UBOUND\r\n"); return
+                }
+            }
+            let existing = lookup(mut store, key, now_ms)
+            if existing is .Some(ei) && !entry_is_string(store, ei) { fail WrongType {} }
+            let cur_exp = match existing { .Some(ei) => entry_expiry(store, ei), .None => NO_EXPIRY }
+            let final_exp = if do_persist { NO_EXPIRY }
+                else if exp_set {
+                    if enx && cur_exp != NO_EXPIRY { cur_exp } else { end_ms }
+                } else { cur_exp }
+            let already_expired = exp_set && !do_persist && final_exp != NO_EXPIRY && final_exp <= now_ms
+            if !is_float {
+                let cur_v: i64 = match existing {
+                    .Some(ei) => if entry_is_int(store, ei) { entry_int(store, ei) } else { integer(entry_bytes_val(store, ei))? },
+                    .None => 0,
+                }
+                let next_v: i64 = if by_int > 0 && cur_v > std.i64.MAX - by_int {
+                    if saturate { std.i64.MAX } else { fail std.Overflow {} }
+                } else if by_int < 0 && cur_v < std.i64.MIN - by_int {
+                    if saturate { std.i64.MIN } else { fail std.Overflow {} }
+                } else {
+                    cur_v + by_int
+                }
+                if has_lb && next_v < lb_i {
+                    if saturate { next_v = lb_i } else { out.push_str("-ERR value below lower bound\r\n"); return }
+                }
+                if has_ub && next_v > ub_i {
+                    if saturate { next_v = ub_i } else { out.push_str("-ERR value above upper bound\r\n"); return }
+                }
+                if already_expired {
+                    if existing is .Some(ei) {
+                        remove_at_and_shrink(mut store, ei)
+                        aof_del(mut aof, key)
+                    }
+                    number(mut out, next_v)
+                    return
+                }
+                if store.max_memory > 0 && existing is .None {
+                    ensure_memory(mut store, mut aof, ENTRY_OVERHEAD + key.len(), now_ms, false, key)?
+                }
+                set_int(mut store, key, next_v, final_exp, now_ms)
+                aof_put_i64(mut aof, key, next_v, wall_expiry(final_exp, wall_offset_ms))
+                number(mut out, next_v)
+            } else {
+                let cur_f: f64 = match existing {
+                    .Some(ei) => {
+                        let s = if entry_is_int(store, ei) { entry_int(store, ei).to_f64() }
+                            else { try { parse_redis_f64(entry_bytes_val(store, ei))? } catch { InvalidFloat {} => { out.push_str("-ERR value is not a valid float\r\n"); return } } }
+                        s
+                    },
+                    .None => 0.0,
+                }
+                let next_f = cur_f + by_float
+                if !std.f64.is_finite(next_f) { out.push_str("-ERR increment would produce NaN or Infinity\r\n"); return }
+                if has_lb && next_f < lb_f {
+                    if saturate { next_f = lb_f } else { out.push_str("-ERR value below lower bound\r\n"); return }
+                }
+                if has_ub && next_f > ub_f {
+                    if saturate { next_f = ub_f } else { out.push_str("-ERR value above upper bound\r\n"); return }
+                }
+                let fs = format_redis_f64(next_f)
+                if already_expired {
+                    if existing is .Some(ei) {
+                        remove_at_and_shrink(mut store, ei)
+                        aof_del(mut aof, key)
+                    }
+                    bulk(mut out, fs)
+                    return
+                }
+                if store.max_memory > 0 {
+                    let delta = entry_growth_bytes(store, existing, key, fs.len())
+                    if delta > 0 {
+                        ensure_memory(mut store, mut aof, delta, now_ms, existing is .Some(_), key)?
+                    }
+                }
+                set(mut store, key, fs, final_exp, now_ms)
+                aof_put(mut aof, key, fs, wall_expiry(final_exp, wall_offset_ms))
+                bulk(mut out, fs)
+            }
+        },
+        _ => out.push_str("-ERR unknown command\r\n"),
+    }
+}

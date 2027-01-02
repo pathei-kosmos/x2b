@@ -1,0 +1,524 @@
+namespace x2b
+
+// Cold command dispatcher delegating to per-family handlers.
+
+priv fn cold_command(
+    mut store: Store,
+    mut session: Session,
+    mut aof: Aof,
+    mut pubsub: PubSub,
+    cmd: Cmd,
+    bytes: [u8],
+    spans: [Span],
+    now_ms: i64,
+    wall_offset_ms: i64,
+    stats: ServerStats,
+    mut ctrl: ServerControl,
+    mut out: std.bytes.Bytes,
+) fails { SyntaxError, InvalidInteger, InvalidExpiry, OutOfMemory, WrongType, std.Overflow } {
+    let count = spans.len()
+    match cmd {
+        .Ping => {
+            if count == 2 {
+                bulk(mut out, arg(bytes, spans, 1))
+            } else {
+                wrong_arity(mut out, cmd_name(cmd))
+            }
+        },
+        .Echo => {
+            if count != 2 { return wrong_arity(mut out, cmd_name(cmd)) }
+            bulk(mut out, arg(bytes, spans, 1))
+        },
+        .Hello => {
+            hello(mut session, mut ctrl, stats.wall_us, bytes, spans, mut out)
+            client_meta_update_proto(mut ctrl, session.id, session.proto)
+            if !session.name.is_empty() {
+                client_meta_update_name(mut ctrl, session.id, session.name)
+            }
+        },
+        .Select => {
+            if count != 2 { return wrong_arity(mut out, cmd_name(cmd)) }
+            let db = integer(arg(bytes, spans, 1))?
+            if db < 0 || db > 15 {
+                out.push_str("-ERR DB index is out of range\r\n")
+            } else {
+                let dbu = db.to_u8()
+                ensure_extra_db(mut ctrl, store.sip_key, store.max_memory, store.eviction, dbu)
+                session.db = dbu
+                client_meta_update_db(mut ctrl, session.id, dbu)
+                out.push_str("+OK\r\n")
+            }
+        },
+        .Client => client(mut session, mut pubsub, mut ctrl, bytes, spans, now_ms, mut out)?,
+        .Command => exec_command_cmd(session, bytes, spans, ctrl.limits, mut out),
+        .Config => exec_config_cmd(mut store, session, mut aof, mut ctrl, bytes, spans, mut out)?,
+        .Slowlog => exec_slowlog_cmd(mut ctrl, bytes, spans, mut out)?,
+        .Monitor => {
+            if count != 1 { return wrong_arity(mut out, "monitor") }
+            let already = for mid in pubsub.monitors { if mid == session.id { break true } } else { false }
+            if !already { pubsub.monitors.push(session.id) }
+            session.monitoring = true
+            session_refresh_plain(mut session)
+            out.push_str("+OK\r\n")
+        },
+        .SwapDb => exec_swapdb_cmd(mut store, session, mut aof, mut pubsub, mut ctrl, bytes, spans, mut out)?,
+        .Move => exec_move_cmd(mut store, session, mut aof, mut ctrl, bytes, spans, now_ms, wall_offset_ms, mut out)?,
+        .Dbsize => {
+            if count != 1 { return wrong_arity(mut out, cmd_name(cmd)) }
+            number(mut out, live_key_count(store, now_ms).to_i64())
+        },
+        .Flushdb | .FlushAll => {
+            if count != 1 && count != 2 { return wrong_arity(mut out, cmd_name(cmd)) }
+            let is_async = false
+            if count == 2 {
+                let opt = arg(bytes, spans, 1)
+                if eq_letters(opt, "async") {
+                    is_async = true
+                } else if !eq_letters(opt, "sync") {
+                    fail SyntaxError {}
+                }
+            }
+            if aof.compact_stream.active || aof.rewriting {
+                aof.gen += 1
+                if !aof.compact_stream.active { aof.bg_compact_inflight = false }
+                aof.rewriting = false
+                aof.rewrite_buf.clear()
+            }
+            if cmd is .FlushAll || (session.db == 0u8 && ctrl.extra_dbs.is_empty()) {
+                aof_clear(mut aof)
+                aof.current_db = 0u8
+            } else if aof_enabled(aof) {
+                let wrap_tx = !aof.in_tx
+                if wrap_tx { aof_tx_begin(mut aof) }
+                for i in 0..store_len(store) {
+                    aof_del(mut aof, entry_key(store, i))
+                }
+                if wrap_tx { aof_tx_commit(mut aof) }
+            }
+            flush_store(mut store, is_async, mut ctrl.lazy_free)
+            if cmd is .FlushAll {
+                for i in 0..ctrl.extra_dbs.len() {
+                    flush_store(mut ctrl.extra_dbs[i], is_async, mut ctrl.lazy_free)
+                }
+            }
+            out.push_str("+OK\r\n")
+        },
+        .Bgrewriteaof => {
+            if count != 1 { return wrong_arity(mut out, cmd_name(cmd)) }
+            if !aof_enabled(aof) {
+                out.push_str("-ERR AOF is not enabled\r\n")
+            } else {
+                aof.compact_requested = true
+                out.push_str("+OK\r\n")
+            }
+        },
+        .Info => {
+            if count != 1 && count != 2 { return wrong_arity(mut out, cmd_name(cmd)) }
+            let info = std.bytes.Bytes.new()
+            let aof_flag: u64 = if aof_enabled(aof) { 1 } else { 0 }
+            let all = count == 1 || eq_letters(arg(bytes, spans, 1), "all") || eq_letters(arg(bytes, spans, 1), "default") || eq_letters(arg(bytes, spans, 1), "everything")
+            let sec: [u8] = if count == 2 { arg(bytes, spans, 1) } else { "" }
+            let want_ks = all || eq_letters(sec, "keyspace")
+            let ks = std.bytes.Bytes.new()
+            if want_ks {
+                let db0_keys = live_key_count(store, now_ms)
+                ks.push_str("db0:keys=$db0_keys\r\n")
+                for di in 0..ctrl.extra_dbs.len() {
+                    let dnum = (di + 1).to_u8()
+                    let dk = live_key_count(ctrl.extra_dbs[di], now_ms)
+                    if dk > 0 {
+                        ks.push_str("db${dnum}:keys=$dk\r\n")
+                    }
+                }
+            }
+            let total_used = total_used_bytes(store, ctrl.extra_dbs)
+            let rdb_in_prog: u64 = if ctrl.bgsave_inflight { 1 } else { 0 }
+            let aof_status = if aof.aof_write_err { "err" } else { "ok" }
+            if all {
+                info.push_str("# Server\r\nredis_version:0.10.0\r\nx2b_version:0.10.0\r\nuptime_in_seconds:${stats.uptime_s}\r\n\r\n# Clients\r\nconnected_clients:${stats.clients}\r\n\r\n# Memory\r\nused_memory:${total_used}\r\nused_memory_allocated:${store_allocated_bytes(store)}\r\nmaxmemory:${store.max_memory}\r\nmaxmemory_policy:${eviction_policy_name(store.eviction)}\r\nevicted_keys:${store.evicted_keys}\r\n\r\n# Keyspace\r\n")
+                info.push_bytes(ks)
+                info.push_str("\r\n# Persistence\r\naof_enabled:${aof_flag}\r\naof_current_size:${aof.file_bytes}\r\naof_pending_bytes:${journal_pending_bytes(aof.journal)}\r\naof_last_write_status:${aof_status}\r\nrdb_bgsave_in_progress:${rdb_in_prog}\r\nrdb_last_save_time:${ctrl.last_save_sec}\r\nrdb_changes_since_last_save:${ctrl.dirty_changes}\r\n\r\n")
+                repl_format_info(ctrl.repl, mut info)
+                info.push_str("\r\n")
+                format_info_commandstats(ctrl, mut info)
+                info.push_str("\r\n")
+                format_info_latencystats(ctrl, mut info)
+                let ce: u8 = if ctrl.cluster.enabled { 1u8 } else { 0u8 }
+                info.push_str("\r\n# Cluster\r\ncluster_enabled:$ce\r\n")
+            } else if eq_letters(sec, "server") {
+                info.push_str("# Server\r\nredis_version:0.10.0\r\nx2b_version:0.10.0\r\nuptime_in_seconds:${stats.uptime_s}\r\n")
+            } else if eq_letters(sec, "clients") {
+                info.push_str("# Clients\r\nconnected_clients:${stats.clients}\r\n")
+            } else if eq_letters(sec, "memory") {
+                info.push_str("# Memory\r\nused_memory:${total_used}\r\nused_memory_allocated:${store_allocated_bytes(store)}\r\nmaxmemory:${store.max_memory}\r\nmaxmemory_policy:${eviction_policy_name(store.eviction)}\r\nevicted_keys:${store.evicted_keys}\r\n")
+            } else if eq_letters(sec, "keyspace") {
+                info.push_str("# Keyspace\r\n")
+                info.push_bytes(ks)
+            } else if eq_letters(sec, "persistence") {
+                info.push_str("# Persistence\r\naof_enabled:${aof_flag}\r\naof_current_size:${aof.file_bytes}\r\naof_pending_bytes:${journal_pending_bytes(aof.journal)}\r\naof_last_write_status:${aof_status}\r\nrdb_bgsave_in_progress:${rdb_in_prog}\r\nrdb_last_save_time:${ctrl.last_save_sec}\r\nrdb_changes_since_last_save:${ctrl.dirty_changes}\r\n")
+            } else if eq_letters(sec, "stats") {
+                info.push_str("# Stats\r\nexpired_keys_active:${store.expired_keys_active}\r\nexpired_subkeys:${store.expired_subkeys}\r\nkeyspace_hits:${store.keyspace_hits}\r\nkeyspace_misses:${store.keyspace_misses}\r\n")
+            } else if eq_letters(sec, "replication") {
+                repl_format_info(ctrl.repl, mut info)
+            } else if eq_letters(sec, "keysizes") {
+                append_info_keysizes(store, now_ms, mut info)
+            } else if eq_letters(sec, "commandstats") {
+                format_info_commandstats(ctrl, mut info)
+            } else if eq_letters(sec, "latencystats") {
+                format_info_latencystats(ctrl, mut info)
+            } else if eq_letters(sec, "cluster") {
+                let ce: u8 = if ctrl.cluster.enabled { 1u8 } else { 0u8 }
+                info.push_str("# Cluster\r\ncluster_enabled:$ce\r\n")
+                if ctrl.cluster.enabled {
+                    cluster_format_info(ctrl.cluster, mut info)
+                }
+            }
+            bulk(mut out, info)
+        },
+        .Quit => {
+            out.push_str("+OK\r\n")
+            session.closing = true
+        },
+        .Shutdown => {
+            if count > 2 { return wrong_arity(mut out, "shutdown") }
+            let want_save = false
+            if count == 2 {
+                let opt = arg(bytes, spans, 1)
+                if eq_letters(opt, "save") { want_save = true }
+                else if !eq_letters(opt, "nosave") { fail SyntaxError {} }
+            }
+            if want_save {
+                ctrl.rdb_save_pending = true
+            }
+            ctrl.shutdown_requested = true
+        },
+        .Time => {
+            if count != 1 { return wrong_arity(mut out, "time") }
+            let secs = stats.wall_us / 1000000
+            let usecs = stats.wall_us % 1000000
+            let sec_str = "$secs"
+            let usec_str = "$usecs"
+            out.push_str("*2\r\n")
+            bulk(mut out, sec_str)
+            bulk(mut out, usec_str)
+        },
+        .Watch => {
+            if count < 2 { return wrong_arity(mut out, "watch") }
+            let new_cnt: u64 = 0
+            for i in 1..count {
+                let key = arg(bytes, spans, i)
+                let kh = watch_key_hash(store, key)
+                let already = for wk in session.watched {
+                    if wk.db == session.db && wk.key_hash == kh { break true }
+                } else { false }
+                let dup_in_cmd = if already { false } else {
+                    for j in 1..i {
+                        if watch_key_hash(store, arg(bytes, spans, j)) == kh { break true }
+                    } else { false }
+                }
+                if !already && !dup_in_cmd {
+                    new_cnt += 1
+                }
+            }
+            if session.watched.len() + new_cnt > WATCH_MAX_KEYS {
+                out.push_str("-ERR too many watched keys\r\n")
+                return
+            }
+            for i in 1..count {
+                let key = arg(bytes, spans, i)
+                let kh = watch_key_hash(store, key)
+                let already = for wk in session.watched {
+                    if wk.db == session.db && wk.key_hash == kh { break true }
+                } else { false }
+                if !already {
+                    let _ = lookup(mut store, key, now_ms)
+                    let db_bit = 1u16 << session.db.to_u16()
+                    if (session.watched_dbs & db_bit) == 0u16 {
+                        store.watch_clients += 1
+                        session.watched_dbs = session.watched_dbs | db_bit
+                    }
+                    let ver = watch_register(mut store, key)
+                    let key_off = session.watch_buf.len()
+                    session.watch_buf.push_bytes(key)
+                    session.watched.push(WatchedKey {
+                        db: session.db,
+                        key_hash: kh,
+                        version: ver,
+                        flush_epoch: store.flush_epoch,
+                        key_off,
+                        key_len: key.len(),
+                    })
+                }
+            }
+            out.push_str("+OK\r\n")
+        },
+        .Unwatch => {
+            if count != 1 { return wrong_arity(mut out, "unwatch") }
+            session_clear_watches_dbs(mut store, mut ctrl, mut session)
+            out.push_str("+OK\r\n")
+        },
+        .Multi => {
+            if count != 1 { return wrong_arity(mut out, "multi") }
+            if session.in_multi {
+                out.push_str("-ERR MULTI calls can not be nested\r\n")
+            } else {
+                session_clear_tx(mut session)
+                session.in_multi = true
+                session_refresh_plain(mut session)
+                out.push_str("+OK\r\n")
+            }
+        },
+        .Discard => {
+            if count != 1 { return wrong_arity(mut out, "discard") }
+            if !session.in_multi {
+                out.push_str("-ERR DISCARD without MULTI\r\n")
+            } else {
+                session_clear_tx(mut session)
+                session_clear_watches_dbs(mut store, mut ctrl, mut session)
+                out.push_str("+OK\r\n")
+            }
+        },
+        .Exec => {
+            if count != 1 { return wrong_arity(mut out, "exec") }
+            if !session.in_multi {
+                out.push_str("-ERR EXEC without MULTI\r\n")
+                return
+            }
+            let dirty = session.multi_dirty
+            // Force lazy expiration of watched keys before checking conflicts.
+            for wk in session.watched {
+                let wkey = session.watch_buf.view_range(wk.key_off, wk.key_off + wk.key_len)
+                if wk.db == 0u8 {
+                    let _ = lookup(mut store, wkey, now_ms)
+                } else {
+                    let slot = (wk.db - 1u8).to_u64()
+                    if slot < ctrl.extra_dbs.len() {
+                        let _ = lookup(mut ctrl.extra_dbs[slot], wkey, now_ms)
+                    }
+                }
+            }
+            let conflict = for wk in session.watched {
+                if wk.db == 0u8 {
+                    if watch_is_dirty(store, wk.key_hash, wk.version, wk.flush_epoch) {
+                        break true
+                    }
+                } else {
+                    let slot = (wk.db - 1u8).to_u64()
+                    if slot < ctrl.extra_dbs.len() && watch_is_dirty(ctrl.extra_dbs[slot], wk.key_hash, wk.version, wk.flush_epoch) {
+                        break true
+                    }
+                }
+            } else { false }
+            let tx_buf = std.mem.replace(mut session.tx_buf, std.bytes.Bytes.new())
+            let tx_spans = std.mem.replace(mut session.tx_spans, [])
+            let tx_ends = std.mem.replace(mut session.tx_cmd_ends, [])
+            session_clear_tx(mut session)
+            session_clear_watches_dbs(mut store, mut ctrl, mut session)
+            if dirty {
+                out.push_str("-EXECABORT Transaction discarded because of previous errors.\r\n")
+                return
+            }
+            if conflict {
+                if session.proto is .Resp3 {
+                    out.push_str("_\r\n")
+                } else {
+                    out.push_str("*-1\r\n")
+                }
+                return
+            }
+            let ncmds = tx_ends.len()
+            let exec_out_start = out.len()
+            out.push_str("*$ncmds\r\n")
+            let reply_overflow = false
+            let discard_out = std.bytes.Bytes.new()
+            aof_tx_begin(mut aof)
+            defer aof_tx_commit(mut aof)
+            let s0: u64 = 0
+            session.in_exec = true
+            for ci in 0..ncmds {
+                let s1 = tx_ends[ci]
+                if !reply_overflow {
+                    execute(mut store, mut session, mut aof, mut pubsub, tx_buf, tx_spans[s0..s1], now_ms, wall_offset_ms, stats, mut ctrl, mut out)
+                    if out.len() - exec_out_start > ctrl.limits.reply_limit {
+                        out.truncate(exec_out_start)
+                        out.push_str("-ERR reply exceeds limit\r\n")
+                        reply_overflow = true
+                    }
+                } else {
+                    discard_out.clear()
+                    execute(mut store, mut session, mut aof, mut pubsub, tx_buf, tx_spans[s0..s1], now_ms, wall_offset_ms, stats, mut ctrl, mut discard_out)
+                }
+                s0 = s1
+            }
+            session.in_exec = false
+            drain_deferred_wakes(mut store, mut aof, mut pubsub, mut ctrl, 0u8, now_ms)
+        },
+        .Auth => {
+            if count != 2 && count != 3 { return wrong_arity(mut out, "auth") }
+            if !ctrl.acl.enforce && ctrl.requirepass.is_empty() {
+                out.push_str("-ERR Client sent AUTH, but no password is set\r\n")
+                return
+            }
+            let uname: [u8] = if count == 2 { "default" } else { arg(bytes, spans, 1) }
+            let pass: [u8] = if count == 2 { arg(bytes, spans, 1) } else { arg(bytes, spans, 2) }
+            let ok = acl_verify_password(ctrl.acl, ctrl.requirepass, uname, pass)
+            if ok {
+                session.authenticated = true
+                if std.bytes.eq(uname, "default") { session.user.clear() } else { session.user = uname.to_vec() }
+                session_refresh_plain(mut session)
+                out.push_str("+OK\r\n")
+            } else {
+                acl_log_record(mut ctrl.acl, "auth", "toplevel", "auth", uname, stats.wall_us / 1000)
+                out.push_str("-WRONGPASS invalid username-password pair or user is disabled.\r\n")
+            }
+        },
+        .Reset => {
+            if count != 1 { return wrong_arity(mut out, "reset") }
+            session.name.clear()
+            session.user.clear()
+            session.proto = .Resp2
+            session.db = 0u8
+            session.blocked = false
+            session.monitoring = false
+            session.tracking = false
+            session.tracking_bcast = false
+            session.tracking_optin = false
+            session.tracking_optout = false
+            session.caching_next = .Default
+            session.reply_mode = .On
+            session.no_evict = false
+            session.no_touch = false
+            session.asking = false
+            session.readonly = false
+            session.tx_slot = -1
+            session_clear_tx(mut session)
+            session_clear_watches_dbs(mut store, mut ctrl, mut session)
+            pubsub_unsubscribe_all(mut pubsub, session.id)
+            pubsub_drop_pending_for(mut pubsub, session.id)
+            session.sub_count = 0
+            session.authenticated = if acl_find_user(ctrl.acl, "default") is .Some(di) {
+                ctrl.acl.users[di].enabled && ctrl.acl.users[di].nopass
+            } else {
+                ctrl.requirepass.is_empty()
+            }
+            session_refresh_plain(mut session)
+            client_meta_update_proto(mut ctrl, session.id, session.proto)
+            client_meta_update_db(mut ctrl, session.id, 0u8)
+            client_meta_update_name(mut ctrl, session.id, session.name)
+            pubsub_remove_monitor(mut pubsub, session.id)
+            pubsub_remove_tracking(mut pubsub, session.id)
+            block_remove_client(mut ctrl.blocked, session.id)
+            out.push_str("+RESET\r\n")
+        },
+        .Object => {
+            if count < 2 { return wrong_arity(mut out, "object") }
+            let sub = arg(bytes, spans, 1)
+            if eq_letters(sub, "encoding") {
+                if count != 3 { return wrong_arity(mut out, "object|encoding") }
+                if lookup_no_touch(mut store, arg(bytes, spans, 2), now_ms) is .Some(idx) {
+                    let e = store.entries[idx]
+                    let enc = match e.meta.kind() {
+                        .StrInt => "int",
+                        .StrBytes => if ref_from_word(e.val_word).len() <= 44 { "embstr" } else { "raw" },
+                        .Hll => "raw",
+                        .HashPacked | .ListPacked => "listpack",
+                        .Hash => "hashtable",
+                        .List => "quicklist",
+                        .Set => if store.sets[e.val_word].is_intset { "intset" } else { "hashtable" },
+                        .ZSet => "skiplist",
+                        .Stream => "stream",
+                        .VectorSet => "vectorset",
+                        .Array => "array",
+                    }
+                    bulk(mut out, enc)
+                } else {
+                    write_null(mut out, session.proto)
+                }
+            } else if eq_letters(sub, "freq") {
+                if count != 3 { return wrong_arity(mut out, "object|freq") }
+                if !is_lfu_policy(store.eviction) {
+                    out.push_str("-ERR An LFU maxmemory policy is not selected, access frequency not tracked. Please note that when switching between policies at runtime LRU and LFU data will take some time to adjust.\r\n")
+                    return
+                }
+                if lookup_no_touch(mut store, arg(bytes, spans, 2), now_ms) is .Some(idx) {
+                    number(mut out, lfu_decayed_counter(store.entries[idx].meta.access(), now_ms).to_i64())
+                } else {
+                    write_null(mut out, session.proto)
+                }
+            } else if eq_letters(sub, "idletime") {
+                if count != 3 { return wrong_arity(mut out, "object|idletime") }
+                if is_lfu_policy(store.eviction) {
+                    out.push_str("-ERR An LFU maxmemory policy is selected, idle time not tracked. Please note that when switching between policies at runtime LRU and LFU data will take some time to adjust.\r\n")
+                    return
+                }
+                if lookup_no_touch(mut store, arg(bytes, spans, 2), now_ms) is .Some(idx) {
+                    number(mut out, (lru_age(now_ms, store.entries[idx].meta.access()) * 8 / 1000).to_i64())
+                } else {
+                    write_null(mut out, session.proto)
+                }
+            } else if short_label(sub) is .Some(raw_sub) {
+                out.push_str("-ERR unknown subcommand '$raw_sub'. Try OBJECT HELP.\r\n")
+            } else {
+                out.push_str("-ERR unknown subcommand. Try OBJECT HELP.\r\n")
+            }
+        },
+        .Memory => exec_memory_cmd(mut store, session, mut ctrl, bytes, spans, now_ms, mut out),
+        .Hotkeys => exec_hotkeys_cmd(mut ctrl.hotkeys, bytes, spans, now_ms, stats.wall_us, mut out)?,
+        .Debug => exec_debug_cmd(mut store, session, mut aof, mut ctrl, bytes, spans, now_ms, wall_offset_ms, mut out)?,
+        .Module => exec_module_cmd(bytes, spans, mut out),
+        .Cluster => exec_cluster_cmd(mut store, session, mut ctrl, bytes, spans, now_ms, mut out)?,
+        .Asking => {
+            if count != 1 { return wrong_arity(mut out, "asking") }
+            session.asking = true
+            out.push_str("+OK\r\n")
+        },
+        .ReadOnly => {
+            if count != 1 { return wrong_arity(mut out, "readonly") }
+            session.readonly = true
+            out.push_str("+OK\r\n")
+        },
+        .ReadWrite => {
+            if count != 1 { return wrong_arity(mut out, "readwrite") }
+            session.readonly = false
+            out.push_str("+OK\r\n")
+        },
+        .RestoreAsking => exec_rdb_cmd(mut store, session, mut aof, mut ctrl, .Restore, bytes, spans, now_ms, wall_offset_ms, stats, mut out)?,
+        .BlPop | .BrPop | .BlMove | .Blmpop | .BzPopMin | .BzPopMax | .Bzmpop | .Bzmove => exec_blocking_cmd(mut store, mut session, mut aof, mut ctrl, cmd, bytes, spans, now_ms, session.in_exec, mut out)?,
+        .Xdelex | .Xackdel | .Xadd | .Xlen | .Xrange | .XrevRange | .Xread | .Xtrim | .Xdel | .Xinfo | .Xgroup | .XreadGroup | .Xack | .Xpending | .Xclaim | .XautoClaim | .XsetId => exec_stream_cmd(mut store, mut session, mut aof, mut ctrl, cmd, bytes, spans, now_ms, wall_offset_ms, session.in_exec, mut out)?,
+        .Vadd | .Vsim | .Vrem | .Vcard | .Vdim | .Vemb | .Vinfo | .Vlinks | .VrandMember | .VgetAttr | .VsetAttr | .VisMember => exec_vset_cmd(mut store, session, mut aof, cmd, bytes, spans, now_ms, ctrl.limits, mut out)?,
+        .Acl => exec_acl_cmd(session, mut ctrl, bytes, spans, stats, mut out)?,
+        .Latency => exec_latency_cmd(session, mut ctrl, bytes, spans, ctrl.limits.reply_limit, mut out),
+        .ArSet | .ArGet | .ArMset | .ArMget | .ArLen | .ArCount | .ArDel | .ArDelRange | .ArGetRange | .ArInsert | .ArLastItems | .ArScan | .ArSeek | .ArNext | .ArRing | .ArGrep | .ArInfo | .ArOp => exec_array_cmd(mut store, session, mut aof, cmd, bytes, spans, now_ms, ctrl.limits.reply_limit, mut out)?,
+        .Dump | .Restore | .Save | .BgSave | .LastSave => exec_rdb_cmd(mut store, session, mut aof, mut ctrl, cmd, bytes, spans, now_ms, wall_offset_ms, stats, mut out)?,
+        .Backup => {
+            if spans.len() == 2 && eq_letters(arg(bytes, spans, 1), "start") && !aof_enabled(aof) {
+                out.push_str("-ERR incremental backup requires AOF\r\n")
+                return
+            }
+            exec_backup_cmd(session, mut ctrl, bytes, spans, now_ms, wall_offset_ms, mut out)?
+        },
+        .Replconf | .Psync | .Sync | .ReplicaOf | .Role | .Wait | .WaitAof | .Failover => exec_repl_cmd(mut store, mut session, aof, mut ctrl, cmd, bytes, spans, now_ms, mut out)?,
+        .Migrate => exec_migrate_cmd(mut store, mut session, mut ctrl, bytes, spans, now_ms, wall_offset_ms, mut out)?,
+        .Eval | .EvalSha | .EvalRo | .EvalShaRo | .Script | .Function | .Fcall | .FcallRo => exec_script_cmd(mut store, session, mut aof, mut pubsub, mut ctrl, cmd, bytes, spans, now_ms, wall_offset_ms, stats, mut out)?,
+        .GetBit | .SetBit | .BitCount | .BitPos | .BitOp | .BitField | .BitFieldRo => exec_bitmap_cmd(mut store, session, mut aof, cmd, bytes, spans, now_ms, wall_offset_ms, ctrl.limits, mut out)?,
+        .PfDebug | .PfSelftest | .Pfadd | .Pfcount | .Pfmerge => exec_hll_cmd(mut store, mut aof, cmd, bytes, spans, now_ms, mut out)?,
+        .Geoadd | .Geopos | .Geodist | .Geohash | .Geosearch | .GeosearchStore | .GeoRadius | .GeoRadiusRo | .GeoRadiusByMember | .GeoRadiusByMemberRo => exec_geo_cmd(mut store, session, mut aof, cmd, bytes, spans, now_ms, ctrl.limits, mut out)?,
+        .Subscribe | .Unsubscribe | .Psubscribe | .Punsubscribe | .Ssubscribe | .Sunsubscribe | .Spublish | .Publish | .Pubsub => {
+            if ctrl.cluster.enabled && (cmd is .Publish || cmd is .Spublish) && count == 3 {
+                ctrl.cluster.pending_publish.push(ClusterPubMsg {
+                    channel: arg(bytes, spans, 1).to_vec(),
+                    payload: arg(bytes, spans, 2).to_vec(),
+                    sharded: cmd is .Spublish,
+                })
+            }
+            exec_pubsub_cmd(mut pubsub, mut session, cmd, bytes, spans, ctrl.limits, mut out)
+        },
+        .GetDel | .GetEx | .Strlen | .Append | .MsetNx | .Mset | .IncrBy | .DecrBy | .IncrByFloat | .GetRange | .SetRange | .GetSet | .SetEx | .PsetEx | .DelEx | .MsetEx | .Lcs | .Sort | .SortRo | .SetNx | .Increx => exec_string_cmd(mut store, session, mut aof, cmd, bytes, spans, now_ms, wall_offset_ms, ctrl.limits, mut out)?,
+        .Pttl | .Expire | .Pexpire | .ExpireAt | .PexpireAt | .ExpireTime | .PexpireTime | .Persist | .Scan | .Del | .Unlink | .Exists | .RandomKey | .Touch | .Copy | .Type | .Keys | .Rename | .RenameNx => exec_key_cmd(mut store, session, mut aof, mut ctrl, cmd, bytes, spans, now_ms, wall_offset_ms, ctrl.limits, mut out)?,
+        .Himport | .Hset | .Hmset | .HsetNx | .Hget | .Hdel | .Hexists | .Hlen | .Hmget | .HgetAll | .Hkeys | .Hvals | .HincrBy | .HincrByFloat | .Hscan | .Hstrlen | .HrandField | .HgetDel | .HgetEx | .HsetEx | .Hexpire | .Hpexpire | .HexpireAt | .HpexpireAt | .Httl | .Hpttl | .HexpireTime | .HpexpireTime | .Hpersist => exec_hash_cmd(mut store, session, mut aof, cmd, bytes, spans, now_ms, wall_offset_ms, ctrl.limits, mut out)?,
+        .Lpush | .Rpush | .Lpop | .Rpop | .Llen | .Lrange | .Lindex | .Lset | .Ltrim | .Lrem | .Lmove | .LpushX | .RpushX | .Linsert | .Lpos | .Lmpop | .LmoveM => exec_list_cmd(mut store, session, mut aof, cmd, bytes, spans, now_ms, wall_offset_ms, ctrl.limits, mut out)?,
+        .SunionCard | .Sadd | .Srem | .Sismember | .Smismember | .Scard | .Smembers | .Spop | .Srandmember | .Sunion | .Sinter | .Sdiff | .Sscan | .Smove | .SinterCard | .SunionStore | .SinterStore | .SdiffStore | .SaddEx | .Sexpire | .Spexpire | .SexpireAt | .SpexpireAt | .Sttl | .Spttl | .SexpireTime | .SpexpireTime | .Spersist => exec_set_cmd(mut store, session, mut aof, cmd, bytes, spans, now_ms, wall_offset_ms, ctrl.limits, mut out)?,
+        .Zadd | .Zrem | .Zscore | .Zcard | .Zcount | .Zrank | .Zrevrank | .Zrange | .Zrevrange | .ZrangeByScore | .ZincrBy | .ZpopMin | .ZpopMax | .Zscan | .Zmscore | .ZrandMember | .ZremRangeByRank | .ZremRangeByScore | .ZremRangeByLex | .ZlexCount | .ZrangeByLex | .ZrevRangeByLex | .Zmpop | .ZinterCard | .Zunion | .Zinter | .Zdiff | .ZunionStore | .ZinterStore | .ZdiffStore | .ZrangeStore | .Zmove | .ZmoveMember => exec_zset_cmd(mut store, session, mut aof, cmd, bytes, spans, now_ms, ctrl.limits, mut out)?,
+        _ => out.push_str("-ERR unknown command\r\n"),
+    }
+}

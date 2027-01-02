@@ -1,0 +1,395 @@
+namespace x2b
+
+// AVX2 SIMD bitmap counting, scanning, bitwise ops, and bitfield helpers.
+
+@inline
+priv fn u8_popcount(b: u8) -> u64 {
+    std.u64.popcount(b.to_u64())
+}
+
+priv fn simd_popcount_slice(bytes: [u8]) -> u64 {
+    let total: u64 = 0
+    let n = bytes.len()
+    let i: u64 = 0
+    let zero = std.simd.u8x32.splat(0u8)
+    while i + 32 <= n {
+        // Accumulate at most 31 chunks per batch: 31 * 8 = 248 <= 255 (no u8 lane overflow).
+        let acc = zero
+        let chunks: u64 = 0
+        while chunks < 31 && i + 32 <= n {
+            let v = std.simd.u8x32.load_slice(bytes, i)
+            let pc = std.simd.u8x32.popcount(v)
+            acc = std.simd.u8x32.wrapping_add(acc, pc)
+            i += 32
+            chunks += 1
+        }
+        let lanes = std.simd.u8x32.to_array(acc)
+        for lane in 0..32 {
+            total += lanes[lane].to_u64()
+        }
+    }
+    while i + 8 <= n {
+        total += std.u64.popcount(std.bytes.load_u64_le(bytes, i))
+        i += 8
+    }
+    while i < n {
+        total += u8_popcount(bytes[i])
+        i += 1
+    }
+    total
+}
+
+@inline
+priv fn bitmap_mask_bit(bit_in_byte: u64) -> u8 {
+    1u8 << (7u8 - bit_in_byte.to_u8())
+}
+
+@inline
+priv fn bitmap_first_set_bit(b: u8, want_one: bool) -> u64 {
+    let v: u8 = if want_one { b } else { b ^ 0xffu8 }
+    std.u64.leading_zeros(v.to_u64()) - 56
+}
+
+priv fn simd_bitpos_slice(bytes: [u8], want_one: bool) -> Option<u64> {
+    let n = bytes.len()
+    let i: u64 = 0
+    let skip_val = std.simd.u8x32.splat(if want_one { 0x00u8 } else { 0xffu8 })
+    while i + 32 <= n {
+        let group = std.simd.u8x32.load_slice(bytes, i)
+        let mask = std.simd.boolx32.bitmask(group != skip_val)
+        if mask != 0u32 {
+            let off = i + std.u32.trailing_zeros(mask).to_u64()
+            return .Some(off * 8 + bitmap_first_set_bit(bytes[off], want_one))
+        }
+        i += 32
+    }
+    while i < n {
+        let b = bytes[i]
+        let found = if want_one { b != 0x00u8 } else { b != 0xffu8 }
+        if found {
+            return .Some(i * 8 + bitmap_first_set_bit(b, want_one))
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn bitmap_read_bytes(store: Store, idx: u64, mut tmp: std.bytes.Bytes) -> [u8] from { store, tmp } fails { WrongType } {
+    if !entry_is_string(store, idx) { fail WrongType {} }
+    if entry_is_int(store, idx) {
+        tmp.clear()
+        tmp.push_i64(entry_int(store, idx))
+        tmp
+    } else {
+        entry_bytes_val(store, idx)
+    }
+}
+
+priv fn bitmap_clamp_range(len: i64, start_raw: i64, end_raw: i64) -> Option<(u64, u64)> {
+    if len <= 0 { return .None }
+    let s = if start_raw < 0 { len + start_raw } else { start_raw }
+    let e = if end_raw < 0 { len + end_raw } else { end_raw }
+    if s < 0 { s = 0 }
+    if e < 0 { return .None }
+    if e >= len { e = len - 1 }
+    if s > e { return .None }
+    .Some((s.to_u64(), e.to_u64()))
+}
+
+priv fn parse_bit_mode(bytes: [u8], spans: [Span], idx: u64) -> bool fails { SyntaxError } {
+    let opt = arg(bytes, spans, idx)
+    if eq_letters(opt, "byte") {
+        false
+    } else if eq_letters(opt, "bit") {
+        true
+    } else {
+        fail SyntaxError {}
+    }
+}
+
+priv fn bitcount_bits(bytes: [u8], start_bit: u64, end_bit: u64) -> u64 {
+    let first_byte = start_bit / 8
+    let last_byte = end_bit / 8
+    let start_rem = start_bit % 8
+    let end_rem = end_bit % 8
+    // Keep high bits starting at start_rem (MSB-first).
+    let lo_mask: u8 = (0xffu32 >> start_rem.to_u32()).to_u8()
+    // Keep low bits ending at end_rem (MSB-first).
+    let hi_mask: u8 = (0xffu32 << (7u32 - end_rem.to_u32())).to_u8()
+    if first_byte == last_byte {
+        return u8_popcount(bytes[first_byte] & lo_mask & hi_mask)
+    }
+    let total: u64 = u8_popcount(bytes[first_byte] & lo_mask)
+    if first_byte + 1 < last_byte {
+        total += simd_popcount_slice(bytes[first_byte + 1..last_byte])
+    }
+    total += u8_popcount(bytes[last_byte] & hi_mask)
+    total
+}
+
+priv fn bitpos_bits(bytes: [u8], want_one: bool, start_bit: u64, end_bit: u64) -> Option<u64> {
+    let first_byte = start_bit / 8
+    let last_byte = end_bit / 8
+    let start_rem = start_bit % 8
+    let end_rem = end_bit % 8
+    let lo_mask: u8 = (0xffu32 >> start_rem.to_u32()).to_u8()
+    let hi_mask: u8 = (0xffu32 << (7u32 - end_rem.to_u32())).to_u8()
+    if first_byte == last_byte {
+        let mask = lo_mask & hi_mask
+        let masked = if want_one { bytes[first_byte] & mask } else { bytes[first_byte] | (mask ^ 0xffu8) }
+        let found = if want_one { masked != 0x00u8 } else { masked != 0xffu8 }
+        return if found { .Some(first_byte * 8 + bitmap_first_set_bit(masked, want_one)) } else { .None }
+    }
+    let first_masked = if want_one { bytes[first_byte] & lo_mask } else { bytes[first_byte] | (lo_mask ^ 0xffu8) }
+    if (if want_one { first_masked != 0x00u8 } else { first_masked != 0xffu8 }) {
+        return .Some(first_byte * 8 + bitmap_first_set_bit(first_masked, want_one))
+    }
+    if first_byte + 1 < last_byte {
+        if simd_bitpos_slice(bytes[first_byte + 1..last_byte], want_one) is .Some(rel) {
+            return .Some((first_byte + 1) * 8 + rel)
+        }
+    }
+    let last_masked = if want_one { bytes[last_byte] & hi_mask } else { bytes[last_byte] | (hi_mask ^ 0xffu8) }
+    if (if want_one { last_masked != 0x00u8 } else { last_masked != 0xffu8 }) {
+        return .Some(last_byte * 8 + bitmap_first_set_bit(last_masked, want_one))
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn bitop_apply_simd(mut dst: Vec<u8>, src: [u8], op: u8) {
+    // op: 0=AND, 1=OR, 2=XOR, 4=AND_NOT (dst & ~src)
+    let common = if dst.len() < src.len() { dst.len() } else { src.len() }
+    let ones = std.simd.u8x32.splat(0xffu8)
+    let i: u64 = 0
+    while i + 32 <= common {
+        let a = std.simd.u8x32.load_slice(dst, i)
+        let b = std.simd.u8x32.load_slice(src, i)
+        let r = if op == 0u8 { a & b }
+            else if op == 1u8 { a | b }
+            else if op == 2u8 { a ^ b }
+            else { a & (b ^ ones) }
+        std.simd.u8x32.store_slice(r, mut dst, i)
+        i += 32
+    }
+    while i < common {
+        dst[i] = if op == 0u8 { dst[i] & src[i] }
+            else if op == 1u8 { dst[i] | src[i] }
+            else if op == 2u8 { dst[i] ^ src[i] }
+            else { dst[i] & (src[i] ^ 0xffu8) }
+        i += 1
+    }
+    if op == 0u8 && common < dst.len() {
+        let zero = std.simd.u8x32.splat(0u8)
+        let j = common
+        while j + 32 <= dst.len() {
+            std.simd.u8x32.store_slice(zero, mut dst, j)
+            j += 32
+        }
+        while j < dst.len() {
+            dst[j] = 0u8
+            j += 1
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn bitop_one_simd(mut once: Vec<u8>, mut multi: Vec<u8>, src: [u8]) {
+    let common = if once.len() < src.len() { once.len() } else { src.len() }
+    let ones = std.simd.u8x32.splat(0xffu8)
+    let i: u64 = 0
+    while i + 32 <= common {
+        let o = std.simd.u8x32.load_slice(once, i)
+        let m = std.simd.u8x32.load_slice(multi, i)
+        let s = std.simd.u8x32.load_slice(src, i)
+        let nm = m | (o & s)
+        let no = (o ^ s) & (nm ^ ones)
+        std.simd.u8x32.store_slice(no, mut once, i)
+        std.simd.u8x32.store_slice(nm, mut multi, i)
+        i += 32
+    }
+    while i < common {
+        let o = once[i]
+        let m = multi[i]
+        let s = src[i]
+        let nm = m | (o & s)
+        once[i] = (o ^ s) & (nm ^ 0xffu8)
+        multi[i] = nm
+        i += 1
+    }
+}
+
+@derive(Copy)
+priv struct BitfieldOp {
+    kind: u8,     // 0=GET, 1=SET, 2=INCRBY
+    signed: bool,
+    bits: u8,
+    offset: u64,
+    value: i64,
+    overflow: u8, // 0=WRAP, 1=SAT, 2=FAIL
+}
+
+priv fn bf_parse_type(raw: [u8]) -> Option<(bool, u8)> {
+    if raw.len() < 2 { return .None }
+    let signed = if raw[0] == 'i' || raw[0] == 'I' {
+        true
+    } else if raw[0] == 'u' || raw[0] == 'U' {
+        false
+    } else {
+        return .None
+    }
+    let n: u64 = 0
+    for i in 1..raw.len() {
+        let c = raw[i]
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_u64()
+        if n > 64 { return .None }
+    }
+    if n == 0 { return .None }
+    if !signed && n >= 64 { return .None }
+    .Some((signed, n.to_u8()))
+}
+
+priv fn bf_parse_offset(raw: [u8], bits: u8) -> Option<u64> {
+    if raw.len() == 0 { return .None }
+    let scaled = raw[0] == '#'
+    let num_slice = if scaled { raw[1..raw.len()] } else { raw }
+    if num_slice.len() == 0 { return .None }
+    let v = try { integer(num_slice)? } catch { InvalidInteger {} => return .None }
+    if v < 0 { return .None }
+    let u = v.to_u64()
+    if scaled {
+        let bw = bits.to_u64()
+        if u > std.u64.MAX / bw { return .None }
+        .Some(u * bw)
+    } else {
+        .Some(u)
+    }
+}
+
+// Fields run from the high bit of each byte to the low bit.
+priv fn bf_get_bits(bytes: [u8], offset: u64, bits: u8) -> u64 {
+    let val: u64 = 0
+    let end = offset + bits.to_u64()
+    let pos = offset
+    while pos < end {
+        let room = 8 - (pos & 7)
+        let take = if end - pos < room { end - pos } else { room }
+        let i = pos >> 3
+        let byte = if i < bytes.len() { bytes[i].to_u64() } else { 0u64 }
+        val = (val << take) | ((byte >> (room - take)) & ((1u64 << take) - 1))
+        pos += take
+    }
+    val
+}
+
+priv fn bf_set_bits(mut buf: Vec<u8>, offset: u64, bits: u8, val: u64) -> bool {
+    let changed = false
+    let end = offset + bits.to_u64()
+    let pos = offset
+    while pos < end {
+        let room = 8 - (pos & 7)
+        let take = if end - pos < room { end - pos } else { room }
+        let i = pos >> 3
+        let mask = ((1u64 << take) - 1) << (room - take)
+        let part = (val >> (end - pos - take)) << (room - take)
+        let diff = (buf[i].to_u64() ^ part) & mask
+        if diff != 0 {
+            buf[i] = buf[i] ^ diff.to_u8()
+            changed = true
+        }
+        pos += take
+    }
+    changed
+}
+
+@overflow(wrap)
+priv fn bf_sign_extend(raw: u64, bits: u8) -> i64 {
+    if bits == 64u8 { return raw.to_i64() }
+    let bw = bits.to_u64()
+    let sign_bit = 1u64 << (bw - 1)
+    if (raw & sign_bit) != 0u64 {
+        let ext_mask = 0xffffffffffffffffu64 << bw
+        (raw | ext_mask).to_i64()
+    } else {
+        raw.to_i64()
+    }
+}
+
+@overflow(wrap)
+priv fn bf_mask(bits: u8) -> u64 {
+    if bits == 64u8 { 0xffffffffffffffffu64 } else { (1u64 << bits.to_u64()) - 1u64 }
+}
+
+@overflow(wrap)
+priv fn bf_incr_unsigned(cur: u64, inc: i64, bits: u8, overflow: u8) -> Option<u64> {
+    let max_u = bf_mask(bits)
+    if overflow == 0u8 {
+        return .Some((cur + inc.to_u64()) & max_u)
+    }
+    if inc >= 0 {
+        let add = inc.to_u64()
+        if add > max_u - cur {
+            return if overflow == 1u8 { .Some(max_u) } else { .None }
+        }
+        .Some(cur + add)
+    } else {
+        let sub = 0u64 - inc.to_u64()
+        if sub > cur {
+            return if overflow == 1u8 { .Some(0u64) } else { .None }
+        }
+        .Some(cur - sub)
+    }
+}
+
+@overflow(wrap)
+priv fn bf_incr_signed(raw: u64, inc: i64, bits: u8, overflow: u8) -> Option<i64> {
+    let cur = bf_sign_extend(raw, bits)
+    let mask = bf_mask(bits)
+    if overflow == 0u8 {
+        let wrapped = (cur.to_u64() + inc.to_u64()) & mask
+        return .Some(bf_sign_extend(wrapped, bits))
+    }
+    let min_i: i64 = if bits == 64u8 { -9223372036854775807i64 - 1i64 } else { 0i64 - (1u64 << (bits.to_u64() - 1)).to_i64() }
+    let max_i: i64 = if bits == 64u8 { 9223372036854775807i64 } else { (1u64 << (bits.to_u64() - 1)).to_i64() - 1i64 }
+    if inc >= 0 {
+        let add = inc.to_u64()
+        let headroom = max_i.to_u64() - cur.to_u64()
+        if add > headroom {
+            return if overflow == 1u8 { .Some(max_i) } else { .None }
+        }
+        .Some((cur.to_u64() + add).to_i64())
+    } else {
+        let sub = 0u64 - inc.to_u64()
+        let headroom = cur.to_u64() - min_i.to_u64()
+        if sub > headroom {
+            return if overflow == 1u8 { .Some(min_i) } else { .None }
+        }
+        .Some((cur.to_u64() - sub).to_i64())
+    }
+}
+
+@overflow(wrap)
+priv fn bitop_not_simd(src: [u8]) -> Vec<u8> {
+    let n = src.len()
+    let dst: Vec<u8> = Vec.filled(n, 0u8)
+    let ones = std.simd.u8x32.splat(0xffu8)
+    let i: u64 = 0
+    while i + 32 <= n {
+        let v = std.simd.u8x32.load_slice(src, i)
+        std.simd.u8x32.store_slice(v ^ ones, mut dst, i)
+        i += 32
+    }
+    while i < n {
+        dst[i] = src[i] ^ 0xffu8
+        i += 1
+    }
+    dst
+}
+
+priv fn bitmap_patch(mut store: Store, mut aof: Aof, idx: u64, key: [u8], offset: u64, data: [u8], now_ms: i64, wall_offset_ms: i64) {
+    let _ = setrange_value(mut store, idx, offset, data, now_ms)
+    if aof_enabled(aof) {
+        aof_put(mut aof, key, entry_bytes_val(store, idx), wall_expiry(entry_expiry(store, idx), wall_offset_ms))
+    }
+}

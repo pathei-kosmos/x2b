@@ -1,0 +1,833 @@
+namespace x2b
+
+// COMMAND, stream, vector set, pub/sub, and client control tests.
+
+test "COMMAND, CONFIG, SLOWLOG, and MONITOR" {
+    provide { std.sys.MemFs(), std.sim.SimClockStore(), std.sim.SimClock } {
+        let store = Store {}
+        let pubsub = PubSub {}
+        let aof = aof_disabled()
+        defer aof_close(move aof)
+        let ctrl = ServerControl {}
+        let sess1 = Session { id: 1 }
+        let sess2 = Session { id: 2 }
+        let out = std.bytes.Bytes.new()
+        let b = std.bytes.Bytes.new()
+        let sp: Vec<Span> = []
+
+        b.clear(); sp.clear(); out.clear()
+        for p in ["COMMAND", "COUNT"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut sess1, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()?.starts_with(":")
+
+        b.clear(); sp.clear(); out.clear()
+        for p in ["COMMAND", "LIST"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut sess1, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()?.contains("swapdb") && out.to_str()?.contains("monitor")
+
+        b.clear(); sp.clear(); out.clear()
+        for p in ["COMMAND", "INFO", "GET", "NOPE"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut sess1, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()?.contains("$3\r\nget\r\n") && out.to_str()?.contains("$-1\r\n")
+
+        b.clear(); sp.clear(); out.clear()
+        for p in ["COMMAND", "DOCS", "SET"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut sess1, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()?.contains("summary")
+
+        b.clear(); sp.clear(); out.clear()
+        for p in ["COMMAND", "GETKEYS", "MSETEX", "2", "k1", "v1", "k2", "v2", "EX", "10"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut sess1, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == "*2\r\n$2\r\nk1\r\n$2\r\nk2\r\n"
+
+        // CONFIG GET / SET atomic validation / RESETSTAT.
+        b.clear(); sp.clear(); out.clear()
+        for p in ["CONFIG", "SET", "maxclients", "512", "timeout", "bad"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut sess1, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()?.starts_with("-ERR Invalid argument")
+        assert ctrl.max_clients == DEFAULT_MAX_CLIENTS
+
+        b.clear(); sp.clear(); out.clear()
+        for p in ["CONFIG", "SET", "slowlog-log-slower-than", "0", "notify-keyspace-events", "KEA", "maxclients", "512"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut sess1, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == "+OK\r\n"
+        assert ctrl.max_clients == 512
+
+        b.clear(); sp.clear(); out.clear()
+        for p in ["CONFIG", "GET", "maxclients", "slowlog-*"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut sess1, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()?.contains("512") && out.to_str()?.contains("slowlog-max-len")
+
+        store.evicted_keys = 5
+        b.clear(); sp.clear(); out.clear()
+        for p in ["CONFIG", "RESETSTAT"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut sess1, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == "+OK\r\n" && store.evicted_keys == 0
+
+        // MONITOR pushes formatted lines to raw_pushes.
+        b.clear(); sp.clear(); out.clear()
+        for p in ["MONITOR"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut sess2, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == "+OK\r\n" && sess2.monitoring
+
+        b.clear(); sp.clear(); out.clear()
+        b.push_str("SET mk mv\r\n")
+        let _ = reply(mut store, mut sess1, mut aof, mut pubsub, mut sp, mut b, 100, 0, ServerStats { wall_us: 1000500 }, mut ctrl, mut out)
+        assert out.to_str()? == "+OK\r\n"
+        assert !pubsub.raw_pushes.is_empty()
+        let mline = std.bytes.to_str(pubsub.raw_pushes[0].payload)?
+        assert pubsub.raw_pushes[0].target == 2 && mline.contains("[0 client:1]") && mline.contains("\"SET\"")
+
+        // SLOWLOG captured SET when threshold == 0.
+        b.clear(); sp.clear(); out.clear()
+        for p in ["SLOWLOG", "LEN"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut sess1, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? != ":0\r\n"
+        b.clear(); sp.clear(); out.clear()
+        for p in ["SLOWLOG", "GET", "1"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut sess1, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()?.contains("127.0.0.1:0")
+        b.clear(); sp.clear(); out.clear()
+        for p in ["SLOWLOG", "RESET"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut sess1, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == "+OK\r\n" && ctrl.slowlog.is_empty()
+    }
+}
+
+test "Keyspace notifications and CLIENT LIST/KILL/PAUSE/TRACKING" {
+    provide { std.sys.MemFs() } {
+        let store = Store {}
+        let pubsub = PubSub {}
+        let aof = aof_disabled()
+        defer aof_close(move aof)
+        let ctrl = ServerControl {}
+        client_meta_add_addr(mut ctrl, 1, 0, "127.0.0.1:0")
+        client_meta_add_addr(mut ctrl, 2, 0, "127.0.0.1:0")
+        let s1 = Session { id: 1 }
+        let s2 = Session { id: 2 }
+        let out = std.bytes.Bytes.new()
+        let b = std.bytes.Bytes.new()
+        let sp: Vec<Span> = []
+
+        // Keyspace notifications: KEA -> __keyspace@0__:nk and __keyevent@0__:set.
+        b.clear(); sp.clear(); out.clear()
+        for p in ["CONFIG", "SET", "notify-keyspace-events", "KEA"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s1, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        b.clear(); sp.clear(); out.clear()
+        for p in ["SUBSCRIBE", "__keyspace@0__:nk", "__keyevent@0__:set"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s2, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        b.clear(); sp.clear(); out.clear()
+        for p in ["SET", "nk", "nv"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s1, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        assert pubsub.pending.len() == 2
+
+        // CLIENT LIST, KILL ID, PAUSE, UNPAUSE.
+        b.clear(); sp.clear(); out.clear()
+        for p in ["CLIENT", "LIST"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s1, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()?.contains("id=1") && out.to_str()?.contains("id=2")
+
+        b.clear(); sp.clear(); out.clear()
+        for p in ["CLIENT", "KILL", "ID", "2"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s1, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == ":1\r\n" && ctrl.kill_ids.len() == 1 && ctrl.kill_ids[0] == 2
+
+        b.clear(); sp.clear(); out.clear()
+        for p in ["CLIENT", "PAUSE", "5000", "WRITE"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s1, mut aof, mut pubsub, b, sp, 100, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == "+OK\r\n" && ctrl.pause_until_ms == 5100 && ctrl.pause_write_only
+
+        b.clear(); sp.clear(); out.clear()
+        for p in ["CLIENT", "UNPAUSE"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s1, mut aof, mut pubsub, b, sp, 200, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == "+OK\r\n" && ctrl.pause_until_ms == 0
+
+        // CLIENT TRACKING ON + GET/SET invalidation.
+        let s3 = Session { id: 3 }
+        client_meta_add_addr(mut ctrl, 3, 0, "127.0.0.1:0")
+        b.clear(); sp.clear(); out.clear()
+        for p in ["CLIENT", "TRACKING", "ON"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s3, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == "+OK\r\n"
+        b.clear(); sp.clear(); out.clear()
+        for p in ["GET", "tk"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s3, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        b.clear(); sp.clear(); out.clear()
+        for p in ["SET", "tk", "1"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s1, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        assert pubsub.raw_pushes.len() == 1
+        assert pubsub.raw_pushes[0].target == 3
+        assert std.bytes.to_str(pubsub.raw_pushes[0].payload)?.contains("invalidate")
+
+        // BCAST PREFIX and OPTIN + CACHING YES.
+        pubsub.raw_pushes.clear()
+        b.clear(); sp.clear(); out.clear()
+        for p in ["CLIENT", "TRACKING", "ON", "BCAST", "PREFIX", "user:"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s3, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == "+OK\r\n"
+        b.clear(); sp.clear(); out.clear()
+        for p in ["SET", "other:1", "x"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s1, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        assert pubsub.raw_pushes.is_empty()
+        b.clear(); sp.clear(); out.clear()
+        for p in ["SET", "user:1", "alice"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s1, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        assert pubsub.raw_pushes.len() == 1
+
+        pubsub.raw_pushes.clear()
+        b.clear(); sp.clear(); out.clear()
+        for p in ["CLIENT", "TRACKING", "ON", "OPTIN"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s3, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        b.clear(); sp.clear(); out.clear()
+        for p in ["CLIENT", "CACHING", "YES"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s3, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == "+OK\r\n"
+        b.clear(); sp.clear(); out.clear()
+        for p in ["GET", "ok1"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s3, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        b.clear(); sp.clear(); out.clear()
+        for p in ["SET", "ok1", "v"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s1, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        assert pubsub.raw_pushes.len() == 1
+    }
+}
+
+test "Multi-DB: SELECT, SWAPDB, MOVE, INFO keyspace, FLUSHALL, and AOF replay" {
+    provide { std.sys.MemFs() } {
+        let store = Store {}
+        let ctrl = ServerControl {}
+        let pubsub = PubSub {}
+        let sess = Session { id: 1 }
+        let out = std.bytes.Bytes.new()
+        let b = std.bytes.Bytes.new()
+        let sp: Vec<Span> = []
+        {
+            let aof = aof_open_dbs("multidb.aof", .Always, 0, mut store, mut ctrl.extra_dbs, 0, 1000)?
+            defer aof_close(move aof)
+
+            b.clear(); sp.clear(); out.clear()
+            for p in ["SET", "k0", "v0"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            execute(mut store, mut sess, mut aof, mut pubsub, b, sp, 0, 1000, ServerStats {}, mut ctrl, mut out)
+            assert out.to_str()? == "+OK\r\n"
+
+            b.clear(); sp.clear(); out.clear()
+            for p in ["SELECT", "1"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            execute(mut store, mut sess, mut aof, mut pubsub, b, sp, 0, 1000, ServerStats {}, mut ctrl, mut out)
+            assert out.to_str()? == "+OK\r\n" && sess.db == 1
+
+            b.clear(); sp.clear(); out.clear()
+            for p in ["SET", "k1", "v1"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            execute(mut store, mut sess, mut aof, mut pubsub, b, sp, 0, 1000, ServerStats {}, mut ctrl, mut out)
+            assert out.to_str()? == "+OK\r\n"
+
+            b.clear(); sp.clear(); out.clear()
+            for p in ["SWAPDB", "0", "1"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            execute(mut store, mut sess, mut aof, mut pubsub, b, sp, 0, 1000, ServerStats {}, mut ctrl, mut out)
+            assert out.to_str()? == "+OK\r\n"
+
+            b.clear(); sp.clear(); out.clear()
+            for p in ["GET", "k0"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            execute(mut store, mut sess, mut aof, mut pubsub, b, sp, 0, 1000, ServerStats {}, mut ctrl, mut out)
+            assert out.to_str()? == "$2\r\nv0\r\n"
+
+            b.clear(); sp.clear(); out.clear()
+            for p in ["MOVE", "k0", "2"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            execute(mut store, mut sess, mut aof, mut pubsub, b, sp, 0, 1000, ServerStats {}, mut ctrl, mut out)
+            assert out.to_str()? == ":1\r\n"
+
+            b.clear(); sp.clear(); out.clear()
+            for p in ["INFO", "keyspace"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            execute(mut store, mut sess, mut aof, mut pubsub, b, sp, 0, 1000, ServerStats {}, mut ctrl, mut out)
+            let ks = out.to_str()?
+            assert ks.contains("db0:keys=1") && ks.contains("db2:keys=1")
+            aof_flush(mut aof, 0)?
+        }
+        let s2 = Store {}
+        let ex2: Vec<Store> = []
+        let aof2 = aof_open_dbs("multidb.aof", .Always, 0, mut s2, mut ex2, 0, 1000)?
+        defer aof_close(move aof2)
+        assert lookup(mut s2, "k1", 0) is .Some(_)
+        assert ex2.len() >= 2 && lookup(mut ex2[1], "k0", 0) is .Some(_)
+
+        // FLUSHALL clears DB 0 and all extra DBs.
+        let ctrl2 = ServerControl { extra_dbs: move ex2 }
+        b.clear(); sp.clear(); out.clear()
+        for p in ["FLUSHALL"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut s2, mut Session { id: 1 }, mut aof2, mut pubsub, b, sp, 0, 1000, ServerStats {}, mut ctrl2, mut out)
+        assert out.to_str()? == "+OK\r\n"
+        assert store_len(s2) == 0 && store_len(ctrl2.extra_dbs[1]) == 0
+    }
+}
+
+test "Blocking commands: immediate pop/move, WrongType, negative timeout, MULTI/EXEC" {
+    provide { std.sys.MemFs() } {
+        let store = Store {}
+        let ctrl = ServerControl {}
+        let pubsub = PubSub {}
+        let aof = aof_disabled()
+        defer aof_close(move aof)
+        let s = Session { id: 1 }
+        let out = std.bytes.Bytes.new()
+        let b = std.bytes.Bytes.new()
+        let sp: Vec<Span> = []
+
+        b.clear(); sp.clear(); out.clear()
+        for p in ["RPUSH", "bl", "a", "b", "c"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+
+        b.clear(); sp.clear(); out.clear()
+        for p in ["BLPOP", "empty", "bl", "1"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == "*2\r\n$2\r\nbl\r\n$1\r\na\r\n"
+
+        b.clear(); sp.clear(); out.clear()
+        for p in ["BRPOP", "bl", "1"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == "*2\r\n$2\r\nbl\r\n$1\r\nc\r\n"
+
+        b.clear(); sp.clear(); out.clear()
+        for p in ["BLMOVE", "bl", "bl2", "LEFT", "RIGHT", "1"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == "$1\r\nb\r\n"
+
+        b.clear(); sp.clear(); out.clear()
+        for p in ["BLMPOP", "1", "2", "empty", "bl2", "LEFT", "COUNT", "2"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == "*2\r\n$3\r\nbl2\r\n*1\r\n$1\r\nb\r\n"
+
+        b.clear(); sp.clear(); out.clear()
+        for p in ["ZADD", "bz", "1", "m1", "5", "m2", "3", "m3"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        b.clear(); sp.clear(); out.clear()
+        for p in ["BZPOPMIN", "bz", "1"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == "*3\r\n$2\r\nbz\r\n$2\r\nm1\r\n$1\r\n1\r\n"
+        b.clear(); sp.clear(); out.clear()
+        for p in ["BZPOPMAX", "bz", "1"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == "*3\r\n$2\r\nbz\r\n$2\r\nm2\r\n$1\r\n5\r\n"
+        b.clear(); sp.clear(); out.clear()
+        for p in ["BZMPOP", "1", "1", "bz", "MIN", "COUNT", "2"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == "*2\r\n$2\r\nbz\r\n*1\r\n*2\r\n$2\r\nm3\r\n$1\r\n3\r\n"
+
+        // Negative timeout and WrongType.
+        b.clear(); sp.clear(); out.clear()
+        for p in ["BLPOP", "empty", "-1"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == "-ERR timeout is negative\r\n"
+        b.clear(); sp.clear(); out.clear()
+        for p in ["SET", "strk", "v"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        b.clear(); sp.clear(); out.clear()
+        for p in ["BLPOP", "strk", "0"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()?.starts_with("-WRONGTYPE")
+
+        // MULTI/EXEC does not block when keys are empty.
+        b.clear(); sp.clear(); out.clear()
+        for p in ["MULTI"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        b.clear(); sp.clear(); out.clear()
+        for p in ["BLPOP", "empty", "0"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        b.clear(); sp.clear(); out.clear()
+        for p in ["EXEC"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == "*1\r\n*-1\r\n"
+        assert !s.blocked && ctrl.blocked.waiters.is_empty()
+    }
+}
+
+test "Blocking wakeup FIFO, BLMOVE chain, ZSet wakeups, timeouts, and RESET cleanup" {
+    provide { std.sys.MemFs() } {
+        let store = Store {}
+        let ctrl = ServerControl {}
+        let pubsub = PubSub {}
+        let aof = aof_disabled()
+        defer aof_close(move aof)
+        let s1 = Session { id: 1 }
+        let s2 = Session { id: 2 }
+        let s3 = Session { id: 3 }
+        let s4 = Session { id: 4, proto: .Resp3 }
+        let sp_pub = Session { id: 9 }
+        let out = std.bytes.Bytes.new()
+        let b = std.bytes.Bytes.new()
+        let sp: Vec<Span> = []
+
+        // FIFO BLPOP waiters woken by RPUSH.
+        b.clear(); sp.clear(); out.clear()
+        for p in ["BLPOP", "q", "0"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s1, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        execute(mut store, mut s2, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        assert s1.blocked && s2.blocked && ctrl.blocked.waiters.len() == 2
+
+        b.clear(); sp.clear(); out.clear()
+        for p in ["RPUSH", "q", "first", "second"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut sp_pub, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        assert ctrl.blocked.wake_replies.len() == 2
+        assert ctrl.blocked.wake_replies[0].target == 1 && std.bytes.to_str(ctrl.blocked.wake_replies[0].payload)? == "*2\r\n$1\r\nq\r\n$5\r\nfirst\r\n"
+        assert ctrl.blocked.wake_replies[1].target == 2 && std.bytes.to_str(ctrl.blocked.wake_replies[1].payload)? == "*2\r\n$1\r\nq\r\n$6\r\nsecond\r\n"
+        assert ctrl.blocked.waiters.is_empty() && ctrl.blocked.unblocked_ids.len() == 2
+        ctrl.blocked.wake_replies.clear(); ctrl.blocked.unblocked_ids.clear()
+        s1.blocked = false; s2.blocked = false
+
+        // BLMOVE chained wakeup: s1 blocks BLMOVE a -> b, s2 blocks BLPOP b, RPUSH a wakes both.
+        b.clear(); sp.clear(); out.clear()
+        for p in ["BLMOVE", "ca", "cb", "LEFT", "RIGHT", "0"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s1, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        b.clear(); sp.clear(); out.clear()
+        for p in ["BLPOP", "cb", "0"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s2, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        b.clear(); sp.clear(); out.clear()
+        for p in ["RPUSH", "ca", "hop"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut sp_pub, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        assert ctrl.blocked.wake_replies.len() == 2
+        assert std.bytes.to_str(ctrl.blocked.wake_replies[0].payload)? == "$3\r\nhop\r\n"
+        assert std.bytes.to_str(ctrl.blocked.wake_replies[1].payload)? == "*2\r\n$2\r\ncb\r\n$3\r\nhop\r\n"
+        ctrl.blocked.wake_replies.clear(); ctrl.blocked.unblocked_ids.clear()
+        s1.blocked = false; s2.blocked = false
+
+        // BZPOPMIN wakeup on ZADD.
+        b.clear(); sp.clear(); out.clear()
+        for p in ["BZPOPMIN", "zq", "0"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s1, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        b.clear(); sp.clear(); out.clear()
+        for p in ["ZADD", "zq", "42", "item"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut sp_pub, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        assert ctrl.blocked.wake_replies.len() == 1
+        assert std.bytes.to_str(ctrl.blocked.wake_replies[0].payload)? == "*3\r\n$2\r\nzq\r\n$4\r\nitem\r\n$2\r\n42\r\n"
+        ctrl.blocked.wake_replies.clear(); ctrl.blocked.unblocked_ids.clear()
+        s1.blocked = false
+
+        // Timeout expiration sends RESP2 *-1 and RESP3 _.
+        b.clear(); sp.clear(); out.clear()
+        for p in ["BLPOP", "tq", "0.5"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s3, mut aof, mut pubsub, b, sp, 1000, 0, ServerStats {}, mut ctrl, mut out)
+        execute(mut store, mut s4, mut aof, mut pubsub, b, sp, 1000, 0, ServerStats {}, mut ctrl, mut out)
+        block_expire_timeouts(mut ctrl.blocked, mut pubsub, 1600)
+        assert ctrl.blocked.wake_replies.len() == 2
+        assert std.bytes.to_str(ctrl.blocked.wake_replies[0].payload)? == "*-1\r\n"
+        assert std.bytes.to_str(ctrl.blocked.wake_replies[1].payload)? == "_\r\n"
+        assert ctrl.blocked.waiters.is_empty()
+
+        // RESET cleans up blocked waiter state.
+        let s5 = Session { id: 5 }
+        b.clear(); sp.clear(); out.clear()
+        for p in ["BLPOP", "rq", "0"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s5, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        assert s5.blocked && ctrl.blocked.waiters.len() == 1
+        block_remove_client(mut ctrl.blocked, s5.id)
+        assert ctrl.blocked.waiters.is_empty()
+    }
+}
+
+test "Streams: XADD rollover, XRANGE/XREVRANGE, XDEL, XTRIM, XSETID, and XINFO STREAM" {
+    provide { std.sys.MemFs() } {
+        let store = Store {}
+        let ctrl = ServerControl {}
+        let pubsub = PubSub {}
+        let aof = aof_disabled()
+        defer aof_close(move aof)
+        let s = Session { id: 1 }
+        let out = std.bytes.Bytes.new()
+        let b = std.bytes.Bytes.new()
+        let sp: Vec<Span> = []
+
+        // NOMKSTREAM on missing key returns null.
+        b.clear(); sp.clear(); out.clear()
+        for p in ["XADD", "st", "NOMKSTREAM", "*", "f", "v"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == "$-1\r\n"
+
+        // Rollover across >64 entries with deduped field dictionary.
+        for i in 1..71 {
+            b.clear(); sp.clear(); out.clear()
+            for p in ["XADD", "st", "$i-0", "kind", "evt", "n", "$i"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            execute(mut store, mut s, mut aof, mut pubsub, b, sp, 100, 0, ServerStats {}, mut ctrl, mut out)
+            let id_s = "$i-0"
+            assert out.to_str()? == "$$${id_s.len()}\r\n$id_s\r\n"
+        }
+        let .Some(idx) = lookup(mut store, "st", 100) else { assert false; return }
+        assert store.streams[store.entries[idx].val_word].blocks.len() == 2
+        assert store.streams[store.entries[idx].val_word].blocks[0].field_offs.len() == 2
+
+        // Auto-ID <ms>-* and *.
+        b.clear(); sp.clear(); out.clear()
+        for p in ["XADD", "st", "70-*", "kind", "auto"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s, mut aof, mut pubsub, b, sp, 100, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == "$4\r\n70-1\r\n"
+
+        b.clear(); sp.clear(); out.clear()
+        for p in ["XLEN", "st"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s, mut aof, mut pubsub, b, sp, 100, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == ":71\r\n"
+
+        b.clear(); sp.clear(); out.clear()
+        for p in ["XRANGE", "st", "(1-0", "3-0", "COUNT", "2"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s, mut aof, mut pubsub, b, sp, 100, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()?.contains("2-0") && out.to_str()?.contains("3-0") && !out.to_str()?.contains("1-0")
+
+        b.clear(); sp.clear(); out.clear()
+        for p in ["XREVRANGE", "st", "+", "-", "COUNT", "1"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s, mut aof, mut pubsub, b, sp, 100, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()?.contains("70-1")
+
+        b.clear(); sp.clear(); out.clear()
+        for p in ["XDEL", "st", "1-0", "2-0"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s, mut aof, mut pubsub, b, sp, 100, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == ":2\r\n"
+
+        b.clear(); sp.clear(); out.clear()
+        for p in ["XTRIM", "st", "MAXLEN", "=", "5"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s, mut aof, mut pubsub, b, sp, 100, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == ":64\r\n"
+
+        b.clear(); sp.clear(); out.clear()
+        for p in ["XTRIM", "st", "MINID", "=", "69-0"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s, mut aof, mut pubsub, b, sp, 100, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == ":2\r\n"
+
+        b.clear(); sp.clear(); out.clear()
+        for p in ["XSETID", "st", "100-0", "ENTRIESADDED", "200", "MAXDELETEDID", "99-0"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s, mut aof, mut pubsub, b, sp, 100, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == "+OK\r\n"
+
+        b.clear(); sp.clear(); out.clear()
+        for p in ["XINFO", "STREAM", "st"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s, mut aof, mut pubsub, b, sp, 100, 0, ServerStats {}, mut ctrl, mut out)
+        let info = out.to_str()?
+        assert info.contains("100-0") && info.contains(":200") && info.contains("99-0")
+    }
+}
+
+test "Streams: XREAD RESP2/RESP3 and blocking XREAD fan-out wakeup" {
+    provide { std.sys.MemFs() } {
+        let store = Store {}
+        let ctrl = ServerControl {}
+        let pubsub = PubSub {}
+        let aof = aof_disabled()
+        defer aof_close(move aof)
+        let s1 = Session { id: 1 }
+        let s2 = Session { id: 2, proto: .Resp3 }
+        let sp_pub = Session { id: 9 }
+        let out = std.bytes.Bytes.new()
+        let b = std.bytes.Bytes.new()
+        let sp: Vec<Span> = []
+
+        b.clear(); sp.clear(); out.clear()
+        for p in ["XADD", "xs", "1-0", "a", "1"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut sp_pub, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+
+        b.clear(); sp.clear(); out.clear()
+        for p in ["XREAD", "COUNT", "1", "STREAMS", "xs", "0-0"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s1, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()?.starts_with("*1\r\n*2\r\n$2\r\nxs\r\n")
+        out.clear()
+        execute(mut store, mut s2, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()?.starts_with("%1\r\n$2\r\nxs\r\n")
+
+        // Two blocking readers on `$` both fan-out wake on XADD.
+        b.clear(); sp.clear(); out.clear()
+        for p in ["XREAD", "BLOCK", "500", "STREAMS", "xs", "$"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s1, mut aof, mut pubsub, b, sp, 100, 0, ServerStats {}, mut ctrl, mut out)
+        execute(mut store, mut s2, mut aof, mut pubsub, b, sp, 100, 0, ServerStats {}, mut ctrl, mut out)
+        assert s1.blocked && s2.blocked
+
+        b.clear(); sp.clear(); out.clear()
+        for p in ["XADD", "xs", "2-0", "a", "2"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut sp_pub, mut aof, mut pubsub, b, sp, 150, 0, ServerStats {}, mut ctrl, mut out)
+        assert ctrl.blocked.wake_replies.len() == 2
+        assert std.bytes.to_str(ctrl.blocked.wake_replies[0].payload)?.contains("2-0")
+        assert std.bytes.to_str(ctrl.blocked.wake_replies[1].payload)?.contains("2-0")
+        assert ctrl.blocked.waiters.is_empty()
+    }
+}
+
+test "Streams: consumer groups, XREADGROUP BLOCK, XACK, XPENDING, XCLAIM, XAUTOCLAIM, and XINFO" {
+    provide { std.sys.MemFs() } {
+        let store = Store {}
+        let ctrl = ServerControl {}
+        let pubsub = PubSub {}
+        let aof = aof_disabled()
+        defer aof_close(move aof)
+        let s1 = Session { id: 1 }
+        let s2 = Session { id: 2 }
+        let out = std.bytes.Bytes.new()
+        let b = std.bytes.Bytes.new()
+        let sp: Vec<Span> = []
+
+        b.clear(); sp.clear(); out.clear()
+        for p in ["XGROUP", "CREATE", "gs", "g1", "0", "MKSTREAM"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s1, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == "+OK\r\n"
+        out.clear()
+        execute(mut store, mut s1, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()?.starts_with("-BUSYGROUP")
+
+        // Blocking XREADGROUP woken by XADD.
+        b.clear(); sp.clear(); out.clear()
+        for p in ["XREADGROUP", "GROUP", "g1", "c1", "BLOCK", "0", "STREAMS", "gs", ">"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s1, mut aof, mut pubsub, b, sp, 100, 0, ServerStats {}, mut ctrl, mut out)
+        assert s1.blocked
+        b.clear(); sp.clear(); out.clear()
+        for p in ["XADD", "gs", "10-0", "m", "hello"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s2, mut aof, mut pubsub, b, sp, 110, 0, ServerStats {}, mut ctrl, mut out)
+        assert ctrl.blocked.wake_replies.len() == 1
+        assert std.bytes.to_str(ctrl.blocked.wake_replies[0].payload)?.contains("10-0")
+        s1.blocked = false; ctrl.blocked.wake_replies.clear(); ctrl.blocked.unblocked_ids.clear()
+
+        // Pending summary and extended IDLE filter.
+        b.clear(); sp.clear(); out.clear()
+        for p in ["XPENDING", "gs", "g1"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s2, mut aof, mut pubsub, b, sp, 200, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()?.contains("10-0") && out.to_str()?.contains("c1")
+
+        b.clear(); sp.clear(); out.clear()
+        for p in ["XPENDING", "gs", "g1", "IDLE", "50", "-", "+", "10"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s2, mut aof, mut pubsub, b, sp, 200, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()?.contains("10-0")
+
+        // XCLAIM JUSTID + XAUTOCLAIM + XACK.
+        b.clear(); sp.clear(); out.clear()
+        for p in ["XCLAIM", "gs", "g1", "c2", "50", "10-0", "JUSTID"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s2, mut aof, mut pubsub, b, sp, 200, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == "*1\r\n$4\r\n10-0\r\n"
+
+        b.clear(); sp.clear(); out.clear()
+        for p in ["XAUTOCLAIM", "gs", "g1", "c3", "0", "0-0", "COUNT", "5", "JUSTID"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s2, mut aof, mut pubsub, b, sp, 250, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()?.contains("10-0")
+
+        b.clear(); sp.clear(); out.clear()
+        for p in ["XINFO", "GROUPS", "gs"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s2, mut aof, mut pubsub, b, sp, 250, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()?.contains("g1")
+
+        b.clear(); sp.clear(); out.clear()
+        for p in ["XINFO", "CONSUMERS", "gs", "g1"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s2, mut aof, mut pubsub, b, sp, 250, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()?.contains("c3")
+
+        b.clear(); sp.clear(); out.clear()
+        for p in ["XACK", "gs", "g1", "10-0"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s2, mut aof, mut pubsub, b, sp, 250, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == ":1\r\n"
+
+        // NOACK delivery does not populate PEL.
+        b.clear(); sp.clear(); out.clear()
+        for p in ["XADD", "gs", "11-0", "m", "noack"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s2, mut aof, mut pubsub, b, sp, 250, 0, ServerStats {}, mut ctrl, mut out)
+        b.clear(); sp.clear(); out.clear()
+        for p in ["XREADGROUP", "GROUP", "g1", "c1", "NOACK", "STREAMS", "gs", ">"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s1, mut aof, mut pubsub, b, sp, 250, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()?.contains("11-0")
+        b.clear(); sp.clear(); out.clear()
+        for p in ["XPENDING", "gs", "g1"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s1, mut aof, mut pubsub, b, sp, 250, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()?.starts_with("*4\r\n:0\r\n")
+    }
+}
+
+test "Streams: COPY, MOVE, AOF replay and compaction with groups and PEL" {
+    provide { std.sys.MemFs() } {
+        let store = Store {}
+        let ctrl = ServerControl {}
+        let pubsub = PubSub {}
+        let s = Session { id: 1 }
+        let out = std.bytes.Bytes.new()
+        let b = std.bytes.Bytes.new()
+        let sp: Vec<Span> = []
+        {
+            let aof = aof_open_dbs("streams.aof", .Always, 0, mut store, mut ctrl.extra_dbs, 0, 1000)?
+            defer aof_close(move aof)
+            b.clear(); sp.clear(); out.clear()
+            for p in ["XADD", "s1", "1-0", "k", "v1"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 1000, ServerStats {}, mut ctrl, mut out)
+            b.clear(); sp.clear(); out.clear()
+            for p in ["XADD", "s1", "2-0", "k", "v2"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            execute(mut store, mut s, mut aof, mut pubsub, b, sp, 20, 1000, ServerStats {}, mut ctrl, mut out)
+            b.clear(); sp.clear(); out.clear()
+            for p in ["XGROUP", "CREATE", "s1", "cg", "0"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            execute(mut store, mut s, mut aof, mut pubsub, b, sp, 20, 1000, ServerStats {}, mut ctrl, mut out)
+            b.clear(); sp.clear(); out.clear()
+            for p in ["XREADGROUP", "GROUP", "cg", "consumer", "STREAMS", "s1", ">"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            execute(mut store, mut s, mut aof, mut pubsub, b, sp, 30, 1000, ServerStats {}, mut ctrl, mut out)
+            b.clear(); sp.clear(); out.clear()
+            for p in ["COPY", "s1", "s_copy"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            execute(mut store, mut s, mut aof, mut pubsub, b, sp, 30, 1000, ServerStats {}, mut ctrl, mut out)
+            assert out.to_str()? == ":1\r\n"
+            b.clear(); sp.clear(); out.clear()
+            for p in ["MOVE", "s_copy", "1"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            execute(mut store, mut s, mut aof, mut pubsub, b, sp, 30, 1000, ServerStats {}, mut ctrl, mut out)
+            assert out.to_str()? == ":1\r\n"
+            aof_flush(mut aof, 30)?
+            aof_compact_dbs(mut aof, mut store, ctrl.extra_dbs, 30, 1030)?
+        }
+        let s2 = Store {}
+        let ex2: Vec<Store> = []
+        let aof2 = aof_open_dbs("streams.aof", .Always, 0, mut s2, mut ex2, 40, 1040)?
+        defer aof_close(move aof2)
+        let .Some(i0) = lookup(mut s2, "s1", 40) else { assert false; return }
+        let st0 = s2.streams[s2.entries[i0].val_word]
+        assert st0.length == 2 && st0.groups.len() == 1 && st0.groups[0].pel.len() == 2
+        assert ex2.len() >= 1
+        let .Some(i1) = lookup(mut ex2[0], "s_copy", 40) else { assert false; return }
+        assert ex2[0].streams[ex2[0].entries[i1].val_word].length == 2
+    }
+}
+
+test "Vector Sets: NOQUANT, Q8, BIN SIMD, FILTER, all commands, COPY, MOVE, AOF" {
+    provide { std.sys.MemFs() } {
+        let store = Store {}
+        let ctrl = ServerControl {}
+        let pubsub = PubSub {}
+        let s = Session { id: 1 }
+        let out = std.bytes.Bytes.new()
+        let b = std.bytes.Bytes.new()
+        let sp: Vec<Span> = []
+        {
+            let aof = aof_open_dbs("vectors.aof", .Always, 0, mut store, mut ctrl.extra_dbs, 0, 1000)?
+            defer aof_close(move aof)
+            // NOQUANT 40-dim vectors (exercises f32x8 SIMD).
+            b.clear(); sp.clear(); out.clear()
+            for p in ["VADD", "vnq", "VALUES", "40"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            for i in 0..40 { let st = b.len(); b.push_str(if i == 0 { "1" } else { "0" }); sp.push(Span { start: st, end: b.len() }) }
+            for p in ["a", "NOQUANT", "SETATTR", "{\"cat\":\"dog\",\"score\":10}"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 1000, ServerStats {}, mut ctrl, mut out)
+            assert out.to_str()? == ":1\r\n"
+            b.clear(); sp.clear(); out.clear()
+            for p in ["VADD", "vnq", "VALUES", "40"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            for i in 0..40 { let st = b.len(); b.push_str(if i == 1 { "1" } else { "0" }); sp.push(Span { start: st, end: b.len() }) }
+            for p in ["b", "NOQUANT", "SETATTR", "{\"cat\":\"cat\",\"score\":20}"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            execute(mut store, mut s, mut aof, mut pubsub, b, sp, 11, 1000, ServerStats {}, mut ctrl, mut out)
+            assert out.to_str()? == ":1\r\n"
+            // FP32 input via raw LE bytes.
+            let blob = std.bytes.Bytes.with_capacity(160)
+            blob.push_u32_le(std.f32.to_bits(0.9f32))
+            blob.push_u32_le(std.f32.to_bits(0.1f32))
+            for _ in 2..40 { blob.push_u32_le(0u32) }
+            b.clear(); sp.clear(); out.clear()
+            for p in ["VADD", "vnq", "FP32"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            let bst = b.len(); b.push_bytes(blob); sp.push(Span { start: bst, end: b.len() })
+            for p in ["c", "SETATTR", "{\"cat\":\"dog\",\"score\":30}"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            execute(mut store, mut s, mut aof, mut pubsub, b, sp, 12, 1000, ServerStats {}, mut ctrl, mut out)
+            assert out.to_str()? == ":1\r\n"
+            b.clear(); sp.clear(); out.clear()
+            for p in ["OBJECT", "ENCODING", "vnq"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            execute(mut store, mut s, mut aof, mut pubsub, b, sp, 12, 1000, ServerStats {}, mut ctrl, mut out)
+            assert out.to_str()? == "$9\r\nvectorset\r\n"
+            // VSIM with FILTER, WITHSCORES, WITHATTRIBS, COUNT, TRUTH, EPSILON.
+            b.clear(); sp.clear(); out.clear()
+            for p in ["VSIM", "vnq", "ELE", "a", "WITHSCORES", "WITHATTRIBS", "COUNT", "2", "EPSILON", "0.9", "TRUTH", "FILTER", ".cat == \"dog\" and .score >= 10"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            execute(mut store, mut s, mut aof, mut pubsub, b, sp, 13, 1000, ServerStats {}, mut ctrl, mut out)
+            let vsr = out.to_str()?
+            assert vsr.contains(":\"dog\"") && !vsr.contains(":\"cat\"")
+            // Q8 40-dim (exercises i8x16.sdot SIMD + tail).
+            b.clear(); sp.clear(); out.clear()
+            for p in ["VADD", "vq8", "VALUES", "40"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            for i in 0..40 { let st = b.len(); b.push_str(if i == 0 { "1" } else { "0.2" }); sp.push(Span { start: st, end: b.len() }) }
+            for p in ["q1", "Q8"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            execute(mut store, mut s, mut aof, mut pubsub, b, sp, 14, 1000, ServerStats {}, mut ctrl, mut out)
+            assert out.to_str()? == ":1\r\n"
+            b.clear(); sp.clear(); out.clear()
+            for p in ["VADD", "vq8", "VALUES", "40"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            for i in 0..40 { let st = b.len(); b.push_str(if i == 0 { "0.9" } else { "0.2" }); sp.push(Span { start: st, end: b.len() }) }
+            for p in ["q2", "Q8"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            execute(mut store, mut s, mut aof, mut pubsub, b, sp, 14, 1000, ServerStats {}, mut ctrl, mut out)
+            assert out.to_str()? == ":1\r\n"
+            b.clear(); sp.clear(); out.clear()
+            for p in ["VSIM", "vq8", "ELE", "q1", "COUNT", "2", "WITHSCORES"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            execute(mut store, mut s, mut aof, mut pubsub, b, sp, 14, 1000, ServerStats {}, mut ctrl, mut out)
+            assert out.to_str()?.contains("q1") && out.to_str()?.contains("q2")
+            // BIN 260-dim (33 bytes -> exercises u8x32.popcount SIMD + scalar tail).
+            b.clear(); sp.clear(); out.clear()
+            for p in ["VADD", "vbn", "VALUES", "260"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            for i in 0..260 { let st = b.len(); b.push_str(if i % 2 == 0 { "1" } else { "-1" }); sp.push(Span { start: st, end: b.len() }) }
+            for p in ["b1", "BIN"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            execute(mut store, mut s, mut aof, mut pubsub, b, sp, 15, 1000, ServerStats {}, mut ctrl, mut out)
+            assert out.to_str()? == ":1\r\n"
+            b.clear(); sp.clear(); out.clear()
+            for p in ["VADD", "vbn", "VALUES", "260"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            for i in 0..260 { let st = b.len(); b.push_str(if i % 2 == 0 { "1" } else { "1" }); sp.push(Span { start: st, end: b.len() }) }
+            for p in ["b2", "BIN"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            execute(mut store, mut s, mut aof, mut pubsub, b, sp, 15, 1000, ServerStats {}, mut ctrl, mut out)
+            assert out.to_str()? == ":1\r\n"
+            b.clear(); sp.clear(); out.clear()
+            for p in ["VSIM", "vbn", "ELE", "b1", "COUNT", "2", "WITHSCORES"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            execute(mut store, mut s, mut aof, mut pubsub, b, sp, 15, 1000, ServerStats {}, mut ctrl, mut out)
+            assert out.to_str()?.contains("b1") && out.to_str()?.contains("b2")
+            // Metadata / element commands.
+            b.clear(); sp.clear(); out.clear()
+            for p in ["VCARD", "vnq"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            execute(mut store, mut s, mut aof, mut pubsub, b, sp, 16, 1000, ServerStats {}, mut ctrl, mut out)
+            assert out.to_str()? == ":3\r\n"
+            b.clear(); sp.clear(); out.clear()
+            for p in ["VDIM", "vnq"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            execute(mut store, mut s, mut aof, mut pubsub, b, sp, 16, 1000, ServerStats {}, mut ctrl, mut out)
+            assert out.to_str()? == ":40\r\n"
+            b.clear(); sp.clear(); out.clear()
+            for p in ["VISMEMBER", "vnq", "a"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            execute(mut store, mut s, mut aof, mut pubsub, b, sp, 16, 1000, ServerStats {}, mut ctrl, mut out)
+            assert out.to_str()? == ":1\r\n"
+            b.clear(); sp.clear(); out.clear()
+            for p in ["VEMB", "vnq", "a", "RAW"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            execute(mut store, mut s, mut aof, mut pubsub, b, sp, 16, 1000, ServerStats {}, mut ctrl, mut out)
+            assert std.bytes.starts_with(out, "*3\r\n$4\r\nfp32\r\n")
+            b.clear(); sp.clear(); out.clear()
+            for p in ["VINFO", "vnq"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            execute(mut store, mut s, mut aof, mut pubsub, b, sp, 16, 1000, ServerStats {}, mut ctrl, mut out)
+            assert out.to_str()?.contains("noquant")
+            b.clear(); sp.clear(); out.clear()
+            for p in ["VLINKS", "vnq", "a", "WITHSCORES"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            execute(mut store, mut s, mut aof, mut pubsub, b, sp, 16, 1000, ServerStats {}, mut ctrl, mut out)
+            assert out.to_str()?.starts_with("*")
+            b.clear(); sp.clear(); out.clear()
+            for p in ["VRANDMEMBER", "vnq", "2"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            execute(mut store, mut s, mut aof, mut pubsub, b, sp, 16, 1000, ServerStats {}, mut ctrl, mut out)
+            assert out.to_str()?.starts_with("*2\r\n")
+            b.clear(); sp.clear(); out.clear()
+            for p in ["VSETATTR", "vnq", "a", "{\"updated\":true}"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            execute(mut store, mut s, mut aof, mut pubsub, b, sp, 16, 1000, ServerStats {}, mut ctrl, mut out)
+            assert out.to_str()? == ":1\r\n"
+            b.clear(); sp.clear(); out.clear()
+            for p in ["VGETATTR", "vnq", "a"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            execute(mut store, mut s, mut aof, mut pubsub, b, sp, 16, 1000, ServerStats {}, mut ctrl, mut out)
+            assert out.to_str()?.contains("updated")
+            b.clear(); sp.clear(); out.clear()
+            for p in ["VREM", "vnq", "b"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            execute(mut store, mut s, mut aof, mut pubsub, b, sp, 16, 1000, ServerStats {}, mut ctrl, mut out)
+            assert out.to_str()? == ":1\r\n"
+            // COPY, MOVE, AOF compaction & replay.
+            b.clear(); sp.clear(); out.clear()
+            for p in ["COPY", "vnq", "vnq_c"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            execute(mut store, mut s, mut aof, mut pubsub, b, sp, 16, 1000, ServerStats {}, mut ctrl, mut out)
+            assert out.to_str()? == ":1\r\n"
+            b.clear(); sp.clear(); out.clear()
+            for p in ["MOVE", "vnq_c", "1"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            execute(mut store, mut s, mut aof, mut pubsub, b, sp, 16, 1000, ServerStats {}, mut ctrl, mut out)
+            assert out.to_str()? == ":1\r\n"
+            // maxmemory enforcement.
+            let prev_mm = store.max_memory
+            store.max_memory = store.used_bytes + 1
+            b.clear(); sp.clear(); out.clear()
+            for p in ["VADD", "vnq", "VALUES", "40"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            for _ in 0..40 { let st = b.len(); b.push_str("1"); sp.push(Span { start: st, end: b.len() }) }
+            let est = b.len(); b.push_str("oom_el"); sp.push(Span { start: est, end: b.len() })
+            execute(mut store, mut s, mut aof, mut pubsub, b, sp, 17, 1000, ServerStats {}, mut ctrl, mut out)
+            assert out.to_str()?.starts_with("-OOM")
+            store.max_memory = prev_mm
+            aof_flush(mut aof, 20)?
+            aof_compact_dbs(mut aof, mut store, ctrl.extra_dbs, 20, 1020)?
+        }
+        let s2 = Store {}
+        let ex2: Vec<Store> = []
+        let aof2 = aof_open_dbs("vectors.aof", .Always, 0, mut s2, mut ex2, 30, 1030)?
+        defer aof_close(move aof2)
+        let .Some(i0) = lookup(mut s2, "vnq", 30) else { assert false; return }
+        assert s2.vsets[s2.entries[i0].val_word].live_count == 2
+        assert s2.vsets[s2.entries[i0].val_word].dim == 40u32
+        let .Some(i1) = lookup(mut ex2[0], "vnq_c", 30) else { assert false; return }
+        assert ex2[0].vsets[ex2[0].entries[i1].val_word].live_count == 2
+    }
+}

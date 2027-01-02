@@ -138,7 +138,7 @@ def check_x2b(sock, reader):
     items = [read_item() for _ in range(14)]
     info = dict(zip(items[::2], items[1::2], strict=True))
     assert info[b"server"] == b"x2b", info
-    assert info[b"version"] == b"0.9.0", info
+    assert info[b"version"] == b"0.10.0", info
     assert info[b"proto"] == 2, info
     assert info[b"mode"] == b"standalone", info
     assert info[b"role"] == b"master", info
@@ -164,7 +164,7 @@ def check_x2b(sock, reader):
     _ = [read_item() for _ in range(14)]
     sock.sendall(frame(b"HELLO", b"4"))
     assert reply(reader) == b"-NOPROTO unsupported protocol version\r\n"
-    sock.sendall(frame(b"SELECT", b"1"))
+    sock.sendall(frame(b"SELECT", b"16"))
     assert reply(reader) == b"-ERR DB index is out of range\r\n"
 
     # Inline command check
@@ -616,7 +616,11 @@ def check_aof():
                 f.write(b"keep-me")
             sock.sendall(frame(b"BGREWRITEAOF"))
             assert reply(reader) == b"+OK\r\n"
+            deadline = time.monotonic() + 5.0
             after = os.path.getsize(everysec_path)
+            while after >= before // 10 and time.monotonic() < deadline:
+                time.sleep(0.02)
+                after = os.path.getsize(everysec_path)
             assert after < before // 10, (before, after)
             assert (os.stat(everysec_path).st_mode & 0o777) == 0o600
             with open(decoy, "rb") as f:
@@ -1161,11 +1165,11 @@ def check_v090_features():
                     assert _send(sock, r, b"SADD", b"s2", b"b", b"c") == b":2\r\n"
                     assert _send(sock, r, b"SUNIONCARD", b"2", b"s1", b"s2") == b":3\r\n"
                     assert _send(sock, r, b"MODULE", b"LIST").find(b"vectorset") >= 0
-                    assert _send(sock, r, b"BACKUP", b"START").startswith(b"+")
-                    assert _wait_until(lambda: b"active" in _send(sock, r, b"BACKUP", b"STATUS"))
+                    assert _send(sock, r, b"BACKUP", b"START").startswith(b"$")
+                    assert _wait_until(lambda: b"ready" in _send(sock, r, b"BACKUP", b"STATUS"))
                     assert _send(sock, r, b"BACKUP", b"SEAL").startswith(b"+")
                     assert _send(sock, r, b"BACKUP", b"LIST").startswith(b"*")
-                    assert _send(sock, r, b"BACKUP", b"CLEANUP").startswith(b":")
+                    assert _send(sock, r, b"BACKUP", b"CLEANUP").startswith(b"+")
 
                     # RDB save + restart check.
                     assert _send(sock, r, b"SET", b"rdb_k", b"saved") == b"+OK\r\n"

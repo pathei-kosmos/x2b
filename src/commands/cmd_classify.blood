@@ -1,0 +1,695 @@
+namespace x2b
+
+// Fast command classification, token validation, and constant-time equality.
+
+// `lower` must contain only lowercase ASCII letters ('a'..'z').
+@inline
+@overflow(wrap)
+priv fn eq_letters(a: [u8], lower: str) -> bool {
+    let lb: [u8] = lower
+    if a.len() != lb.len() { return false }
+    for i in 0..lb.len() {
+        if (a[i] | 32u8) != lb[i] { return false }
+    }
+    true
+}
+
+priv fn eq_ascii_ci(a: [u8], lower: str) -> bool {
+    let lb: [u8] = lower
+    if a.len() != lb.len() { return false }
+    for i in 0..lb.len() {
+        let c = a[i]
+        let lowered = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+        if lowered != lb[i] { return false }
+    }
+    true
+}
+
+priv const CMD3_GET: u32 = 0x00746567u32
+priv const CMD3_SET: u32 = 0x00746573u32
+priv const CMD3_TTL: u32 = 0x006c7474u32
+priv const CMD3_DEL: u32 = 0x006c6564u32
+priv const CMD3_LCS: u32 = 0x0073636cu32
+priv const CMD3_ACL: u32 = 0x006c6361u32
+priv const CMD4_INCR: u32 = 0x72636e69u32
+priv const CMD4_DECR: u32 = 0x72636564u32
+priv const CMD4_PING: u32 = 0x676e6970u32
+priv const CMD4_ECHO: u32 = 0x6f686365u32
+priv const CMD4_PTTL: u32 = 0x6c747470u32
+priv const CMD4_MGET: u32 = 0x7465676du32
+priv const CMD4_MSET: u32 = 0x7465736du32
+priv const CMD4_INFO: u32 = 0x6f666e69u32
+priv const CMD4_SCAN: u32 = 0x6e616373u32
+priv const CMD4_QUIT: u32 = 0x74697571u32
+priv const CMD4_TIME: u32 = 0x656d6974u32
+priv const CMD4_TYPE: u32 = 0x65707974u32
+priv const CMD4_KEYS: u32 = 0x7379656bu32
+priv const CMD4_EXEC: u32 = 0x63657865u32
+priv const CMD4_HSET: u32 = 0x74657368u32
+priv const CMD4_HGET: u32 = 0x74656768u32
+priv const CMD4_HDEL: u32 = 0x6c656468u32
+priv const CMD4_HLEN: u32 = 0x6e656c68u32
+priv const CMD4_LPOP: u32 = 0x706f706cu32
+priv const CMD4_RPOP: u32 = 0x706f7072u32
+priv const CMD4_LLEN: u32 = 0x6e656c6cu32
+priv const CMD4_LSET: u32 = 0x7465736cu32
+priv const CMD4_LREM: u32 = 0x6d65726cu32
+priv const CMD4_SADD: u32 = 0x64646173u32
+priv const CMD4_SREM: u32 = 0x6d657273u32
+priv const CMD4_SPOP: u32 = 0x706f7073u32
+priv const CMD4_ZADD: u32 = 0x6464617au32
+priv const CMD4_ZREM: u32 = 0x6d65727au32
+priv const CMD4_AUTH: u32 = 0x68747561u32
+priv const CMD4_COPY: u32 = 0x79706f63u32
+priv const CMD4_LPOS: u32 = 0x736f706cu32
+priv const CMD4_HTTL: u32 = 0x6c747468u32
+priv const CMD4_SORT: u32 = 0x74726f73u32
+priv const CMD4_MOVE: u32 = 0x65766f6du32
+priv const CMD4_XADD: u32 = 0x64646178u32
+priv const CMD4_XLEN: u32 = 0x6e656c78u32
+priv const CMD4_XDEL: u32 = 0x6c656478u32
+priv const CMD4_XACK: u32 = 0x6b636178u32
+priv const CMD4_VADD: u32 = 0x64646176u32
+priv const CMD4_VSIM: u32 = 0x6d697376u32
+priv const CMD4_VREM: u32 = 0x6d657276u32
+priv const CMD4_VDIM: u32 = 0x6d696476u32
+priv const CMD4_VEMB: u32 = 0x626d6576u32
+priv const CMD4_DUMP: u32 = 0x706d7564u32
+priv const CMD4_SAVE: u32 = 0x65766173u32
+priv const CMD4_EVAL: u32 = 0x6c617665u32
+priv const CMD4_AROP: u32 = 0x706f7261u32
+priv const CMD4_STTL: u32 = 0x6c747473u32
+priv const CMD4_SYNC: u32 = 0x636e7973u32
+priv const CMD4_ROLE: u32 = 0x656c6f72u32
+priv const CMD4_WAIT: u32 = 0x74696177u32
+
+@inline(always)
+@overflow(wrap)
+priv fn classify(b: [u8]) -> Cmd {
+    let n = b.len()
+    if n == 3 {
+        let w = (b[0].to_u32() | (b[1].to_u32() << 8) | (b[2].to_u32() << 16)) | 0x00202020u32
+        if w == CMD3_GET { .Get }
+        else if w == CMD3_SET { .Set }
+        else if w == CMD3_TTL { .Ttl }
+        else if w == CMD3_DEL { .Del }
+        else if w == CMD3_LCS { .Lcs }
+        else if w == CMD3_ACL { .Acl }
+        else { .Unknown }
+    } else if n == 4 {
+        let w = std.bytes.load_u32_le(b, 0) | 0x20202020u32
+        if w == CMD4_INCR { .Incr }
+        else if w == CMD4_DECR { .Decr }
+        else if w == CMD4_PING { .Ping }
+        else { classify_cold4(w) }
+    } else if n == 6 {
+        if eq_letters(b, "exists") { .Exists }
+        else { classify_cold(b) }
+    } else {
+        classify_cold(b)
+    }
+}
+
+@cold
+priv fn classify_cold4(w: u32) -> Cmd {
+    if w == CMD4_ECHO { .Echo }
+    else if w == CMD4_PTTL { .Pttl }
+    else if w == CMD4_MGET { .Mget }
+    else if w == CMD4_MSET { .Mset }
+    else if w == CMD4_INFO { .Info }
+    else if w == CMD4_SCAN { .Scan }
+    else if w == CMD4_QUIT { .Quit }
+    else if w == CMD4_TIME { .Time }
+    else if w == CMD4_TYPE { .Type }
+    else if w == CMD4_KEYS { .Keys }
+    else if w == CMD4_EXEC { .Exec }
+    else if w == CMD4_HSET { .Hset }
+    else if w == CMD4_HGET { .Hget }
+    else if w == CMD4_HDEL { .Hdel }
+    else if w == CMD4_HLEN { .Hlen }
+    else if w == CMD4_LPOP { .Lpop }
+    else if w == CMD4_RPOP { .Rpop }
+    else if w == CMD4_LLEN { .Llen }
+    else if w == CMD4_LSET { .Lset }
+    else if w == CMD4_LREM { .Lrem }
+    else if w == CMD4_SADD { .Sadd }
+    else if w == CMD4_SREM { .Srem }
+    else if w == CMD4_SPOP { .Spop }
+    else if w == CMD4_ZADD { .Zadd }
+    else if w == CMD4_ZREM { .Zrem }
+    else if w == CMD4_AUTH { .Auth }
+    else if w == CMD4_COPY { .Copy }
+    else if w == CMD4_LPOS { .Lpos }
+    else if w == CMD4_HTTL { .Httl }
+    else if w == CMD4_SORT { .Sort }
+    else if w == CMD4_MOVE { .Move }
+    else if w == CMD4_XADD { .Xadd }
+    else if w == CMD4_XLEN { .Xlen }
+    else if w == CMD4_XDEL { .Xdel }
+    else if w == CMD4_XACK { .Xack }
+    else if w == CMD4_VADD { .Vadd }
+    else if w == CMD4_VSIM { .Vsim }
+    else if w == CMD4_VREM { .Vrem }
+    else if w == CMD4_VDIM { .Vdim }
+    else if w == CMD4_VEMB { .Vemb }
+    else if w == CMD4_DUMP { .Dump }
+    else if w == CMD4_SAVE { .Save }
+    else if w == CMD4_EVAL { .Eval }
+    else if w == CMD4_AROP { .ArOp }
+    else if w == CMD4_STTL { .Sttl }
+    else if w == CMD4_SYNC { .Sync }
+    else if w == CMD4_ROLE { .Role }
+    else if w == CMD4_WAIT { .Wait }
+    else { .Unknown }
+}
+
+@cold
+priv fn classify_cold(b: [u8]) -> Cmd {
+    let n = b.len()
+    if n == 5 {
+        if eq_letters(b, "hello") { .Hello }
+        else if eq_letters(b, "getex") { .GetEx }
+        else if eq_letters(b, "setnx") { .SetNx }
+        else if eq_letters(b, "multi") { .Multi }
+        else if eq_letters(b, "watch") { .Watch }
+        else if eq_letters(b, "hmset") { .Hmset }
+        else if eq_letters(b, "hmget") { .Hmget }
+        else if eq_letters(b, "hkeys") { .Hkeys }
+        else if eq_letters(b, "hvals") { .Hvals }
+        else if eq_letters(b, "hscan") { .Hscan }
+        else if eq_letters(b, "lpush") { .Lpush }
+        else if eq_letters(b, "rpush") { .Rpush }
+        else if eq_letters(b, "ltrim") { .Ltrim }
+        else if eq_letters(b, "lmove") { .Lmove }
+        else if eq_letters(b, "scard") { .Scard }
+        else if eq_letters(b, "sdiff") { .Sdiff }
+        else if eq_letters(b, "sscan") { .Sscan }
+        else if eq_letters(b, "zcard") { .Zcard }
+        else if eq_letters(b, "zrank") { .Zrank }
+        else if eq_letters(b, "zscan") { .Zscan }
+        else if eq_letters(b, "bitop") { .BitOp }
+        else if eq_letters(b, "reset") { .Reset }
+        else if eq_letters(b, "touch") { .Touch }
+        else if eq_letters(b, "lmpop") { .Lmpop }
+        else if eq_letters(b, "zmpop") { .Zmpop }
+        else if eq_letters(b, "smove") { .Smove }
+        else if eq_letters(b, "zdiff") { .Zdiff }
+        else if eq_letters(b, "hpttl") { .Hpttl }
+        else if eq_letters(b, "pfadd") { .Pfadd }
+        else if eq_letters(b, "setex") { .SetEx }
+        else if eq_letters(b, "delex") { .DelEx }
+        else if eq_letters(b, "blpop") { .BlPop }
+        else if eq_letters(b, "brpop") { .BrPop }
+        else if eq_letters(b, "xread") { .Xread }
+        else if eq_letters(b, "xtrim") { .Xtrim }
+        else if eq_letters(b, "xinfo") { .Xinfo }
+        else if eq_letters(b, "vcard") { .Vcard }
+        else if eq_letters(b, "vinfo") { .Vinfo }
+        else if eq_letters(b, "fcall") { .Fcall }
+        else if eq_letters(b, "arset") { .ArSet }
+        else if eq_letters(b, "arget") { .ArGet }
+        else if eq_letters(b, "arlen") { .ArLen }
+        else if eq_letters(b, "ardel") { .ArDel }
+        else if eq_letters(b, "spttl") { .Spttl }
+        else if eq_letters(b, "zmove") { .Zmove }
+        else if eq_letters(b, "psync") { .Psync }
+        else if eq_letters(b, "debug") { .Debug }
+        else { .Unknown }
+    } else if n == 6 {
+        if eq_letters(b, "select") { .Select }
+        else if eq_letters(b, "asking") { .Asking }
+        else if eq_letters(b, "client") { .Client }
+        else if eq_letters(b, "expire") { .Expire }
+        else if eq_letters(b, "incrby") { .IncrBy }
+        else if eq_letters(b, "decrby") { .DecrBy }
+        else if eq_letters(b, "unlink") { .Unlink }
+        else if eq_letters(b, "dbsize") { .Dbsize }
+        else if eq_letters(b, "getdel") { .GetDel }
+        else if eq_letters(b, "getset") { .GetSet }
+        else if eq_letters(b, "psetex") { .PsetEx }
+        else if eq_letters(b, "msetex") { .MsetEx }
+        else if eq_letters(b, "blmove") { .BlMove }
+        else if eq_letters(b, "blmpop") { .Blmpop }
+        else if eq_letters(b, "bzmpop") { .Bzmpop }
+        else if eq_letters(b, "strlen") { .Strlen }
+        else if eq_letters(b, "append") { .Append }
+        else if eq_letters(b, "msetnx") { .MsetNx }
+        else if eq_letters(b, "rename") { .Rename }
+        else if eq_letters(b, "substr") { .GetRange }
+        else if eq_letters(b, "hsetnx") { .HsetNx }
+        else if eq_letters(b, "lrange") { .Lrange }
+        else if eq_letters(b, "lindex") { .Lindex }
+        else if eq_letters(b, "sunion") { .Sunion }
+        else if eq_letters(b, "sinter") { .Sinter }
+        else if eq_letters(b, "zscore") { .Zscore }
+        else if eq_letters(b, "zcount") { .Zcount }
+        else if eq_letters(b, "zrange") { .Zrange }
+        else if eq_letters(b, "getbit") { .GetBit }
+        else if eq_letters(b, "setbit") { .SetBit }
+        else if eq_letters(b, "bitpos") { .BitPos }
+        else if eq_letters(b, "pubsub") { .Pubsub }
+        else if eq_letters(b, "object") { .Object }
+        else if eq_letters(b, "memory") { .Memory }
+        else if eq_letters(b, "hgetex") { .HgetEx }
+        else if eq_letters(b, "hsetex") { .HsetEx }
+        else if eq_letters(b, "lpushx") { .LpushX }
+        else if eq_letters(b, "rpushx") { .RpushX }
+        else if eq_letters(b, "zunion") { .Zunion }
+        else if eq_letters(b, "zinter") { .Zinter }
+        else if eq_letters(b, "geoadd") { .Geoadd }
+        else if eq_letters(b, "geopos") { .Geopos }
+        else if eq_letters(b, "config") { .Config }
+        else if eq_letters(b, "swapdb") { .SwapDb }
+        else if eq_letters(b, "xrange") { .Xrange }
+        else if eq_letters(b, "xgroup") { .Xgroup }
+        else if eq_letters(b, "xclaim") { .Xclaim }
+        else if eq_letters(b, "xsetid") { .XsetId }
+        else if eq_letters(b, "vlinks") { .Vlinks }
+        else if eq_letters(b, "bgsave") { .BgSave }
+        else if eq_letters(b, "script") { .Script }
+        else if eq_letters(b, "armset") { .ArMset }
+        else if eq_letters(b, "armget") { .ArMget }
+        else if eq_letters(b, "arscan") { .ArScan }
+        else if eq_letters(b, "arseek") { .ArSeek }
+        else if eq_letters(b, "arnext") { .ArNext }
+        else if eq_letters(b, "arring") { .ArRing }
+        else if eq_letters(b, "argrep") { .ArGrep }
+        else if eq_letters(b, "arinfo") { .ArInfo }
+        else if eq_letters(b, "saddex") { .SaddEx }
+        else if eq_letters(b, "increx") { .Increx }
+        else if eq_letters(b, "lmovem") { .LmoveM }
+        else if eq_letters(b, "bzmove") { .Bzmove }
+        else if eq_letters(b, "backup") { .Backup }
+        else if eq_letters(b, "xdelex") { .Xdelex }
+        else if eq_letters(b, "module") { .Module }
+        else { .Unknown }
+    } else if n == 7 {
+        if eq_letters(b, "pexpire") { .Pexpire }
+        else if eq_letters(b, "persist") { .Persist }
+        else if eq_letters(b, "flushdb") { .Flushdb }
+        else if eq_letters(b, "command") { .Command }
+        else if eq_letters(b, "slowlog") { .Slowlog }
+        else if eq_letters(b, "monitor") { .Monitor }
+        else if eq_letters(b, "discard") { .Discard }
+        else if eq_letters(b, "unwatch") { .Unwatch }
+        else if eq_letters(b, "hexists") { .Hexists }
+        else if eq_letters(b, "hgetall") { .HgetAll }
+        else if eq_letters(b, "hincrby") { .HincrBy }
+        else if eq_letters(b, "zincrby") { .ZincrBy }
+        else if eq_letters(b, "zpopmin") { .ZpopMin }
+        else if eq_letters(b, "zpopmax") { .ZpopMax }
+        else if eq_letters(b, "publish") { .Publish }
+        else if eq_letters(b, "hstrlen") { .Hstrlen }
+        else if eq_letters(b, "hgetdel") { .HgetDel }
+        else if eq_letters(b, "hexpire") { .Hexpire }
+        else if eq_letters(b, "linsert") { .Linsert }
+        else if eq_letters(b, "zmscore") { .Zmscore }
+        else if eq_letters(b, "pfcount") { .Pfcount }
+        else if eq_letters(b, "pfmerge") { .Pfmerge }
+        else if eq_letters(b, "geodist") { .Geodist }
+        else if eq_letters(b, "geohash") { .Geohash }
+        else if eq_ascii_ci(b, "sort_ro") { .SortRo }
+        else if eq_letters(b, "restore") { .Restore }
+        else if eq_letters(b, "evalsha") { .EvalSha }
+        else if eq_ascii_ci(b, "eval_ro") { .EvalRo }
+        else if eq_letters(b, "arcount") { .ArCount }
+        else if eq_letters(b, "sexpire") { .Sexpire }
+        else if eq_letters(b, "latency") { .Latency }
+        else if eq_letters(b, "waitaof") { .WaitAof }
+        else if eq_letters(b, "slaveof") { .ReplicaOf }
+        else if eq_letters(b, "migrate") { .Migrate }
+        else if eq_letters(b, "himport") { .Himport }
+        else if eq_letters(b, "pfdebug") { .PfDebug }
+        else if eq_letters(b, "xackdel") { .Xackdel }
+        else if eq_letters(b, "hotkeys") { .Hotkeys }
+        else if eq_letters(b, "cluster") { .Cluster }
+        else { .Unknown }
+    } else if n == 8 {
+        if eq_letters(b, "expireat") { .ExpireAt }
+        else if eq_letters(b, "shutdown") { .Shutdown }
+        else if eq_letters(b, "renamenx") { .RenameNx }
+        else if eq_letters(b, "getrange") { .GetRange }
+        else if eq_letters(b, "setrange") { .SetRange }
+        else if eq_letters(b, "smembers") { .Smembers }
+        else if eq_letters(b, "zrevrank") { .Zrevrank }
+        else if eq_letters(b, "bitcount") { .BitCount }
+        else if eq_letters(b, "bitfield") { .BitField }
+        else if eq_letters(b, "flushall") { .FlushAll }
+        else if eq_letters(b, "spublish") { .Spublish }
+        else if eq_letters(b, "hpexpire") { .Hpexpire }
+        else if eq_letters(b, "hpersist") { .Hpersist }
+        else if eq_letters(b, "bzpopmin") { .BzPopMin }
+        else if eq_letters(b, "bzpopmax") { .BzPopMax }
+        else if eq_letters(b, "xpending") { .Xpending }
+        else if eq_letters(b, "vgetattr") { .VgetAttr }
+        else if eq_letters(b, "vsetattr") { .VsetAttr }
+        else if eq_letters(b, "lastsave") { .LastSave }
+        else if eq_letters(b, "function") { .Function }
+        else if eq_ascii_ci(b, "fcall_ro") { .FcallRo }
+        else if eq_letters(b, "arinsert") { .ArInsert }
+        else if eq_letters(b, "spexpire") { .Spexpire }
+        else if eq_letters(b, "spersist") { .Spersist }
+        else if eq_letters(b, "replconf") { .Replconf }
+        else if eq_letters(b, "failover") { .Failover }
+        else if eq_letters(b, "readonly") { .ReadOnly }
+        else { .Unknown }
+    } else if n == 9 {
+        if eq_letters(b, "readwrite") { .ReadWrite }
+        else if eq_letters(b, "pexpireat") { .PexpireAt }
+        else if eq_letters(b, "sismember") { .Sismember }
+        else if eq_letters(b, "zrevrange") { .Zrevrange }
+        else if eq_letters(b, "subscribe") { .Subscribe }
+        else if eq_letters(b, "randomkey") { .RandomKey }
+        else if eq_letters(b, "hexpireat") { .HexpireAt }
+        else if eq_letters(b, "zlexcount") { .ZlexCount }
+        else if eq_letters(b, "geosearch") { .Geosearch }
+        else if eq_letters(b, "georadius") { .GeoRadius }
+        else if eq_letters(b, "xrevrange") { .XrevRange }
+        else if eq_letters(b, "vismember") { .VisMember }
+        else if eq_letters(b, "sexpireat") { .SexpireAt }
+        else if eq_letters(b, "replicaof") { .ReplicaOf }
+        else { .Unknown }
+    } else if n == 10 {
+        if eq_letters(b, "expiretime") { .ExpireTime }
+        else if eq_letters(b, "smismember") { .Smismember }
+        else if eq_letters(b, "psubscribe") { .Psubscribe }
+        else if eq_letters(b, "ssubscribe") { .Ssubscribe }
+        else if eq_letters(b, "hrandfield") { .HrandField }
+        else if eq_letters(b, "hpexpireat") { .HpexpireAt }
+        else if eq_letters(b, "sintercard") { .SinterCard }
+        else if eq_ascii_ci(b, "evalsha_ro") { .EvalShaRo }
+        else if eq_letters(b, "sdiffstore") { .SdiffStore }
+        else if eq_letters(b, "zintercard") { .ZinterCard }
+        else if eq_letters(b, "zdiffstore") { .ZdiffStore }
+        else if eq_letters(b, "xreadgroup") { .XreadGroup }
+        else if eq_letters(b, "xautoclaim") { .XautoClaim }
+        else if eq_letters(b, "ardelrange") { .ArDelRange }
+        else if eq_letters(b, "argetrange") { .ArGetRange }
+        else if eq_letters(b, "spexpireat") { .SpexpireAt }
+        else if eq_letters(b, "sunioncard") { .SunionCard }
+        else if eq_letters(b, "pfselftest") { .PfSelftest }
+        else { .Unknown }
+    } else if n == 11 {
+        if eq_letters(b, "pexpiretime") { .PexpireTime }
+        else if eq_letters(b, "incrbyfloat") { .IncrByFloat }
+        else if eq_letters(b, "srandmember") { .Srandmember }
+        else if eq_letters(b, "unsubscribe") { .Unsubscribe }
+        else if eq_letters(b, "hexpiretime") { .HexpireTime }
+        else if eq_letters(b, "sunionstore") { .SunionStore }
+        else if eq_letters(b, "sinterstore") { .SinterStore }
+        else if eq_letters(b, "zrandmember") { .ZrandMember }
+        else if eq_letters(b, "zunionstore") { .ZunionStore }
+        else if eq_letters(b, "zinterstore") { .ZinterStore }
+        else if eq_letters(b, "zrangestore") { .ZrangeStore }
+        else if eq_letters(b, "zrangebylex") { .ZrangeByLex }
+        else if eq_ascii_ci(b, "bitfield_ro") { .BitFieldRo }
+        else if eq_letters(b, "vrandmember") { .VrandMember }
+        else if eq_letters(b, "arlastitems") { .ArLastItems }
+        else if eq_letters(b, "sexpiretime") { .SexpireTime }
+        else if eq_letters(b, "zmovemember") { .ZmoveMember }
+        else { .Unknown }
+    } else if n == 12 {
+        if eq_letters(b, "bgrewriteaof") { .Bgrewriteaof }
+        else if eq_letters(b, "hincrbyfloat") { .HincrByFloat }
+        else if eq_letters(b, "punsubscribe") { .Punsubscribe }
+        else if eq_letters(b, "sunsubscribe") { .Sunsubscribe }
+        else if eq_letters(b, "hpexpiretime") { .HpexpireTime }
+        else if eq_ascii_ci(b, "georadius_ro") { .GeoRadiusRo }
+        else if eq_letters(b, "spexpiretime") { .SpexpireTime }
+        else { .Unknown }
+    } else if n == 13 {
+        if eq_letters(b, "zrangebyscore") { .ZrangeByScore }
+        else { .Unknown }
+    } else if n == 14 {
+        if eq_letters(b, "zremrangebylex") { .ZremRangeByLex }
+        else if eq_letters(b, "zrevrangebylex") { .ZrevRangeByLex }
+        else if eq_letters(b, "geosearchstore") { .GeosearchStore }
+        else if eq_ascii_ci(b, "restore-asking") { .RestoreAsking }
+        else { .Unknown }
+    } else if n == 15 {
+        if eq_letters(b, "zremrangebyrank") { .ZremRangeByRank }
+        else { .Unknown }
+    } else if n == 16 {
+        if eq_letters(b, "zremrangebyscore") { .ZremRangeByScore }
+        else { .Unknown }
+    } else if n == 17 {
+        if eq_letters(b, "georadiusbymember") { .GeoRadiusByMember }
+        else { .Unknown }
+    } else if n == 20 {
+        if eq_ascii_ci(b, "georadiusbymember_ro") { .GeoRadiusByMemberRo }
+        else { .Unknown }
+    } else {
+        .Unknown
+    }
+}
+
+priv fn valid_token(bytes: [u8]) -> bool {
+    for b in bytes {
+        if b < 33u8 || b > 126u8 { return false }
+    }
+    true
+}
+
+priv fn short_label(bytes: [u8]) -> Option<str> {
+    if bytes.len() > 64 { return .None }
+    try { .Some(std.bytes.to_str(bytes)?) } catch { std.Malformed { .. } => .None }
+}
+
+@derive(Copy)
+priv struct SyntaxError {}
+
+@cold
+priv fn wrong_arity(mut out: std.bytes.Bytes, name: str) {
+    out.push_str("-ERR wrong number of arguments for '$name' command\r\n")
+}
+
+priv fn tx_arity_ok(cmd: Cmd, count: u64) -> bool {
+    match cmd {
+        .Ping => count == 1 || count == 2,
+        .Echo | .Select | .Get | .Ttl | .Pttl | .ExpireTime | .PexpireTime | .Persist | .GetDel | .Strlen | .Incr | .Decr | .Type | .Keys => count == 2,
+        .Expire | .Pexpire | .ExpireAt | .PexpireAt => count >= 3,
+        .Append | .SetNx | .GetSet | .IncrBy | .DecrBy | .IncrByFloat | .Rename | .RenameNx => count == 3,
+        .GetRange | .SetRange | .SetEx | .PsetEx => count == 4,
+        .DelEx => count == 2 || count == 4,
+        .MsetEx => count >= 4,
+        .Lcs => count >= 3,
+        .Set => count >= 3,
+        .GetEx => count == 2 || count == 3 || count == 4,
+        .Mget | .Del | .Unlink | .Exists => count >= 2,
+        .Mset | .MsetNx => count >= 3 && count % 2 == 1,
+        .ArSet | .ArInsert | .ArRing => count >= 4,
+        .ArGet | .ArLastItems => count == 3,
+        .ArMset => count >= 4 && count % 2 == 0,
+        .ArMget | .ArDel | .ArScan | .ArOp => count >= 3,
+        .ArLen | .ArInfo => count == 2,
+        .ArCount | .ArNext => count == 2 || count == 4,
+        .ArDelRange => count == 4 || count == 5,
+        .ArGetRange => count == 4,
+        .ArSeek => count == 3 || count == 4,
+        .ArGrep | .SunionCard | .PfDebug => count >= 3,
+        .Himport | .Xdelex | .Xackdel => count >= 4,
+        .PfSelftest | .Module => count == 2,
+        .Hotkeys | .Debug | .Cluster => count >= 2,
+        .Asking | .ReadOnly | .ReadWrite => count == 1,
+        .RestoreAsking => count >= 4,
+        .SaddEx | .Sexpire | .Spexpire | .SexpireAt | .SpexpireAt => count >= 5,
+        .Sttl | .Spttl | .SexpireTime | .SpexpireTime | .Spersist => count >= 4,
+        .Increx => count >= 2,
+        .LmoveM => count >= 5,
+        .Zmove | .ZmoveMember => count >= 4,
+        .Bzmove => count == 5,
+        .Latency => count >= 2,
+        .Dbsize | .Bgrewriteaof | .Time | .Unwatch | .RandomKey => count == 1,
+        .Flushdb | .FlushAll => count == 1 || count == 2,
+        .SwapDb | .Move => count == 3,
+        .Sort | .SortRo => count >= 2,
+        .Info => count == 1 || count == 2,
+        .Command => count >= 1,
+        .Config | .Slowlog => count >= 2,
+        .Monitor => count == 1,
+        .Scan | .Client => count >= 2,
+        .Hello => count >= 1,
+        .Shutdown => count == 1 || count == 2,
+        .Quit | .Multi | .Exec | .Discard | .Watch => true,
+        .Hset | .Hmset => count >= 4 && count % 2 == 0,
+        .Hget | .Hexists | .Lindex | .Sismember | .Zscore | .Zrank | .Zrevrank => count == 3,
+        .Hdel | .Hmget | .Lpush | .Rpush | .Sadd | .Srem | .Smismember | .Zrem | .Hscan | .Sscan | .Zscan => count >= 3,
+        .Hlen | .HgetAll | .Hkeys | .Hvals | .Llen | .Scard | .Smembers | .Zcard => count == 2,
+        .HincrBy | .HincrByFloat | .HsetNx | .Lrange | .Lset | .Ltrim | .Lrem | .Zcount | .ZincrBy => count == 4,
+        .Lpop | .Rpop | .Spop | .Srandmember | .ZpopMin | .ZpopMax => count == 2 || count == 3,
+        .Lmove => count == 5,
+        .Sunion | .Sinter | .Sdiff => count >= 2,
+        .Zadd | .Zrange | .Zrevrange | .ZrangeByScore => count >= 4,
+        .GetBit => count == 3,
+        .SetBit => count == 4,
+        .BitCount => count == 2 || count == 4 || count == 5,
+        .BitPos => count >= 3 && count <= 6,
+        .BitOp => count >= 4,
+        .BitField | .BitFieldRo => count >= 2,
+        .Subscribe | .Psubscribe | .Ssubscribe => count >= 2,
+        .Unsubscribe | .Punsubscribe | .Sunsubscribe => count >= 1,
+        .Publish | .Spublish => count == 3,
+        .Pubsub => count >= 2,
+        .Auth => count == 2 || count == 3,
+        .Reset => count == 1,
+        .Object | .Memory => count >= 2,
+        .Copy => count == 3 || count == 4,
+        .Touch => count >= 2,
+        .Hstrlen => count == 3,
+        .HrandField | .ZrandMember => count == 2 || count == 3 || count == 4,
+        .HgetDel | .HgetEx | .Httl | .Hpttl | .HexpireTime | .HpexpireTime | .Hpersist => count >= 4,
+        .HsetEx | .Hexpire | .Hpexpire | .HexpireAt | .HpexpireAt => count >= 5,
+        .LpushX | .RpushX | .Zmscore => count >= 3,
+        .Linsert => count == 5,
+        .ZrangeStore => count >= 5,
+        .Lpos | .SinterCard | .ZinterCard => count >= 3,
+        .Lmpop | .Zmpop => count >= 4,
+        .BlPop | .BrPop | .BzPopMin | .BzPopMax => count >= 3,
+        .BlMove => count == 6,
+        .Blmpop | .Bzmpop => count >= 5,
+        .Smove => count == 4,
+        .SunionStore | .SinterStore | .SdiffStore | .Zunion | .Zinter | .Zdiff => count >= 3,
+        .ZunionStore | .ZinterStore | .ZdiffStore => count >= 4,
+        .ZremRangeByRank | .ZremRangeByScore | .ZlexCount | .ZremRangeByLex => count == 4,
+        .ZrangeByLex | .ZrevRangeByLex => count >= 4,
+        .Pfadd | .Pfcount | .Pfmerge | .Geopos | .Geohash => count >= 2,
+        .Geoadd | .Geosearch | .GeoRadiusByMember | .GeoRadiusByMemberRo => count >= 5,
+        .Geodist => count == 4 || count == 5,
+        .GeosearchStore | .GeoRadius | .GeoRadiusRo => count >= 6,
+        .Xadd => count >= 5,
+        .Xlen => count == 2,
+        .Xrange | .XrevRange => count == 4 || count == 6,
+        .Xread => count >= 4,
+        .Xtrim | .Xack | .Xgroup => count >= 4,
+        .Xdel | .Xinfo | .Xpending | .XsetId => count >= 3,
+        .Xclaim | .XautoClaim => count >= 6,
+        .XreadGroup => count >= 7,
+        .Vadd => count >= 5,
+        .Vsim => count >= 4,
+        .Vrem | .VisMember | .VgetAttr => count == 3,
+        .Vcard | .Vdim | .Vinfo => count == 2,
+        .Vemb | .Vlinks => count == 3 || count == 4,
+        .VrandMember => count == 2 || count == 3,
+        .VsetAttr => count == 4,
+        .Acl => count >= 2,
+        .Dump => count == 2,
+        .Restore => count >= 4,
+        .Save | .LastSave => count == 1,
+        .Backup => count == 2,
+        .Replconf => count >= 2,
+        .Psync | .Sync => count >= 1,
+        .ReplicaOf => count == 3,
+        .Role => count == 1,
+        .Wait => count == 3,
+        .WaitAof => count == 4,
+        .Failover => count >= 1,
+        .Migrate => count >= 6,
+        .BgSave => count == 1 || count == 2,
+        .Eval | .EvalSha | .EvalRo | .EvalShaRo | .Fcall | .FcallRo => count >= 3,
+        .Script | .Function => count >= 2,
+        .Unknown => false,
+    }
+}
+
+@cold
+priv fn queue_tx_command(
+    mut session: Session,
+    cmd: Cmd,
+    bytes: [u8],
+    spans: [Span],
+    limits: Limits,
+    mut out: std.bytes.Bytes,
+) {
+    if cmd is .Unknown {
+        session.multi_dirty = true
+        out.push_str("-ERR unknown command\r\n")
+        return
+    }
+    if cmd is .Multi {
+        session.multi_dirty = true
+        out.push_str("-ERR MULTI calls can not be nested\r\n")
+        return
+    }
+    if cmd is .Watch {
+        session.multi_dirty = true
+        out.push_str("-ERR WATCH inside MULTI is not allowed\r\n")
+        return
+    }
+    if cmd is .Subscribe || cmd is .Unsubscribe || cmd is .Psubscribe || cmd is .Punsubscribe || cmd is .Ssubscribe || cmd is .Sunsubscribe || cmd is .Monitor || cmd is .Shutdown {
+        session.multi_dirty = true
+        out.push_str("-ERR command not allowed inside MULTI\r\n")
+        return
+    }
+    if !tx_arity_ok(cmd, spans.len()) {
+        session.multi_dirty = true
+        wrong_arity(mut out, cmd_name(cmd))
+        return
+    }
+    let cmd_bytes: u64 = 0
+    for sp in spans {
+        cmd_bytes += sp.end - sp.start
+    }
+    if session.tx_cmd_ends.len() >= TX_MAX_CMDS || session.tx_buf.len() + cmd_bytes > limits.tx_bytes {
+        session.multi_dirty = true
+        out.push_str("-ERR transaction queue limit exceeded\r\n")
+        return
+    }
+    for sp in spans {
+        let start = session.tx_buf.len()
+        session.tx_buf.push_bytes(bytes[sp.start..sp.end])
+        session.tx_spans.push(Span { start, end: session.tx_buf.len() })
+    }
+    session.tx_cmd_ends.push(session.tx_spans.len())
+    out.push_str("+QUEUED\r\n")
+}
+
+priv fn ct_eq(a: [u8], b: [u8]) -> bool {
+    let alen = a.len()
+    let blen = b.len()
+    let diff: u8 = if alen == blen { 0u8 } else { 1u8 }
+    let n = if alen < blen { alen } else { blen }
+    for i in 0..n {
+        diff = diff | (a[i] ^ b[i])
+    }
+    std.u64.black_box(diff.to_u64()) == 0u64
+}
+
+@cold
+priv fn execute_non_plain(
+    mut session: Session,
+    cmd: Cmd,
+    bytes: [u8],
+    spans: [Span],
+    limits: Limits,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    if !session.authenticated && !(cmd is .Auth || cmd is .Hello || cmd is .Quit) {
+        out.push_str("-NOAUTH Authentication required.\r\n")
+        return false
+    }
+    if session.sub_count > 0 && session.proto is .Resp2 {
+        let allowed = cmd is .Subscribe || cmd is .Unsubscribe || cmd is .Psubscribe || cmd is .Punsubscribe || cmd is .Ssubscribe || cmd is .Sunsubscribe || cmd is .Ping || cmd is .Quit || cmd is .Reset
+        if !allowed {
+            out.push_str("-ERR Can't execute '${cmd_name(cmd)}': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context\r\n")
+            return false
+        }
+        if cmd is .Ping {
+            if spans.len() > 2 {
+                wrong_arity(mut out, "ping")
+                return false
+            }
+            out.push_str("*2\r\n$4\r\npong\r\n")
+            if spans.len() == 2 {
+                bulk(mut out, arg(bytes, spans, 1))
+            } else {
+                out.push_str("$0\r\n\r\n")
+            }
+            return false
+        }
+    }
+    if session.in_multi && !(cmd is .Exec || cmd is .Discard || cmd is .Quit || cmd is .Reset) {
+        queue_tx_command(mut session, cmd, bytes, spans, limits, mut out)
+        return false
+    }
+    true
+}

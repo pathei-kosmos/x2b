@@ -1,0 +1,609 @@
+namespace x2b
+
+// AOF inner record replay into store state.
+
+priv fn apply_inner_record(body: [u8], mut store: Store, mono_now_ms: i64, wall_now_ms: i64, expired_at: i64) fails { CorruptLog } {
+    validate_inner_record(body)?
+    let rec_len = body.len()
+    let tag = body[0]
+    if tag == TAG_PUT {
+        let key_len = std.bytes.load_u32_le(body, 1).to_u64()
+        let has_exp = body[9]
+        let abs_ms = std.bytes.load_u64_le(body, 10).to_i64()
+        let key = body[18..18 + key_len]
+        let value = body[18 + key_len..rec_len]
+        if has_exp == 1u8 {
+            let deadline = mono_from_abs(mono_now_ms, wall_now_ms, abs_ms) ?? expired_at
+            set(mut store, key, value, deadline, NO_EXPIRY)
+        } else {
+            set(mut store, key, value, NO_EXPIRY, NO_EXPIRY)
+        }
+    } else if tag == TAG_DEL {
+        let key_len = std.bytes.load_u32_le(body, 1).to_u64()
+        let _ = remove_key(mut store, body[5..5 + key_len])
+    } else if tag == TAG_EXPIRE {
+        let key_len = std.bytes.load_u32_le(body, 1).to_u64()
+        let abs_ms = std.bytes.load_u64_le(body, 5).to_i64()
+        let deadline = mono_from_abs(mono_now_ms, wall_now_ms, abs_ms) ?? expired_at
+        set_expiry_at(mut store, body[13..13 + key_len], deadline)
+    } else if tag == TAG_PERSIST {
+        let key_len = std.bytes.load_u32_le(body, 1).to_u64()
+        set_expiry_at(mut store, body[5..5 + key_len], NO_EXPIRY)
+    } else if tag == TAG_CLEAR {
+        clear(mut store)
+    } else if tag == TAG_RENAME {
+        let key_len = std.bytes.load_u32_le(body, 1).to_u64()
+        let key = body[9..9 + key_len]
+        let newkey = body[9 + key_len..rec_len]
+        let h_src = hash_key(store.sip_key, key)
+        if table_find_entry(store, key, h_src) is .Some(_) {
+            let _ = rename_key(mut store, key, newkey, false, NO_EXPIRY)
+        }
+    } else if tag == TAG_MSET {
+        let pair_count = std.bytes.load_u32_le(body, 1).to_u64()
+        let pos: u64 = 5
+        for _ in 0..pair_count {
+            let klen = std.bytes.load_u32_le(body, pos).to_u64()
+            let vlen = std.bytes.load_u32_le(body, pos + 4).to_u64()
+            pos += 8
+            let key = body[pos..pos + klen]
+            pos += klen
+            let value = body[pos..pos + vlen]
+            pos += vlen
+            set(mut store, key, value, NO_EXPIRY, NO_EXPIRY)
+        }
+    } else if tag == TAG_MDEL {
+        let key_count = std.bytes.load_u32_le(body, 1).to_u64()
+        let pos: u64 = 5
+        for _ in 0..key_count {
+            let klen = std.bytes.load_u32_le(body, pos).to_u64()
+            pos += 4
+            let _ = remove_key(mut store, body[pos..pos + klen])
+            pos += klen
+        }
+    } else if tag == TAG_PUT_INT {
+        let key_len = std.bytes.load_u32_le(body, 1).to_u64()
+        let has_exp = body[5]
+        let abs_ms = std.bytes.load_u64_le(body, 6).to_i64()
+        let val = std.bytes.load_u64_le(body, 14).to_i64()
+        let key = body[22..22 + key_len]
+        if has_exp == 1u8 {
+            let deadline = mono_from_abs(mono_now_ms, wall_now_ms, abs_ms) ?? expired_at
+            set_int(mut store, key, val, deadline, NO_EXPIRY)
+        } else {
+            set_int(mut store, key, val, NO_EXPIRY, NO_EXPIRY)
+        }
+    } else if tag == TAG_HSET {
+        let kl = std.bytes.load_u32_le(body, 1).to_u64()
+        let fl = std.bytes.load_u32_le(body, 5).to_u64()
+        let key = body[13..13 + kl]
+        let field = body[13 + kl..13 + kl + fl]
+        let value = body[13 + kl + fl..rec_len]
+        let _ = try { hash_set_field(mut store, key, field, value, NO_EXPIRY)? } catch { WrongType {} => fail CorruptLog { reason: "type mismatch in AOF" }, OutOfMemory {} => fail CorruptLog { reason: "arena limit in AOF" } }
+    } else if tag == TAG_HDEL {
+        let kl = std.bytes.load_u32_le(body, 1).to_u64()
+        let _ = try { hash_del_field(mut store, body[9..9 + kl], body[9 + kl..rec_len], NO_EXPIRY)? } catch { WrongType {} => fail CorruptLog { reason: "type mismatch in AOF" } }
+    } else if tag == TAG_LPUSH || tag == TAG_RPUSH {
+        let kl = std.bytes.load_u32_le(body, 1).to_u64()
+        let _ = try { list_push_one(mut store, body[9..9 + kl], body[9 + kl..rec_len], tag == TAG_LPUSH, NO_EXPIRY)? } catch { WrongType {} => fail CorruptLog { reason: "type mismatch in AOF" }, OutOfMemory {} => fail CorruptLog { reason: "arena limit in AOF" } }
+    } else if tag == TAG_LPOP || tag == TAG_RPOP {
+        let kl = std.bytes.load_u32_le(body, 1).to_u64()
+        let n = std.bytes.load_u64_le(body, 5)
+        let key = body[13..13 + kl]
+        for _ in 0..n {
+            let popped = try { list_pop_one(mut store, key, tag == TAG_LPOP, NO_EXPIRY)? } catch { WrongType {} => fail CorruptLog { reason: "type mismatch in AOF" } }
+            if popped is .None { break }
+        }
+    } else if tag == TAG_LSET {
+        let kl = std.bytes.load_u32_le(body, 1).to_u64()
+        let idx = std.bytes.load_u64_le(body, 5).to_i64()
+        let _ = try { list_apply_set(mut store, body[17..17 + kl], idx, body[17 + kl..rec_len], NO_EXPIRY)? } catch { WrongType {} => fail CorruptLog { reason: "type mismatch in AOF" }, OutOfMemory {} => fail CorruptLog { reason: "arena limit in AOF" } }
+    } else if tag == TAG_LTRIM {
+        let kl = std.bytes.load_u32_le(body, 1).to_u64()
+        let s = std.bytes.load_u64_le(body, 5).to_i64()
+        let t = std.bytes.load_u64_le(body, 13).to_i64()
+        try { list_apply_trim(mut store, body[21..21 + kl], s, t, NO_EXPIRY)? } catch { WrongType {} => fail CorruptLog { reason: "type mismatch in AOF" } }
+    } else if tag == TAG_LREM {
+        let kl = std.bytes.load_u32_le(body, 1).to_u64()
+        let rc = std.bytes.load_u64_le(body, 5).to_i64()
+        let _ = try { list_apply_rem(mut store, body[17..17 + kl], rc, body[17 + kl..rec_len], NO_EXPIRY)? } catch { WrongType {} => fail CorruptLog { reason: "type mismatch in AOF" } }
+    } else if tag == TAG_LMOVE {
+        let flags = body[1]
+        let sl = std.bytes.load_u32_le(body, 2).to_u64()
+        let _ = try { list_apply_move(mut store, body[10..10 + sl], body[10 + sl..rec_len], (flags & 1u8) != 0u8, (flags & 2u8) != 0u8, NO_EXPIRY)? } catch { WrongType {} => fail CorruptLog { reason: "type mismatch in AOF" }, OutOfMemory {} => fail CorruptLog { reason: "arena limit in AOF" } }
+    } else if tag == TAG_SADD {
+        let kl = std.bytes.load_u32_le(body, 1).to_u64()
+        let _ = try { set_add_member(mut store, body[9..9 + kl], body[9 + kl..rec_len], NO_EXPIRY)? } catch { WrongType {} => fail CorruptLog { reason: "type mismatch in AOF" }, OutOfMemory {} => fail CorruptLog { reason: "arena limit in AOF" } }
+    } else if tag == TAG_SREM {
+        let kl = std.bytes.load_u32_le(body, 1).to_u64()
+        let _ = try { set_rem_member(mut store, body[9..9 + kl], body[9 + kl..rec_len], NO_EXPIRY)? } catch { WrongType {} => fail CorruptLog { reason: "type mismatch in AOF" } }
+    } else if tag == TAG_ZADD {
+        let kl = std.bytes.load_u32_le(body, 1).to_u64()
+        let ml = std.bytes.load_u32_le(body, 5).to_u64()
+        let sc = std.f64.from_bits(std.bytes.load_u64_le(body, 9))
+        let _ = try { zset_add_member(mut store, body[17..17 + kl], body[17 + kl..17 + kl + ml], sc, ZAddFlags {}, NO_EXPIRY)? } catch { WrongType {} => fail CorruptLog { reason: "type mismatch in AOF" }, OutOfMemory {} => fail CorruptLog { reason: "arena limit in AOF" } }
+    } else if tag == TAG_ZREM {
+        let kl = std.bytes.load_u32_le(body, 1).to_u64()
+        let _ = try { zset_rem_member(mut store, body[9..9 + kl], body[9 + kl..rec_len], NO_EXPIRY)? } catch { WrongType {} => fail CorruptLog { reason: "type mismatch in AOF" } }
+    } else if tag == TAG_HEXPIRE {
+        let kl = std.bytes.load_u32_le(body, 1).to_u64()
+        let abs_ms = std.bytes.load_u64_le(body, 9).to_i64()
+        let key = body[17..17 + kl]
+        let field = body[17 + kl..rec_len]
+        let deadline = mono_from_abs(mono_now_ms, wall_now_ms, abs_ms) ?? expired_at
+        try {
+            let _ = hash_set_field_expiry(mut store, key, field, deadline, NO_EXPIRY)?
+        } catch {
+            WrongType {} => fail CorruptLog { reason: "type mismatch in AOF" },
+            OutOfMemory {} => fail CorruptLog { reason: "arena limit in AOF" },
+        }
+    } else if tag == TAG_HPERSIST {
+        let kl = std.bytes.load_u32_le(body, 1).to_u64()
+        let key = body[9..9 + kl]
+        let field = body[9 + kl..rec_len]
+        try {
+            let _ = hash_set_field_expiry(mut store, key, field, NO_EXPIRY, NO_EXPIRY)?
+        } catch {
+            WrongType {} => fail CorruptLog { reason: "type mismatch in AOF" },
+            OutOfMemory {} => fail CorruptLog { reason: "arena limit in AOF" },
+        }
+    } else if tag == TAG_LINSERT {
+        let before = (body[1] & 1u8) != 0u8
+        let kl = std.bytes.load_u32_le(body, 2).to_u64()
+        let pl = std.bytes.load_u32_le(body, 6).to_u64()
+        let key = body[14..14 + kl]
+        let pivot = body[14 + kl..14 + kl + pl]
+        let elem = body[14 + kl + pl..rec_len]
+        try {
+            let _ = list_apply_insert(mut store, key, pivot, elem, before, NO_EXPIRY)?
+        } catch {
+            WrongType {} => fail CorruptLog { reason: "type mismatch in AOF" },
+            OutOfMemory {} => fail CorruptLog { reason: "arena limit in AOF" },
+        }
+    } else if tag == TAG_PFADD {
+        let kl = std.bytes.load_u32_le(body, 1).to_u64()
+        let key = body[9..9 + kl]
+        let elem = body[9 + kl..rec_len]
+        if lookup(mut store, key, NO_EXPIRY) is .Some(idx) {
+            if !(entry_kind(store, idx) is .Hll) { fail CorruptLog { reason: "type mismatch in AOF" } }
+            let hid = store.entries[idx].val_word
+            let old_cost = store.hlls[hid].byte_cost
+            let _ = hll_add(mut store.hlls[hid], elem)
+            adjust_used_bytes(mut store, old_cost, store.hlls[hid].byte_cost)
+        } else {
+            let h = HllVal {}
+            let _ = hll_add(mut h, elem)
+            let cost = h.byte_cost
+            let hid = alloc_hll_slot(mut store, move h)
+            let _ = insert_raw_entry(mut store, key, .Hll, hid.to_u64(), cost, NO_EXPIRY, NO_EXPIRY)
+        }
+    } else if tag == TAG_PFSET {
+        let is_dense = body[1] != 0u8
+        let kl = std.bytes.load_u32_le(body, 2).to_u64()
+        let key = body[10..10 + kl]
+        let payload = body[10 + kl..rec_len]
+        let .Some(h) = hll_decode_payload(is_dense, payload) else {
+            fail CorruptLog { reason: "malformed AOF record" }
+        }
+        let cost = h.byte_cost
+        if lookup(mut store, key, NO_EXPIRY) is .Some(idx) {
+            if !(entry_kind(store, idx) is .Hll) { fail CorruptLog { reason: "type mismatch in AOF" } }
+            let hid = store.entries[idx].val_word
+            let old_cost = store.hlls[hid].byte_cost
+            store.hlls[hid] = move h
+            adjust_used_bytes(mut store, old_cost, cost)
+        } else {
+            let hid = alloc_hll_slot(mut store, move h)
+            let _ = insert_raw_entry(mut store, key, .Hll, hid.to_u64(), cost, NO_EXPIRY, NO_EXPIRY)
+        }
+    } else if tag == TAG_XADD {
+        let kl = std.bytes.load_u32_le(body, 1).to_u64()
+        let ms = std.bytes.load_u64_le(body, 5)
+        let seq = std.bytes.load_u64_le(body, 13)
+        let nf = std.bytes.load_u32_le(body, 21).to_u64()
+        let key = body[25..25 + kl]
+        let pos: u64 = 25 + kl
+        let fields: Vec<Vec<u8>> = []
+        let vals: Vec<Vec<u8>> = []
+        for _ in 0..nf {
+            let fl = std.bytes.load_u32_le(body, pos).to_u64()
+            let vl = std.bytes.load_u32_le(body, pos + 4).to_u64()
+            fields.push(body[pos + 8..pos + 8 + fl].to_vec())
+            vals.push(body[pos + 8 + fl..pos + 8 + fl + vl].to_vec())
+            pos += 8 + fl + vl
+        }
+        let id = StreamId { ms, seq }
+        if lookup(mut store, key, NO_EXPIRY) is .Some(idx) {
+            if !(entry_kind(store, idx) is .Stream) { fail CorruptLog { reason: "type mismatch in AOF" } }
+            let sid = store.entries[idx].val_word
+            let old_cost = store.streams[sid].byte_cost
+            try { stream_append_kv(mut store.streams[sid], id, fields, vals)? } catch { OutOfMemory {} => fail CorruptLog { reason: "stream too large in AOF" } }
+            adjust_used_bytes(mut store, old_cost, store.streams[sid].byte_cost)
+        } else {
+            let ns = StreamVal {}
+            try { stream_append_kv(mut ns, id, fields, vals)? } catch { OutOfMemory {} => fail CorruptLog { reason: "stream too large in AOF" } }
+            let cost = ns.byte_cost
+            let sid = alloc_stream_slot(mut store, move ns)
+            let _ = insert_raw_entry(mut store, key, .Stream, sid.to_u64(), cost, NO_EXPIRY, NO_EXPIRY)
+        }
+    } else if tag == TAG_XIDMP {
+        let kl = std.bytes.load_u32_le(body, 1).to_u64()
+        let pl = std.bytes.load_u32_le(body, 5).to_u64()
+        let id = StreamId { ms: std.bytes.load_u64_le(body, 9), seq: std.bytes.load_u64_le(body, 17) }
+        if lookup(mut store, body[25..25 + kl], NO_EXPIRY) is .Some(idx) && entry_kind(store, idx) is .Stream {
+            let sid = store.entries[idx].val_word
+            let old_cost = store.streams[sid].byte_cost
+            stream_idmp_put(mut store.streams[sid], body[25 + kl..25 + kl + pl], body[25 + kl + pl..body.len()], id)
+            adjust_used_bytes(mut store, old_cost, store.streams[sid].byte_cost)
+        }
+    } else if tag == TAG_XDEL {
+        let kl = std.bytes.load_u32_le(body, 1).to_u64()
+        let id = StreamId { ms: std.bytes.load_u64_le(body, 5), seq: std.bytes.load_u64_le(body, 13) }
+        let key = body[21..21 + kl]
+        if lookup(mut store, key, NO_EXPIRY) is .Some(idx) && entry_kind(store, idx) is .Stream {
+            let sid = store.entries[idx].val_word
+            let old_cost = store.streams[sid].byte_cost
+            let _ = stream_del_id(mut store.streams[sid], id)
+            adjust_used_bytes(mut store, old_cost, store.streams[sid].byte_cost)
+        }
+    } else if tag == TAG_XTRIM {
+        let is_maxlen = body[1] == 0u8
+        let approx = body[2] != 0u8
+        let kl = std.bytes.load_u32_le(body, 3).to_u64()
+        let v1 = std.bytes.load_u64_le(body, 7)
+        let v2 = std.bytes.load_u64_le(body, 15)
+        let lim = std.bytes.load_u64_le(body, 23)
+        let key = body[31..31 + kl]
+        if lookup(mut store, key, NO_EXPIRY) is .Some(idx) && entry_kind(store, idx) is .Stream {
+            let sid = store.entries[idx].val_word
+            let old_cost = store.streams[sid].byte_cost
+            let _ = stream_trim(mut store.streams[sid], is_maxlen, v1, StreamId { ms: v1, seq: v2 }, approx, lim)
+            adjust_used_bytes(mut store, old_cost, store.streams[sid].byte_cost)
+        }
+    } else if tag == TAG_XSETID {
+        let flags = body[1]
+        let kl = std.bytes.load_u32_le(body, 2).to_u64()
+        let last_id = StreamId { ms: std.bytes.load_u64_le(body, 6), seq: std.bytes.load_u64_le(body, 14) }
+        let ea = std.bytes.load_u64_le(body, 22)
+        let md = StreamId { ms: std.bytes.load_u64_le(body, 30), seq: std.bytes.load_u64_le(body, 38) }
+        let key = body[46..46 + kl]
+        if lookup(mut store, key, NO_EXPIRY) is .Some(idx) && entry_kind(store, idx) is .Stream {
+            let sid = store.entries[idx].val_word
+            store.streams[sid].last_id = last_id
+            if (flags & 1u8) != 0u8 { store.streams[sid].entries_added = ea }
+            if (flags & 2u8) != 0u8 { store.streams[sid].max_deleted_id = md }
+        }
+    } else if tag == TAG_XGROUP {
+        let op = body[1]
+        let mkstream = body[2] != 0u8
+        let kl = std.bytes.load_u32_le(body, 3).to_u64()
+        let gl = std.bytes.load_u32_le(body, 7).to_u64()
+        let cl = std.bytes.load_u32_le(body, 11).to_u64()
+        let id = StreamId { ms: std.bytes.load_u64_le(body, 15), seq: std.bytes.load_u64_le(body, 23) }
+        let er = std.bytes.load_u64_le(body, 31)
+        let key = body[39..39 + kl]
+        let gname = body[39 + kl..39 + kl + gl]
+        let cname = body[39 + kl + gl..39 + kl + gl + cl]
+        let idx_opt = lookup(mut store, key, NO_EXPIRY)
+        if op == 0u8 && mkstream && idx_opt is .None {
+            let sid = alloc_stream_slot(mut store, StreamVal {})
+            let _ = insert_raw_entry(mut store, key, .Stream, sid.to_u64(), 64, NO_EXPIRY, NO_EXPIRY)
+            idx_opt = lookup(mut store, key, NO_EXPIRY)
+        }
+        if idx_opt is .Some(idx) && entry_kind(store, idx) is .Stream {
+            let sid = store.entries[idx].val_word
+            let old_cost = store.streams[sid].byte_cost
+            if op == 0u8 {
+                if stream_find_group(store.streams[sid], gname) is .None {
+                    store.streams[sid].groups.push(StreamGroup { name: gname.to_vec(), last_id: id, entries_read: er })
+                }
+            } else if op == 1u8 {
+                if stream_find_group(store.streams[sid], gname) is .Some(gi) {
+                    store.streams[sid].groups[gi].last_id = id
+                    store.streams[sid].groups[gi].entries_read = er
+                }
+            } else if op == 2u8 {
+                if stream_find_group(store.streams[sid], gname) is .Some(gi) {
+                    let last = store.streams[sid].groups.len() - 1
+                    if gi != last { store.streams[sid].groups.swap(gi, last) }
+                    store.streams[sid].groups.truncate(last)
+                }
+            } else if op == 3u8 {
+                if stream_find_group(store.streams[sid], gname) is .Some(gi) {
+                    let _ = stream_ensure_consumer(mut store.streams[sid].groups[gi], cname, mono_now_ms)
+                }
+            } else if op == 4u8 {
+                if stream_find_group(store.streams[sid], gname) is .Some(gi) {
+                    if stream_find_consumer(store.streams[sid].groups[gi], cname) is .Some(ci) {
+                        stream_remove_consumer(mut store.streams[sid].groups[gi], ci)
+                    }
+                }
+            }
+            stream_recompute_cost(mut store.streams[sid])
+            adjust_used_bytes(mut store, old_cost, store.streams[sid].byte_cost)
+        }
+    } else if tag == TAG_XGROUP_DELIVER {
+        let flags = body[1]
+        let noack = (flags & 1u8) != 0u8
+        let is_restore = (flags & 2u8) != 0u8
+        let kl = std.bytes.load_u32_le(body, 2).to_u64()
+        let gl = std.bytes.load_u32_le(body, 6).to_u64()
+        let cl = std.bytes.load_u32_le(body, 10).to_u64()
+        let id = StreamId { ms: std.bytes.load_u64_le(body, 14), seq: std.bytes.load_u64_le(body, 22) }
+        let raw_del_ms = std.bytes.load_u64_le(body, 30).to_i64()
+        let del_ms = if is_restore {
+            mono_time_from_abs(mono_now_ms, wall_now_ms, raw_del_ms)
+        } else {
+            raw_del_ms
+        }
+        let del_cnt = std.bytes.load_u32_le(body, 38)
+        let key = body[42..42 + kl]
+        let gname = body[42 + kl..42 + kl + gl]
+        let cname = body[42 + kl + gl..42 + kl + gl + cl]
+        if lookup(mut store, key, NO_EXPIRY) is .Some(idx) && entry_kind(store, idx) is .Stream {
+            let sid = store.entries[idx].val_word
+            if stream_find_group(store.streams[sid], gname) is .Some(gi) {
+                let old_cost = store.streams[sid].byte_cost
+                let cidx = stream_ensure_consumer(mut store.streams[sid].groups[gi], cname, del_ms)
+                if !is_restore {
+                    if sid_cmp(id, store.streams[sid].groups[gi].last_id) > 0 {
+                        store.streams[sid].groups[gi].last_id = id
+                    }
+                    store.streams[sid].groups[gi].entries_read += 1
+                }
+                if !noack {
+                    pel_upsert(mut store.streams[sid].groups[gi], PendingEntry { id, consumer_idx: cidx, delivery_ms: del_ms, delivery_count: del_cnt })
+                }
+                stream_recompute_cost(mut store.streams[sid])
+                adjust_used_bytes(mut store, old_cost, store.streams[sid].byte_cost)
+            }
+        }
+    } else if tag == TAG_XACK {
+        let kl = std.bytes.load_u32_le(body, 1).to_u64()
+        let gl = std.bytes.load_u32_le(body, 5).to_u64()
+        let id = StreamId { ms: std.bytes.load_u64_le(body, 9), seq: std.bytes.load_u64_le(body, 17) }
+        let key = body[25..25 + kl]
+        let gname = body[25 + kl..25 + kl + gl]
+        if lookup(mut store, key, NO_EXPIRY) is .Some(idx) && entry_kind(store, idx) is .Stream {
+            let sid = store.entries[idx].val_word
+            if stream_find_group(store.streams[sid], gname) is .Some(gi) {
+                if stream_ack(mut store.streams[sid].groups[gi], id) {
+                    let old_cost = store.streams[sid].byte_cost
+                    stream_recompute_cost(mut store.streams[sid])
+                    adjust_used_bytes(mut store, old_cost, store.streams[sid].byte_cost)
+                }
+            }
+        }
+    } else if tag == TAG_XCLAIM {
+        let kl = std.bytes.load_u32_le(body, 1).to_u64()
+        let gl = std.bytes.load_u32_le(body, 5).to_u64()
+        let cl = std.bytes.load_u32_le(body, 9).to_u64()
+        let id = StreamId { ms: std.bytes.load_u64_le(body, 13), seq: std.bytes.load_u64_le(body, 21) }
+        let del_ms = std.bytes.load_u64_le(body, 29).to_i64()
+        let del_cnt = std.bytes.load_u32_le(body, 37)
+        let key = body[41..41 + kl]
+        let gname = body[41 + kl..41 + kl + gl]
+        let cname = body[41 + kl + gl..41 + kl + gl + cl]
+        if lookup(mut store, key, NO_EXPIRY) is .Some(idx) && entry_kind(store, idx) is .Stream {
+            let sid = store.entries[idx].val_word
+            if stream_find_group(store.streams[sid], gname) is .Some(gi) {
+                let old_cost = store.streams[sid].byte_cost
+                let cidx = stream_ensure_consumer(mut store.streams[sid].groups[gi], cname, del_ms)
+                pel_upsert(mut store.streams[sid].groups[gi], PendingEntry { id, consumer_idx: cidx, delivery_ms: del_ms, delivery_count: del_cnt })
+                stream_recompute_cost(mut store.streams[sid])
+                adjust_used_bytes(mut store, old_cost, store.streams[sid].byte_cost)
+            }
+        }
+    } else if tag == TAG_VADD {
+        let quant = body[1]
+        let m_links = std.bytes.load_u16_le(body, 2)
+        let ef_build = std.bytes.load_u16_le(body, 4)
+        let dim = std.bytes.load_u32_le(body, 6)
+        let kl = std.bytes.load_u32_le(body, 10).to_u64()
+        let el = std.bytes.load_u32_le(body, 14).to_u64()
+        let al = std.bytes.load_u32_le(body, 18).to_u64()
+        let key = body[22..22 + kl]
+        let elem = body[22 + kl..22 + kl + el]
+        let attr = body[22 + kl + el..22 + kl + el + al]
+        let foff = 22 + kl + el + al
+        let vec_raw: Vec<f32> = Vec.with_capacity(dim.to_u64())
+        for vi in 0..dim.to_u64() {
+            vec_raw.push(std.f32.from_bits(std.bytes.load_u32_le(body, foff + vi * 4)))
+        }
+        match lookup(mut store, key, NO_EXPIRY) {
+            .Some(idx) => {
+                if entry_kind(store, idx) is .VectorSet {
+                    let vid = store.entries[idx].val_word
+                    let old_cost = store.vsets[vid].byte_cost
+                    if store.vsets[vid].dim == dim {
+                        let _ = try { v_insert_elem(mut store.vsets[vid], store.sip_key, elem, vec_raw, attr)? } catch {
+                            OutOfMemory {} => fail CorruptLog { reason: "vectorset arena overflow in AOF" },
+                        }
+                        adjust_used_bytes(mut store, old_cost, store.vsets[vid].byte_cost)
+                    }
+                } else {
+                    fail CorruptLog { reason: "type mismatch in AOF" }
+                }
+            },
+            .None => {
+                let vs = VSetVal { dim, quant, m: m_links, ef_construction: ef_build }
+                let _ = try { v_insert_elem(mut vs, store.sip_key, elem, vec_raw, attr)? } catch {
+                    OutOfMemory {} => fail CorruptLog { reason: "vectorset arena overflow in AOF" },
+                }
+                let cost = vs.byte_cost
+                let vid = alloc_vset_slot(mut store, move vs)
+                let _ = insert_raw_entry(mut store, key, .VectorSet, vid.to_u64(), cost, NO_EXPIRY, NO_EXPIRY)
+            },
+        }
+    } else if tag == TAG_VREM {
+        let kl = std.bytes.load_u32_le(body, 1).to_u64()
+        let el = std.bytes.load_u32_le(body, 5).to_u64()
+        let key = body[9..9 + kl]
+        let elem = body[9 + kl..9 + kl + el]
+        if lookup(mut store, key, NO_EXPIRY) is .Some(idx) && entry_kind(store, idx) is .VectorSet {
+            let vid = store.entries[idx].val_word
+            let old_cost = store.vsets[vid].byte_cost
+            if v_rem_elem(mut store.vsets[vid], store.sip_key, elem) {
+                adjust_used_bytes(mut store, old_cost, store.vsets[vid].byte_cost)
+                if store.vsets[vid].live_count == 0 {
+                    let _ = remove_key(mut store, key)
+                }
+            }
+        }
+    } else if tag == TAG_VSETATTR {
+        let kl = std.bytes.load_u32_le(body, 1).to_u64()
+        let el = std.bytes.load_u32_le(body, 5).to_u64()
+        let al = std.bytes.load_u32_le(body, 9).to_u64()
+        let key = body[13..13 + kl]
+        let elem = body[13 + kl..13 + kl + el]
+        let attr = body[13 + kl + el..13 + kl + el + al]
+        if lookup(mut store, key, NO_EXPIRY) is .Some(idx) && entry_kind(store, idx) is .VectorSet {
+            let vid = store.entries[idx].val_word
+            if v_find_node(store.vsets[vid], store.sip_key, elem) is .Some(nid) {
+                let nu = nid.to_u64()
+                let had_attr = store.vsets[vid].nodes[nu].attr_len > 0u32
+                let old_cost = store.vsets[vid].byte_cost
+                if attr.is_empty() {
+                    store.vsets[vid].nodes[nu].attr_len = 0u32
+                    if had_attr && store.vsets[vid].attr_count > 0 { store.vsets[vid].attr_count -= 1 }
+                } else {
+                    let off = store.vsets[vid].attrs.len().to_u32()
+                    store.vsets[vid].attrs.push_bytes(attr)
+                    store.vsets[vid].nodes[nu].attr_off = off
+                    store.vsets[vid].nodes[nu].attr_len = attr.len().to_u32()
+                    if !had_attr { store.vsets[vid].attr_count += 1 }
+                }
+                vset_recompute_cost(mut store.vsets[vid])
+                adjust_used_bytes(mut store, old_cost, store.vsets[vid].byte_cost)
+            }
+        }
+    } else if tag == TAG_ARSET {
+        let kl = std.bytes.load_u32_le(body, 1).to_u64()
+        let idx = std.bytes.load_u64_le(body, 5)
+        let key = body[13..13 + kl]
+        let val = body[13 + kl..rec_len]
+        if lookup(mut store, key, NO_EXPIRY) is .Some(ei) {
+            if !(entry_kind(store, ei) is .Array) { fail CorruptLog { reason: "type mismatch in AOF" } }
+            let aid = store.entries[ei].val_word
+            let old_cost = store.arrays[aid].byte_cost
+            let _ = array_set(mut store.arrays[aid], idx, val)
+            adjust_used_bytes(mut store, old_cost, store.arrays[aid].byte_cost)
+        } else {
+            let a = ArrayVal {}
+            let _ = array_set(mut a, idx, val)
+            let cost = a.byte_cost
+            let aid = alloc_array_slot(mut store, move a)
+            let _ = insert_raw_entry(mut store, key, .Array, aid.to_u64(), cost, NO_EXPIRY, NO_EXPIRY)
+        }
+    } else if tag == TAG_ARDEL {
+        let kl = std.bytes.load_u32_le(body, 1).to_u64()
+        let idx = std.bytes.load_u64_le(body, 5)
+        let key = body[13..13 + kl]
+        if lookup(mut store, key, NO_EXPIRY) is .Some(ei) && entry_kind(store, ei) is .Array {
+            let aid = store.entries[ei].val_word
+            let old_cost = store.arrays[aid].byte_cost
+            if array_del(mut store.arrays[aid], idx) {
+                adjust_used_bytes(mut store, old_cost, store.arrays[aid].byte_cost)
+                if store.arrays[aid].count == 0 { let _ = remove_key(mut store, key) }
+            }
+        }
+    } else if tag == TAG_ARDELRANGE {
+        let compact = body[1] != 0u8
+        let kl = std.bytes.load_u32_le(body, 2).to_u64()
+        let start_i = std.bytes.load_u64_le(body, 6)
+        let end_i = std.bytes.load_u64_le(body, 14)
+        let key = body[22..22 + kl]
+        if lookup(mut store, key, NO_EXPIRY) is .Some(ei) && entry_kind(store, ei) is .Array {
+            let aid = store.entries[ei].val_word
+            let old_cost = store.arrays[aid].byte_cost
+            let (deleted, _) = array_del_range(mut store.arrays[aid], start_i, end_i, compact)
+            if deleted > 0 {
+                adjust_used_bytes(mut store, old_cost, store.arrays[aid].byte_cost)
+                if store.arrays[aid].count == 0 { let _ = remove_key(mut store, key) }
+            }
+        }
+    } else if tag == TAG_ARTRIM {
+        let kl = std.bytes.load_u32_le(body, 1).to_u64()
+        let start_i = std.bytes.load_u64_le(body, 5)
+        let end_i = std.bytes.load_u64_le(body, 13)
+        let key = body[21..21 + kl]
+        if lookup(mut store, key, NO_EXPIRY) is .Some(ei) && entry_kind(store, ei) is .Array {
+            let aid = store.entries[ei].val_word
+            let old_cost = store.arrays[aid].byte_cost
+            array_trim_range(mut store.arrays[aid], start_i, end_i)
+            adjust_used_bytes(mut store, old_cost, store.arrays[aid].byte_cost)
+            if store.arrays[aid].count == 0 { let _ = remove_key(mut store, key) }
+        }
+    } else if tag == TAG_ARCURSOR {
+        let kl = std.bytes.load_u32_le(body, 1).to_u64()
+        let cursor = std.bytes.load_u64_le(body, 5).to_i64()
+        let key = body[13..13 + kl]
+        if lookup(mut store, key, NO_EXPIRY) is .Some(ei) && entry_kind(store, ei) is .Array {
+            store.arrays[store.entries[ei].val_word].cursor = cursor
+        }
+    } else if tag == TAG_ARINSERT || tag == TAG_ARRING {
+        let kl = std.bytes.load_u32_le(body, 1).to_u64()
+        let arg_u = std.bytes.load_u64_le(body, 5)
+        let nv = std.bytes.load_u32_le(body, 13).to_u64()
+        let key = body[17..17 + kl]
+        let pos: u64 = 17 + kl
+        let vals: Vec<Vec<u8>> = []
+        for _ in 0..nv {
+            let vl = std.bytes.load_u32_le(body, pos).to_u64()
+            vals.push(body[pos + 4..pos + 4 + vl].to_vec())
+            pos += 4 + vl
+        }
+        if lookup(mut store, key, NO_EXPIRY) is .Some(ei) {
+            if !(entry_kind(store, ei) is .Array) { fail CorruptLog { reason: "type mismatch in AOF" } }
+            let aid = store.entries[ei].val_word
+            let old_cost = store.arrays[aid].byte_cost
+            if tag == TAG_ARINSERT { array_insert(mut store.arrays[aid], arg_u, vals) }
+            else { let _ = array_ring_push(mut store.arrays[aid], arg_u, vals) }
+            adjust_used_bytes(mut store, old_cost, store.arrays[aid].byte_cost)
+        } else {
+            let a = ArrayVal {}
+            if tag == TAG_ARINSERT { array_insert(mut a, arg_u, vals) }
+            else { let _ = array_ring_push(mut a, arg_u, vals) }
+            let cost = a.byte_cost
+            let aid = alloc_array_slot(mut store, move a)
+            let _ = insert_raw_entry(mut store, key, .Array, aid.to_u64(), cost, NO_EXPIRY, NO_EXPIRY)
+        }
+    } else if tag == TAG_SEXPIRE {
+        let kl = std.bytes.load_u32_le(body, 1).to_u64()
+        let ml = std.bytes.load_u32_le(body, 5).to_u64()
+        let abs_ms = std.bytes.load_u64_le(body, 9).to_i64()
+        let key = body[17..17 + kl]
+        let member = body[17 + kl..17 + kl + ml]
+        let exp_mono = if mono_now_ms == NO_EXPIRY { abs_ms } else { mono_from_abs(mono_now_ms, wall_now_ms, abs_ms) ?? expired_at }
+        if lookup(mut store, key, NO_EXPIRY) is .Some(ei) && entry_kind(store, ei) is .Set {
+            let sid = store.entries[ei].val_word
+            if store.sets[sid].is_intset {
+                try { set_val_promote(mut store.sets[sid], store.sip_key)? } catch { OutOfMemory {} => fail CorruptLog { reason: "set too large in AOF" } }
+            }
+            if set_val_find_bytes(store.sets[sid], member, hash_key(store.sip_key, member)) is .Some((mi, _)) {
+                let prev_exp = store.sets[sid].member_exp_count
+                let old_cost = store.sets[sid].byte_cost
+                set_val_set_member_expiry(mut store.sets[sid], mi, exp_mono)
+                note_set_exp_transition(mut store, prev_exp, store.sets[sid].member_exp_count)
+                adjust_used_bytes(mut store, old_cost, store.sets[sid].byte_cost)
+            }
+        }
+    } else if tag == TAG_SPERSIST {
+        let kl = std.bytes.load_u32_le(body, 1).to_u64()
+        let ml = std.bytes.load_u32_le(body, 5).to_u64()
+        let key = body[9..9 + kl]
+        let member = body[9 + kl..9 + kl + ml]
+        if lookup(mut store, key, NO_EXPIRY) is .Some(ei) && entry_kind(store, ei) is .Set && !store.sets[store.entries[ei].val_word].is_intset {
+            let sid = store.entries[ei].val_word
+            if set_val_find_bytes(store.sets[sid], member, hash_key(store.sip_key, member)) is .Some((mi, _)) {
+                let prev_exp = store.sets[sid].member_exp_count
+                let old_cost = store.sets[sid].byte_cost
+                set_val_set_member_expiry(mut store.sets[sid], mi, NO_EXPIRY)
+                note_set_exp_transition(mut store, prev_exp, store.sets[sid].member_exp_count)
+                adjust_used_bytes(mut store, old_cost, store.sets[sid].byte_cost)
+            }
+        }
+    } else {
+        fail CorruptLog { reason: "malformed AOF record" }
+    }
+}

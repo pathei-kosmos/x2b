@@ -1,0 +1,629 @@
+namespace x2b
+
+// Set command handlers.
+
+@cold
+priv fn exec_set_cmd(
+    mut store: Store,
+    session: Session,
+    mut aof: Aof,
+    cmd: Cmd,
+    bytes: [u8],
+    spans: [Span],
+    now_ms: i64,
+    wall_offset_ms: i64,
+    limits: Limits,
+    mut out: std.bytes.Bytes,
+) fails { SyntaxError, InvalidInteger, InvalidExpiry, OutOfMemory, WrongType } {
+    let count = spans.len()
+    let reply_limit = limits.reply_limit
+    let zset_max_range = reply_limit / 4 + 1
+    match cmd {
+        .Sadd => {
+            if count < 3 { return wrong_arity(mut out, "sadd") }
+            let key = arg(bytes, spans, 1)
+            let h32 = hash_key(store.sip_key, key)
+            let existing: Option<u64> = match lookup_slot_with_hash(mut store, key, now_ms, h32) { .Some(f) => .Some(f.entry), .None => .None }
+            if existing is .Some(idx) && !(entry_kind(store, idx) is .Set) { fail WrongType {} }
+            let live = match existing {
+                .Some(idx) => {
+                    let s = store.sets[store.entries[idx].val_word]
+                    if s.is_intset { s.int_len * 20 } else { s.live_bytes }
+                },
+                .None => 0,
+            }
+            if store.max_memory > 0 || bytes.len() > ARENA_MAX_BYTES - live {
+                let .Some(growth) = set_write_growth(store, existing, key, bytes, spans[2..count], false, false, false)? else {
+                    number(mut out, 0)
+                    return
+                }
+                ensure_memory(mut store, mut aof, growth, now_ms, existing is .Some(_), key)?
+            }
+            let is_new = existing is .None
+            let wrap_tx = !aof.in_tx && aof_enabled(aof) && (count > 3 || is_new)
+            if wrap_tx { aof_tx_begin(mut aof) }
+            defer if wrap_tx { aof_tx_commit(mut aof) }
+            let emitted_del = false
+            let added: i64 = 0
+            for i in 2..count {
+                let m = arg(bytes, spans, i)
+                if set_add_member_with_hash(mut store, key, h32, m, now_ms)? {
+                    if is_new && !emitted_del {
+                        aof_del(mut aof, key)
+                        emitted_del = true
+                    }
+                    aof_sadd(mut aof, key, m)
+                    added += 1
+                }
+            }
+            number(mut out, added)
+        },
+        .Srem => {
+            if count < 3 { return wrong_arity(mut out, "srem") }
+            let key = arg(bytes, spans, 1)
+            let h32 = hash_key(store.sip_key, key)
+            let .Some(found) = lookup_slot_with_hash(mut store, key, now_ms, h32) else {
+                number(mut out, 0)
+                return
+            }
+            if !(entry_kind(store, found.entry) is .Set) { fail WrongType {} }
+            let wrap_tx = !aof.in_tx && aof_enabled(aof) && count > 3
+            if wrap_tx { aof_tx_begin(mut aof) }
+            defer if wrap_tx { aof_tx_commit(mut aof) }
+            let removed: i64 = 0
+            for i in 2..count {
+                let m = arg(bytes, spans, i)
+                if set_rem_member_with_hash(mut store, key, h32, m, now_ms)? {
+                    aof_srem(mut aof, key, m)
+                    removed += 1
+                }
+            }
+            number(mut out, removed)
+        },
+        .Sismember => {
+            if count != 3 { return wrong_arity(mut out, "sismember") }
+            let key = arg(bytes, spans, 1)
+            let h32 = hash_key(store.sip_key, key)
+            let .Some(found) = lookup_slot_with_hash(mut store, key, now_ms, h32) else {
+                store.keyspace_misses += 1
+                number(mut out, 0)
+                return
+            }
+            let e = store.entries[found.entry]
+            if !(e.meta.kind() is .Set) { fail WrongType {} }
+            let hit = set_val_contains(store.sets[e.val_word], store.sip_key, arg(bytes, spans, 2))
+            if hit { store.keyspace_hits += 1 } else { store.keyspace_misses += 1 }
+            number(mut out, if hit { 1 } else { 0 })
+        },
+        .Smismember => {
+            if count < 3 { return wrong_arity(mut out, "smismember") }
+            let existing = lookup(mut store, arg(bytes, spans, 1), now_ms)
+            if existing is .Some(idx) && !(entry_kind(store, idx) is .Set) { fail WrongType {} }
+            out.push_str("*${count - 2}\r\n")
+            for i in 2..count {
+                let has: i64 = match existing {
+                    .Some(idx) => {
+                        if set_val_contains(store.sets[store.entries[idx].val_word], store.sip_key, arg(bytes, spans, i)) { 1 } else { 0 }
+                    },
+                    .None => 0,
+                }
+                number(mut out, has)
+            }
+        },
+        .Scard => {
+            if count != 2 { return wrong_arity(mut out, "scard") }
+            let .Some(idx) = lookup(mut store, arg(bytes, spans, 1), now_ms) else {
+                number(mut out, 0)
+                return
+            }
+            let e = store.entries[idx]
+            if !(e.meta.kind() is .Set) { fail WrongType {} }
+            number(mut out, set_val_len(store.sets[e.val_word]).to_i64())
+        },
+        .Smembers => {
+            if count != 2 { return wrong_arity(mut out, "smembers") }
+            let .Some(idx) = lookup(mut store, arg(bytes, spans, 1), now_ms) else {
+                write_set_header(mut out, 0, session.proto)
+                return
+            }
+            let e = store.entries[idx]
+            if !(e.meta.kind() is .Set) { fail WrongType {} }
+            let out_start = out.len()
+            let s = store.sets[e.val_word]
+            let n = set_val_len(s)
+            write_set_header(mut out, n, session.proto)
+            let tmp = std.bytes.Bytes.with_capacity(24)
+            for i in 0..n {
+                bulk(mut out, set_val_member_at(s, i, mut tmp))
+                if check_reply_limit(mut out, out_start, reply_limit) { return }
+            }
+        },
+        .Spop => {
+            if count != 2 && count != 3 { return wrong_arity(mut out, "spop") }
+            let key = arg(bytes, spans, 1)
+            let with_count = count == 3
+            let pop_n: u64 = if with_count {
+                let .Some(v) = parse_pop_count(bytes, spans, 2, mut out)? else { return }
+                v
+            } else { 1 }
+            let .Some(idx) = lookup(mut store, key, now_ms) else {
+                if with_count { out.push_str("*0\r\n") } else { write_null(mut out, session.proto) }
+                return
+            }
+            let e = store.entries[idx]
+            if !(e.meta.kind() is .Set) { fail WrongType {} }
+            let sid = e.val_word
+            let n = set_val_len(store.sets[sid])
+            let tmp = std.bytes.Bytes.with_capacity(24)
+            if !with_count {
+                store.evict_rng = xorshift64(store.evict_rng)
+                let m = set_val_member_at(store.sets[sid], store.evict_rng % n, mut tmp).to_vec()
+                let _ = set_rem_member(mut store, key, m, now_ms)?
+                aof_srem(mut aof, key, m)
+                bulk(mut out, m)
+            } else {
+                let take = if pop_n < n { pop_n } else { n }
+                if take == 0 {
+                    out.push_str("*0\r\n")
+                    return
+                }
+                if take > zset_max_range {
+                    out.push_str("-ERR reply exceeds limit\r\n")
+                    return
+                }
+                let picks: Vec<u64> = Vec.with_capacity(take)
+                let chosen: Set<u64> = Set.new()
+                let total: u64 = 1 + u64_digits(take) + 2
+                for i in 0..take {
+                    let pi = sample_index(mut store.evict_rng, mut chosen, n, take, false, i)
+                    picks.push(pi)
+                    let m = set_val_member_at(store.sets[sid], pi, mut tmp)
+                    total += bulk_resp_len(m.len())
+                    if total > reply_limit {
+                        out.push_str("-ERR reply exceeds limit\r\n")
+                        return
+                    }
+                }
+                let members: Vec<Vec<u8>> = Vec.with_capacity(take)
+                for pi in picks {
+                    members.push(set_val_member_at(store.sets[sid], pi, mut tmp).to_vec())
+                }
+                let wrap_tx = !aof.in_tx && aof_enabled(aof) && members.len() > 1
+                if wrap_tx { aof_tx_begin(mut aof) }
+                defer if wrap_tx { aof_tx_commit(mut aof) }
+                out.push_str("*${members.len()}\r\n")
+                for m in members {
+                    let _ = set_rem_member(mut store, key, m, now_ms)?
+                    aof_srem(mut aof, key, m)
+                    bulk(mut out, m)
+                }
+            }
+        },
+        .Srandmember => {
+            if count != 2 && count != 3 { return wrong_arity(mut out, "srandmember") }
+            let with_count = count == 3
+            let req: i64 = if with_count { integer(arg(bytes, spans, 2))? } else { 1 }
+            let .Some(idx) = lookup(mut store, arg(bytes, spans, 1), now_ms) else {
+                if with_count { out.push_str("*0\r\n") } else { write_null(mut out, session.proto) }
+                return
+            }
+            let e = store.entries[idx]
+            if !(e.meta.kind() is .Set) { fail WrongType {} }
+            let sid = e.val_word
+            let n = set_val_len(store.sets[sid])
+            if n == 0 || req == 0 {
+                if with_count { out.push_str("*0\r\n") } else { write_null(mut out, session.proto) }
+                return
+            }
+            let tmp = std.bytes.Bytes.with_capacity(24)
+            let out_start = out.len()
+            let .Some(take) = sample_size(n, req, reply_limit) else {
+                out.push_str("-ERR reply exceeds limit\r\n")
+                return
+            }
+            let chosen: Set<u64> = Set.new()
+            if with_count { out.push_str("*$take\r\n") }
+            for i in 0..take {
+                let pi = sample_index(mut store.evict_rng, mut chosen, n, take, req < 0, i)
+                bulk(mut out, set_val_member_at(store.sets[sid], pi, mut tmp))
+                if check_reply_limit(mut out, out_start, reply_limit) { return }
+            }
+        },
+        .Sunion | .Sinter | .Sdiff => {
+            if count < 2 { return wrong_arity(mut out, cmd_name(cmd)) }
+            let result = SetVal {}
+            let tmp = std.bytes.Bytes.with_capacity(24)
+            let set_ids: Vec<Option<u64>> = Vec.with_capacity(count - 1)
+            for i in 1..count {
+                match lookup(mut store, arg(bytes, spans, i), now_ms) {
+                    .Some(idx) => {
+                        if !(entry_kind(store, idx) is .Set) { fail WrongType {} }
+                        set_ids.push(.Some(store.entries[idx].val_word))
+                    },
+                    .None => set_ids.push(.None),
+                }
+            }
+            if cmd is .Sunion {
+                for opt_sid in set_ids {
+                    if opt_sid is .Some(sid) {
+                        let s = store.sets[sid]
+                        for j in 0..set_val_len(s) {
+                            let _ = set_val_add(mut result, store.sip_key, set_val_member_at(s, j, mut tmp))?
+                            if result.live_bytes + set_val_len(result) * 6 > reply_limit {
+                                out.push_str("-ERR reply exceeds limit\r\n")
+                                return
+                            }
+                        }
+                    }
+                }
+            } else if cmd is .Sinter {
+                let min_k: Option<u64> = .None
+                let min_len: u64 = std.u64.MAX
+                let has_missing = for k in 0..set_ids.len() {
+                    match set_ids[k] {
+                        .Some(sid) => {
+                            let sl = set_val_len(store.sets[sid])
+                            if sl < min_len { min_len = sl; min_k = .Some(k) }
+                        },
+                        .None => break true,
+                    }
+                } else { false }
+                if !has_missing {
+                    if min_k is .Some(mk) {
+                        if set_ids[mk] is .Some(first_sid) {
+                            let s0 = store.sets[first_sid]
+                            for j in 0..set_val_len(s0) {
+                                let m = set_val_member_at(s0, j, mut tmp)
+                                let in_all = for k in 0..set_ids.len() {
+                                    if k == mk { continue }
+                                    match set_ids[k] {
+                                        .Some(ok_sid) => {
+                                            if !set_val_contains(store.sets[ok_sid], store.sip_key, m) { break false }
+                                        },
+                                        .None => break false,
+                                    }
+                                } else { true }
+                                if in_all {
+                                    let _ = set_val_add(mut result, store.sip_key, m)?
+                                    if result.live_bytes + set_val_len(result) * 6 > reply_limit {
+                                        out.push_str("-ERR reply exceeds limit\r\n")
+                                        return
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                if set_ids[0] is .Some(first_sid) {
+                    let s0 = store.sets[first_sid]
+                    for j in 0..set_val_len(s0) {
+                        let m = set_val_member_at(s0, j, mut tmp)
+                        let in_other = for k in 1..set_ids.len() {
+                            if set_ids[k] is .Some(ok_sid) {
+                                if set_val_contains(store.sets[ok_sid], store.sip_key, m) { break true }
+                            }
+                        } else { false }
+                        if !in_other {
+                            let _ = set_val_add(mut result, store.sip_key, m)?
+                            if result.live_bytes + set_val_len(result) * 6 > reply_limit {
+                                out.push_str("-ERR reply exceeds limit\r\n")
+                                return
+                            }
+                        }
+                    }
+                }
+            }
+            let out_start = out.len()
+            let n = set_val_len(result)
+            write_set_header(mut out, n, session.proto)
+            for j in 0..n {
+                bulk(mut out, set_val_member_at(result, j, mut tmp))
+                if check_reply_limit(mut out, out_start, reply_limit) { return }
+            }
+        },
+        .Sscan => {
+            if count < 3 { return wrong_arity(mut out, "sscan") }
+            let .Some(cur) = parse_cursor(bytes, spans, mut out) else { return }
+            let (has_match, pat_idx, scan_count) = parse_scan_opts(bytes, spans, 3)?
+            let pat: [u8] = if has_match { arg(bytes, spans, pat_idx) } else { "" }
+            let .Some(idx) = lookup(mut store, arg(bytes, spans, 1), now_ms) else {
+                out.push_str("*2\r\n$1\r\n0\r\n*0\r\n")
+                return
+            }
+            let e = store.entries[idx]
+            if !(e.meta.kind() is .Set) { fail WrongType {} }
+            let s = store.sets[e.val_word]
+            let n = set_val_len(s)
+            let items = std.bytes.Bytes.new()
+            let emitted: u64 = 0
+            let checked: u64 = 0
+            let tmp = std.bytes.Bytes.with_capacity(24)
+            while cur < n && checked < scan_count {
+                let m = set_val_member_at(s, cur, mut tmp)
+                if !has_match || glob_match(pat, m) {
+                    let elen = bulk_resp_len(m.len())
+                    if emitted > 0 && items.len() + elen + 48 > reply_limit { break }
+                    if emitted == 0 && elen + 48 > reply_limit {
+                        out.push_str("-ERR reply exceeds limit\r\n")
+                        return
+                    }
+                    bulk(mut items, m)
+                    emitted += 1
+                }
+                cur += 1
+                checked += 1
+            }
+            write_scan_reply(if cur >= n { 0 } else { cur }, emitted, items, mut out)
+        },
+
+        .Smove => {
+            if count != 4 { return wrong_arity(mut out, "smove") }
+            let src = arg(bytes, spans, 1)
+            let dst = arg(bytes, spans, 2)
+            let member = arg(bytes, spans, 3)
+            let .Some(sidx) = lookup(mut store, src, now_ms) else {
+                number(mut out, 0)
+                return
+            }
+            if !(entry_kind(store, sidx) is .Set) { fail WrongType {} }
+            // An expired destination can move the source entry.
+            let sid = store.entries[sidx].val_word
+            let same = std.bytes.eq(src, dst)
+            let dst_opt: Option<u64> = if same { .Some(sidx) } else { lookup(mut store, dst, now_ms) }
+            if dst_opt is .Some(didx) && !(entry_kind(store, didx) is .Set) { fail WrongType {} }
+            let .Some(mi) = set_val_index(store.sets[sid], store.sip_key, member) else {
+                number(mut out, 0)
+                return
+            }
+            if same {
+                number(mut out, 1)
+                return
+            }
+            let src_mexp = set_val_member_expiry(store.sets[sid], mi)
+            let growth = set_write_growth(store, dst_opt, dst, bytes, spans[3..4], true, false, src_mexp != NO_EXPIRY)?
+            let dst_has = growth is .None
+            if growth is .Some(est) {
+                if store.max_memory > 0 {
+                    let prot: [Span; 4] = [spans[0], spans[1], spans[0], spans[2]]
+                    ensure_memory_except_spans(mut store, mut aof, est, now_ms, bytes, prot)?
+                }
+            }
+            let dst_is_new = dst_opt is .None
+            let wrap_tx = !aof.in_tx && aof_enabled(aof)
+            if wrap_tx { aof_tx_begin(mut aof) }
+            defer if wrap_tx { aof_tx_commit(mut aof) }
+            let _ = set_rem_member(mut store, src, member, now_ms)?
+            aof_srem(mut aof, src, member)
+            if !dst_has && set_add_member(mut store, dst, member, now_ms)? {
+                if dst_is_new { aof_del(mut aof, dst) }
+                aof_sadd(mut aof, dst, member)
+                if src_mexp != NO_EXPIRY {
+                    if lookup(mut store, dst, now_ms) is .Some(didx2) {
+                        let dsid = store.entries[didx2].val_word
+                        let prev_dexp = store.sets[dsid].member_exp_count
+                        let old_dcost = store.sets[dsid].byte_cost
+                        if store.sets[dsid].is_intset {
+                            set_val_promote(mut store.sets[dsid], store.sip_key)?
+                        }
+                        if set_val_find_bytes(store.sets[dsid], member, hash_key(store.sip_key, member)) is .Some((dmi, _)) {
+                            set_val_set_member_expiry(mut store.sets[dsid], dmi, src_mexp)
+                            aof_sexpire(mut aof, dst, member, wall_expiry(src_mexp, wall_offset_ms))
+                        }
+                        adjust_used_bytes(mut store, old_dcost, store.sets[dsid].byte_cost)
+                        note_set_exp_transition(mut store, prev_dexp, store.sets[dsid].member_exp_count)
+                    }
+                }
+            }
+            number(mut out, 1)
+        },
+        .SinterCard => {
+            if count < 3 { return wrong_arity(mut out, "sintercard") }
+            let nk_i = integer(arg(bytes, spans, 1))?
+            if nk_i <= 0 || 2 + nk_i.to_u64() > count { fail SyntaxError {} }
+            let nk = nk_i.to_u64()
+            let limit: u64 = 0
+            let opt_pos = 2 + nk
+            if opt_pos < count {
+                if opt_pos + 2 != count || !eq_letters(arg(bytes, spans, opt_pos), "limit") { fail SyntaxError {} }
+                let l = integer(arg(bytes, spans, opt_pos + 1))?
+                if l < 0 {
+                    out.push_str("-ERR LIMIT can't be negative\r\n")
+                    return
+                }
+                limit = l.to_u64()
+            }
+            let set_ids: Vec<Option<u64>> = Vec.with_capacity(nk)
+            let min_k: u64 = 0
+            let min_len: u64 = std.u64.MAX
+            let any_missing = false
+            for i in 0..nk {
+                match lookup(mut store, arg(bytes, spans, 2 + i), now_ms) {
+                    .Some(idx) => {
+                        if !(entry_kind(store, idx) is .Set) { fail WrongType {} }
+                        let sid = store.entries[idx].val_word
+                        let sl = set_val_len(store.sets[sid])
+                        if sl < min_len { min_len = sl; min_k = i }
+                        set_ids.push(.Some(sid))
+                    },
+                    .None => {
+                        any_missing = true
+                        set_ids.push(.None)
+                    },
+                }
+            }
+            if any_missing || min_len == 0 {
+                number(mut out, 0)
+                return
+            }
+            let .Some(first_sid) = set_ids[min_k] else {
+                number(mut out, 0)
+                return
+            }
+            let s0 = store.sets[first_sid]
+            let tmp = std.bytes.Bytes.with_capacity(24)
+            let matched: u64 = 0
+            // When limit > 0, walk in strided runs of 16 so every element is visited at most once and early exit triggers quickly.
+            let stride: u64 = if limit > 0 && min_len > 16 { 16 } else { 1 }
+            let phase: u64 = 0
+            while phase < stride {
+                let j = phase
+                while j < min_len {
+                    let m = set_val_member_at(s0, j, mut tmp)
+                    let in_all = for k in 0..nk {
+                        if k == min_k { continue }
+                        match set_ids[k] {
+                            .Some(ok_sid) => {
+                                if !set_val_contains(store.sets[ok_sid], store.sip_key, m) {
+                                    break false
+                                }
+                            },
+                            .None => { break false },
+                        }
+                    } else { true }
+                    if in_all {
+                        matched += 1
+                        if limit > 0 && matched >= limit {
+                            number(mut out, matched.to_i64())
+                            return
+                        }
+                    }
+                    j += stride
+                }
+                phase += 1
+            }
+            number(mut out, matched.to_i64())
+        },
+        .SunionStore | .SinterStore | .SdiffStore => {
+            if count < 3 { return wrong_arity(mut out, cmd_name(cmd)) }
+            let dst = arg(bytes, spans, 1)
+            let result = SetVal {}
+            let tmp = std.bytes.Bytes.with_capacity(24)
+            let set_ids: Vec<Option<u64>> = Vec.with_capacity(count - 2)
+            for i in 2..count {
+                match lookup(mut store, arg(bytes, spans, i), now_ms) {
+                    .Some(idx) => {
+                        if !(entry_kind(store, idx) is .Set) { fail WrongType {} }
+                        set_ids.push(.Some(store.entries[idx].val_word))
+                    },
+                    .None => set_ids.push(.None),
+                }
+            }
+            if cmd is .SunionStore {
+                for opt_sid in set_ids {
+                    if opt_sid is .Some(sid) {
+                        let s = store.sets[sid]
+                        for j in 0..set_val_len(s) {
+                            let _ = set_val_add(mut result, store.sip_key, set_val_member_at(s, j, mut tmp))?
+                        }
+                    }
+                }
+            } else if cmd is .SinterStore {
+                let min_k: Option<u64> = .None
+                let min_len: u64 = std.u64.MAX
+                let has_missing = for k in 0..set_ids.len() {
+                    match set_ids[k] {
+                        .Some(sid) => {
+                            let sl = set_val_len(store.sets[sid])
+                            if sl < min_len { min_len = sl; min_k = .Some(k) }
+                        },
+                        .None => { break true },
+                    }
+                } else { false }
+                if !has_missing {
+                    if min_k is .Some(mk) {
+                        if set_ids[mk] is .Some(first_sid) {
+                            let s0 = store.sets[first_sid]
+                            for j in 0..set_val_len(s0) {
+                                let m = set_val_member_at(s0, j, mut tmp)
+                                let in_all = for k in 0..set_ids.len() {
+                                    if k == mk { continue }
+                                    match set_ids[k] {
+                                        .Some(ok_sid) => {
+                                            if !set_val_contains(store.sets[ok_sid], store.sip_key, m) {
+                                                break false
+                                            }
+                                        },
+                                        .None => { break false },
+                                    }
+                                } else { true }
+                                if in_all {
+                                    let _ = set_val_add(mut result, store.sip_key, m)?
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                if set_ids[0] is .Some(first_sid) {
+                    let s0 = store.sets[first_sid]
+                    for j in 0..set_val_len(s0) {
+                        let m = set_val_member_at(s0, j, mut tmp)
+                        let in_other = for k in 1..set_ids.len() {
+                            if set_ids[k] is .Some(ok_sid) {
+                                if set_val_contains(store.sets[ok_sid], store.sip_key, m) {
+                                    break true
+                                }
+                            }
+                        } else { false }
+                        if !in_other {
+                            let _ = set_val_add(mut result, store.sip_key, m)?
+                        }
+                    }
+                }
+            }
+            let rlen = set_val_len(result)
+            let cost = result.byte_cost
+            prepare_store_result(mut store, mut aof, dst, cost, now_ms)?
+            if rlen > 0 {
+                let sid = alloc_set_slot(mut store, move result)
+                let idx = insert_raw_entry(mut store, dst, .Set, sid.to_u64(), cost, NO_EXPIRY, now_ms)
+                aof_replace_entry(mut aof, store, idx, now_ms, now_ms)
+                note_key_mutated(mut store, dst)
+            }
+            number(mut out, rlen.to_i64())
+        },
+
+        .SaddEx | .Sexpire | .Spexpire | .SexpireAt | .SpexpireAt | .Sttl | .Spttl | .SexpireTime | .SpexpireTime | .Spersist => exec_set_exp_cmd(mut store, session, mut aof, cmd, bytes, spans, now_ms, wall_offset_ms, limits, mut out)?,
+        .SunionCard => {
+            if count < 3 { return wrong_arity(mut out, "sunioncard") }
+            let nkeys_i = integer(arg(bytes, spans, 1))?
+            if nkeys_i <= 0 {
+                out.push_str("-ERR numkeys should be greater than 0\r\n")
+                return
+            }
+            let nkeys = nkeys_i.to_u64()
+            if 2 + nkeys > count { fail SyntaxError {} }
+            let limit: u64 = 0
+            let p = 2 + nkeys
+            if p < count {
+                if p + 2 != count || !eq_letters(arg(bytes, spans, p), "limit") { fail SyntaxError {} }
+                let lv = integer(arg(bytes, spans, p + 1))?
+                if lv < 0 { out.push_str("-ERR LIMIT can't be negative\r\n"); return }
+                limit = lv.to_u64()
+            }
+            let seen: Map<Vec<u8>, bool> = Map.new()
+            let total: u64 = 0
+            let buf = std.bytes.Bytes.new()
+            for ki in 0..nkeys {
+                let k = arg(bytes, spans, 2 + ki)
+                if lookup(mut store, k, now_ms) is .Some(idx) {
+                    if !(entry_kind(store, idx) is .Set) { fail WrongType {} }
+                    let s = store.sets[store.entries[idx].val_word]
+                    for j in 0..set_val_len(s) {
+                        if s.member_exp_count > 0 && s.member_exp[j] != NO_EXPIRY && now_ms >= s.member_exp[j] { continue }
+                        let member = set_val_member_at(s, j, mut buf).to_vec()
+                        if seen.contains(member) { continue }
+                        seen.insert(move member, true)
+                        total += 1
+                        if limit > 0 && total >= limit { number(mut out, limit.to_i64()); return }
+                    }
+                }
+            }
+            number(mut out, total.to_i64())
+        },
+
+        // Sorted Set commands
+        _ => out.push_str("-ERR unknown command\r\n"),
+    }
+}

@@ -1,0 +1,706 @@
+namespace x2b
+
+// Deferred file ops, monitor/tracking hooks, and CLIENT admin subcommands.
+
+@cold
+fn apply_deferred_ops(
+    mut ctrl: ServerControl,
+    mut store: Store,
+    mut aof: Aof,
+    now_ms: i64,
+    wall_offset_ms: i64,
+) needs { std.sys.Fs } {
+    if ctrl.appendonly_toggle is .Some(want_on) {
+        ctrl.appendonly_toggle = .None
+        ctrl.last_config_err = ""
+        if want_on && !aof_enabled(aof) {
+            let target = if !ctrl.aof_path.is_empty() {
+                ctrl.aof_path.clone()
+            } else {
+                rdb_join_path(ctrl.rdb_dir, ctrl.aof_filename)
+            }
+            aof.path = target.clone()
+            try {
+                install_aof_snapshot(mut aof, store, ctrl.extra_dbs, now_ms, now_ms + wall_offset_ms)?
+                ctrl.aof_path = target
+                aof.gen += 1
+            } catch {
+                AofError { message } => { ctrl.last_config_err = message },
+            }
+        } else if !want_on && aof_enabled(aof) {
+            aof.gen += 1
+            if !aof.compact_stream.active { aof.bg_compact_inflight = false }
+            aof.rewriting = false
+            aof.rewrite_buf.clear()
+            aof.bg_compact_inflight = false
+            if aof.compact_stream.active { bg_reset_scans(mut store, mut ctrl.extra_dbs) }
+            aof.compact_stream.active = false
+            let finished = try { aof_finish(mut aof)?; true } catch {
+                AofError { message } => {
+                    ctrl.last_config_err = message.clone()
+                    aof.aof_last_err = message
+                    false
+                },
+            }
+            if finished {
+                let old = std.mem.replace(mut aof.fd, .None)
+                match move old {
+                    .Some(h) => std.sys.Fs.close_quiet(move h),
+                    .None => (),
+                }
+                journal_clear(mut aof.journal)
+                aof.rec_buf.clear()
+                aof.tx_buf.clear()
+                aof.in_tx = false
+                aof.dirty = false
+                aof.compact_requested = false
+                aof.aof_write_err = false
+                aof.aof_last_err = ""
+            }
+        }
+    }
+    if ctrl.acl_save_pending {
+        ctrl.acl_save_pending = false
+        ctrl.last_acl_err = ""
+        if !ctrl.acl_file.is_empty() {
+            ctrl.file_op_seq += 1
+            try {
+                let text = acl_format_file(ctrl.acl)?
+                write_file_atomic(ctrl.acl_file, text, ctrl.file_op_seq)?
+            } catch {
+                std.Malformed { .. } => { ctrl.last_acl_err = "failed to encode ACL file" },
+                err => { ctrl.last_acl_err = err.kind.message() },
+            }
+        }
+    }
+    if ctrl.acl_load_pending {
+        ctrl.acl_load_pending = false
+        ctrl.last_acl_err = ""
+        if !ctrl.acl_file.is_empty() {
+            try {
+                let text = std.sys.Fs.read_text(ctrl.acl_file)?
+                acl_load_from_text(mut ctrl.acl, text)?
+            } catch {
+                std.Malformed { .. } => { ctrl.last_acl_err = "invalid UTF-8 in ACL file" },
+                ConfigError { message } => { ctrl.last_acl_err = message },
+                err => { ctrl.last_acl_err = err.kind.message() },
+            }
+        }
+    }
+    if ctrl.config_rewrite_pending {
+        ctrl.config_rewrite_pending = false
+        ctrl.last_config_err = ""
+        if !ctrl.config_path.is_empty() {
+            ctrl.file_op_seq += 1
+            let text = config_format_rewrite(store, aof, ctrl)
+            try { write_file_atomic(ctrl.config_path, text, ctrl.file_op_seq)? } catch {
+                err => { ctrl.last_config_err = err.kind.message() },
+            }
+        }
+    }
+}
+
+@cold
+fn slowlog_record(
+    mut ctrl: ServerControl,
+    bytes: [u8],
+    spans: [Span],
+    ts_sec: i64,
+    dur_us: i64,
+    client_name: [u8],
+) {
+    if ctrl.slowlog_max_len == 0 { return }
+    let args: Vec<Vec<u8>> = []
+    let cap_n = if spans.len() > 32 { 32 } else { spans.len() }
+    for i in 0..cap_n {
+        let a = arg(bytes, spans, i)
+        let take = if a.len() > 128 { 128 } else { a.len() }
+        args.push(a[0..take].to_vec())
+    }
+    let id = ctrl.slowlog_next_id
+    ctrl.slowlog_next_id += 1
+    let entry = SlowLogEntry { id, ts_sec, dur_us, args: move args, client_name: client_name.to_vec() }
+    if ctrl.slowlog.len() < ctrl.slowlog_max_len {
+        ctrl.slowlog.push(move entry)
+    } else {
+        ctrl.slowlog[ctrl.slowlog_head] = move entry
+        ctrl.slowlog_head = (ctrl.slowlog_head + 1) % ctrl.slowlog_max_len
+    }
+}
+
+@cold
+priv fn exec_slowlog_cmd(
+    mut ctrl: ServerControl,
+    bytes: [u8],
+    spans: [Span],
+    mut out: std.bytes.Bytes,
+) fails { InvalidInteger } {
+    let count = spans.len()
+    if count < 2 { return wrong_arity(mut out, "slowlog") }
+    let sub = arg(bytes, spans, 1)
+    if eq_letters(sub, "len") {
+        if count != 2 { return wrong_arity(mut out, "slowlog|len") }
+        number(mut out, ctrl.slowlog.len().to_i64())
+    } else if eq_letters(sub, "reset") {
+        if count != 2 { return wrong_arity(mut out, "slowlog|reset") }
+        ctrl.slowlog.clear()
+        ctrl.slowlog_head = 0
+        out.push_str("+OK\r\n")
+    } else if eq_letters(sub, "get") {
+        if count > 3 { return wrong_arity(mut out, "slowlog|get") }
+        let want: i64 = if count == 3 { integer(arg(bytes, spans, 2))? } else { 10 }
+        let total = ctrl.slowlog.len()
+        let take: u64 = if want < 0 || want.to_u64() > total { total } else { want.to_u64() }
+        let out_start = out.len()
+        out.push_str("*$take\r\n")
+        for k in 0..take {
+            let e = ctrl.slowlog[(ctrl.slowlog_head + total - 1 - k) % total]
+            out.push_str("*6\r\n")
+            number(mut out, e.id.to_i64())
+            number(mut out, e.ts_sec)
+            number(mut out, e.dur_us)
+            out.push_str("*${e.args.len()}\r\n")
+            for a in e.args {
+                bulk(mut out, a)
+            }
+            out.push_str("$11\r\n127.0.0.1:0\r\n")
+            bulk(mut out, e.client_name)
+            if check_reply_limit(mut out, out_start, ctrl.limits.reply_limit) { return }
+        }
+    } else if short_label(sub) is .Some(raw_sub) {
+        out.push_str("-ERR unknown subcommand '$raw_sub'. Try SLOWLOG HELP.\r\n")
+    } else {
+        out.push_str("-ERR unknown subcommand. Try SLOWLOG HELP.\r\n")
+    }
+}
+
+@cold
+priv fn emit_monitor_push(
+    mut pubsub: PubSub,
+    session: Session,
+    bytes: [u8],
+    spans: [Span],
+    stats: ServerStats,
+) {
+    let sec = stats.wall_us / 1000000
+    let usec = stats.wall_us % 1000000
+    let uabs = if usec < 0 { 0 - usec } else { usec }
+    let line = std.bytes.Bytes.new()
+    line.push_str("+$sec.")
+    if uabs < 100000 { line.push_byte('0') }
+    if uabs < 10000 { line.push_byte('0') }
+    if uabs < 1000 { line.push_byte('0') }
+    if uabs < 100 { line.push_byte('0') }
+    if uabs < 10 { line.push_byte('0') }
+    line.push_str("$uabs [${session.db} client:${session.id}]")
+    for sp in spans {
+        if line.len() >= MONITOR_MAX_LINE - 8 { break }
+        line.push_str(" \"")
+        let a = bytes[sp.start..sp.end]
+        for b in a {
+            if line.len() >= MONITOR_MAX_LINE - 4 { break }
+            if b == '"' || b == '\\' {
+                line.push_byte('\\')
+                line.push_byte(b)
+            } else if b >= 32u8 && b <= 126u8 {
+                line.push_byte(b)
+            } else {
+                line.push_byte('.')
+            }
+        }
+        line.push_byte('"')
+    }
+    line.push_str("\r\n")
+    for mid in pubsub.monitors {
+        if mid != session.id {
+            pubsub.raw_pushes.push(RawPush { target: mid, payload: line.view_of().to_vec() })
+        }
+    }
+}
+
+@cold
+priv fn emit_keyspace_event(
+    mut pubsub: PubSub,
+    db: u8,
+    flags: u32,
+    category: u32,
+    event_name: str,
+    key: [u8],
+) {
+    if (flags & category) == 0u32 { return }
+    if (flags & NOTIFY_K) != 0u32 {
+        let ch = std.bytes.Bytes.new()
+        ch.push_str("__keyspace@${db}__:")
+        ch.push_bytes(key)
+        let _ = pubsub_publish(mut pubsub, ch, event_name)
+    }
+    if (flags & NOTIFY_E) != 0u32 {
+        let ch = std.bytes.Bytes.new()
+        ch.push_str("__keyevent@${db}__:")
+        ch.push_str(event_name)
+        let _ = pubsub_publish(mut pubsub, ch, key)
+    }
+}
+
+priv fn client_meta_index(metas: [ClientMeta], cid: u64) -> Option<u64> {
+    for i in 0..metas.len() {
+        if metas[i].id == cid { return .Some(i) }
+    }
+    .None
+}
+
+fn client_meta_add_addr(mut ctrl: ServerControl, cid: u64, now_ms: i64, addr: str) {
+    ctrl.clients_meta.push(ClientMeta { id: cid, age_start_ms: now_ms, addr: addr.clone() })
+}
+
+fn client_meta_remove(mut ctrl: ServerControl, cid: u64) {
+    if client_meta_index(ctrl.clients_meta, cid) is .Some(i) {
+        let last = ctrl.clients_meta.len() - 1
+        if i != last {
+            ctrl.clients_meta.swap(i, last)
+        }
+        ctrl.clients_meta.truncate(last)
+    }
+}
+
+priv fn client_meta_update_name(mut ctrl: ServerControl, cid: u64, name: [u8]) {
+    if client_meta_index(ctrl.clients_meta, cid) is .Some(i) {
+        ctrl.clients_meta[i].name = name.to_vec()
+    }
+}
+
+priv fn client_meta_update_db(mut ctrl: ServerControl, cid: u64, db: u8) {
+    if client_meta_index(ctrl.clients_meta, cid) is .Some(i) {
+        ctrl.clients_meta[i].db = db
+    }
+}
+
+priv fn client_meta_update_proto(mut ctrl: ServerControl, cid: u64, proto: Proto) {
+    if client_meta_index(ctrl.clients_meta, cid) is .Some(i) {
+        ctrl.clients_meta[i].proto = proto
+    }
+}
+
+priv fn client_meta_update_flags(mut ctrl: ServerControl, cid: u64, no_evict: bool, no_touch: bool) {
+    if client_meta_index(ctrl.clients_meta, cid) is .Some(i) {
+        ctrl.clients_meta[i].no_evict = no_evict
+        ctrl.clients_meta[i].no_touch = no_touch
+    }
+}
+
+priv fn client_meta_proto(ctrl: ServerControl, cid: u64) -> Proto {
+    match client_meta_index(ctrl.clients_meta, cid) {
+        .Some(i) => ctrl.clients_meta[i].proto,
+        .None => .Resp2,
+    }
+}
+
+priv fn tracking_format_push(proto: Proto, key: [u8]) -> Vec<u8> {
+    let buf = std.bytes.Bytes.new()
+    if proto is .Resp3 {
+        buf.push_str(">2\r\n$10\r\ninvalidate\r\n*1\r\n")
+    } else {
+        buf.push_str("*2\r\n$10\r\ninvalidate\r\n*1\r\n")
+    }
+    bulk(mut buf, key)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn tracking_format_flush_push(proto: Proto) -> Vec<u8> {
+    let buf = std.bytes.Bytes.new()
+    if proto is .Resp3 {
+        buf.push_str(">2\r\n$10\r\ninvalidate\r\n_\r\n")
+    } else {
+        buf.push_str("*2\r\n$10\r\ninvalidate\r\n$-1\r\n")
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+@cold
+priv fn tracking_record_read_with_hash(mut pubsub: PubSub, ctrl: ServerControl, session: Session, key: [u8], kh: u64) {
+    if !session.tracking { return }
+    if session.tracking_bcast { return }
+    if session.tracking_optin && !(session.caching_next is .Yes) { return }
+    if session.tracking_optout && session.caching_next is .No { return }
+    let idx_opt: Option<u64> = try { .Some(pubsub.tracking_keys.index_of(kh)?) } catch { std.NotFound {} => .None }
+    match idx_opt {
+        .Some(idx) => {
+            let already = for cid in pubsub.tracking_keys.values_view()[idx] { if cid == session.id { break true } } else { false }
+            if !already {
+                let vals = pubsub.tracking_keys.values_view_mut()
+                vals[idx].push(session.id)
+            }
+        },
+        .None => {
+            if pubsub.tracking_keys.len() >= TRACKING_MAX_KEYS {
+                let notified: Vec<u64> = []
+                let keys_n: Vec<u64> = []
+                for cid in pubsub.tracking_noloop.keys_view() { keys_n.push(cid) }
+                for cid in keys_n {
+                    let dup = for n in notified { if n == cid { break true } } else { false }
+                    if dup { continue }
+                    let is_bcast = for tb in pubsub.tracking_bcast { if tb.client_id == cid { break true } } else { false }
+                    if is_bcast { continue }
+                    let proto = client_meta_proto(ctrl, cid)
+                    pubsub.raw_pushes.push(RawPush { target: cid, payload: tracking_format_flush_push(proto) })
+                    notified.push(cid)
+                }
+                pubsub.tracking_keys.clear()
+            }
+            pubsub.tracking_keys.insert(kh, [session.id])
+        },
+    }
+}
+
+@cold
+priv fn tracking_record_read(mut pubsub: PubSub, ctrl: ServerControl, sip_key: std.crypto.SipKey, session: Session, key: [u8]) {
+    tracking_record_read_with_hash(mut pubsub, ctrl, session, key, hash_key(sip_key, key))
+}
+
+@cold
+priv fn tracking_on_mutate_with_hash(
+    mut pubsub: PubSub,
+    ctrl: ServerControl,
+    sender_id: u64,
+    key: [u8],
+    kh: u64,
+) {
+    let notified: Vec<u64> = []
+    if pubsub.tracking_keys.remove(kh) is .Some(cids) {
+        for cid in cids {
+            let noloop = try { pubsub.tracking_noloop.get(cid)? } catch { std.NotFound {} => false }
+            if cid == sender_id && noloop { continue }
+            let proto = client_meta_proto(ctrl, cid)
+            pubsub.raw_pushes.push(RawPush { target: cid, payload: tracking_format_push(proto, key) })
+            notified.push(cid)
+        }
+    }
+    for tb in pubsub.tracking_bcast {
+        if tb.client_id == sender_id && tb.noloop { continue }
+        if key.len() < tb.prefix.len() { continue }
+        if !std.bytes.eq(key[0..tb.prefix.len()], tb.prefix) { continue }
+        let dup = for n in notified { if n == tb.client_id { break true } } else { false }
+        if dup { continue }
+        let proto = client_meta_proto(ctrl, tb.client_id)
+        pubsub.raw_pushes.push(RawPush { target: tb.client_id, payload: tracking_format_push(proto, key) })
+        notified.push(tb.client_id)
+    }
+}
+
+@cold
+priv fn tracking_on_mutate(
+    mut pubsub: PubSub,
+    ctrl: ServerControl,
+    sip_key: std.crypto.SipKey,
+    sender_id: u64,
+    key: [u8],
+) {
+    tracking_on_mutate_with_hash(mut pubsub, ctrl, sender_id, key, hash_key(sip_key, key))
+}
+
+@cold
+priv fn drain_store_events(evicted: [Vec<u8>], sip_key: std.crypto.SipKey, mut pubsub: PubSub, ctrl: ServerControl, db: u8) {
+    if evicted.is_empty() { return }
+    for ek in evicted {
+        if pubsub.tracking_active > 0 {
+            tracking_on_mutate(mut pubsub, ctrl, sip_key, 0, ek)
+        }
+        if (ctrl.notify_flags & (NOTIFY_K | NOTIFY_E)) != 0u32 {
+            emit_keyspace_event(mut pubsub, db, ctrl.notify_flags, NOTIFY_G, "expired", ek)
+        }
+    }
+}
+
+@cold
+priv fn tracking_invalidate_all(mut pubsub: PubSub, ctrl: ServerControl, sender_id: u64) {
+    let notified: Vec<u64> = []
+    let keys_n: Vec<u64> = []
+    for cid in pubsub.tracking_noloop.keys_view() { keys_n.push(cid) }
+    let vals_n = pubsub.tracking_noloop.values_view()
+    for i in 0..keys_n.len() {
+        let cid = keys_n[i]
+        if cid == sender_id && vals_n[i] { continue }
+        let proto = client_meta_proto(ctrl, cid)
+        pubsub.raw_pushes.push(RawPush { target: cid, payload: tracking_format_flush_push(proto) })
+        notified.push(cid)
+    }
+    for tb in pubsub.tracking_bcast {
+        if tb.client_id == sender_id && tb.noloop { continue }
+        let dup = for n in notified { if n == tb.client_id { break true } } else { false }
+        if dup { continue }
+        let proto = client_meta_proto(ctrl, tb.client_id)
+        pubsub.raw_pushes.push(RawPush { target: tb.client_id, payload: tracking_format_flush_push(proto) })
+        notified.push(tb.client_id)
+    }
+    pubsub.tracking_keys.clear()
+}
+
+@cold
+priv fn exec_client_admin(
+    mut session: Session,
+    mut pubsub: PubSub,
+    mut ctrl: ServerControl,
+    bytes: [u8],
+    spans: [Span],
+    now_ms: i64,
+    mut out: std.bytes.Bytes,
+) fails { SyntaxError, InvalidInteger } {
+    let count = spans.len()
+    let sub = arg(bytes, spans, 1)
+    if eq_letters(sub, "list") {
+        let filter_ids: Vec<u64> = []
+        if count > 2 {
+            if !eq_letters(arg(bytes, spans, 2), "id") || count < 4 { fail SyntaxError {} }
+            for i in 3..count {
+                let id_v = integer(arg(bytes, spans, i))?
+                if id_v < 0 { fail SyntaxError {} }
+                filter_ids.push(id_v.to_u64())
+            }
+        }
+        let buf = std.bytes.Bytes.new()
+        for m in ctrl.clients_meta {
+            if !filter_ids.is_empty() {
+                let found = for fi in filter_ids { if fi == m.id { break true } } else { false }
+                if !found { continue }
+            }
+            let age_s = if now_ms > m.age_start_ms { (now_ms - m.age_start_ms) / 1000 } else { 0 }
+            let live_sub = pubsub_client_sub_count(pubsub, m.id)
+            buf.push_str("id=${m.id} addr=${m.addr} name=")
+            buf.push_bytes(m.name)
+            buf.push_str(" age=$age_s db=${m.db} sub=$live_sub")
+            if m.no_evict { buf.push_str(" no-evict=1") }
+            if m.no_touch { buf.push_str(" no-touch=1") }
+            buf.push_byte('\n')
+            if buf.len() + 64 > ctrl.limits.reply_limit {
+                out.push_str("-ERR reply exceeds limit\r\n")
+                return
+            }
+        }
+        bulk(mut out, buf)
+    } else if eq_letters(sub, "kill") {
+        if count < 4 || !eq_letters(arg(bytes, spans, 2), "id") { fail SyntaxError {} }
+        let target_i = integer(arg(bytes, spans, 3))?
+        if target_i < 0 { fail SyntaxError {} }
+        let target_id = target_i.to_u64()
+        let skipme = true
+        if count > 4 {
+            if count != 6 || !eq_letters(arg(bytes, spans, 4), "skipme") { fail SyntaxError {} }
+            let sv = arg(bytes, spans, 5)
+            if eq_letters(sv, "yes") { skipme = true }
+            else if eq_letters(sv, "no") { skipme = false }
+            else { fail SyntaxError {} }
+        }
+        if target_id == session.id && skipme {
+            number(mut out, 0)
+            return
+        }
+        if client_meta_index(ctrl.clients_meta, target_id) is .Some(_) {
+            ctrl.kill_ids.push(target_id)
+            number(mut out, 1)
+        } else {
+            number(mut out, 0)
+        }
+    } else if eq_letters(sub, "pause") {
+        if count != 3 && count != 4 { return wrong_arity(mut out, "client|pause") }
+        let dur_ms = integer(arg(bytes, spans, 2))?
+        if dur_ms < 0 {
+            out.push_str("-ERR timeout is negative\r\n")
+            return
+        }
+        let write_only = false
+        if count == 4 {
+            let mode = arg(bytes, spans, 3)
+            if eq_letters(mode, "write") { write_only = true }
+            else if eq_letters(mode, "all") { write_only = false }
+            else { fail SyntaxError {} }
+        }
+        ctrl.pause_until_ms = now_ms + dur_ms
+        ctrl.pause_write_only = write_only
+        out.push_str("+OK\r\n")
+    } else if eq_letters(sub, "unpause") {
+        if count != 2 { return wrong_arity(mut out, "client|unpause") }
+        ctrl.pause_until_ms = 0
+        ctrl.pause_write_only = false
+        out.push_str("+OK\r\n")
+    } else if eq_letters(sub, "unblock") {
+        if count != 3 && count != 4 { return wrong_arity(mut out, "client|unblock") }
+        let target_i = integer(arg(bytes, spans, 2))?
+        if target_i < 0 { fail SyntaxError {} }
+        let target_id = target_i.to_u64()
+        let as_error = false
+        if count == 4 {
+            let mode = arg(bytes, spans, 3)
+            if eq_letters(mode, "timeout") { as_error = false }
+            else if eq_letters(mode, "error") { as_error = true }
+            else { fail SyntaxError {} }
+        }
+        let found_proto: Option<Proto> = for w in ctrl.blocked.waiters {
+            if w.client_id == target_id { break .Some(w.proto) }
+        } else { .None }
+        match found_proto {
+            .None => number(mut out, 0),
+            .Some(wproto) => {
+                let wake = std.bytes.Bytes.new()
+                if as_error {
+                    wake.push_str("-UNBLOCKED client unblocked via CLIENT UNBLOCK\r\n")
+                } else {
+                    write_block_null(mut wake, wproto)
+                }
+                ctrl.blocked.wake_replies.push(RawPush { target: target_id, payload: std.bytes.Bytes.into_vec(move wake) })
+                ctrl.blocked.unblocked_ids.push(target_id)
+                block_remove_client(mut ctrl.blocked, target_id)
+                number(mut out, 1)
+            },
+        }
+    } else if eq_letters(sub, "reply") {
+        if count != 3 { return wrong_arity(mut out, "client|reply") }
+        let mode = arg(bytes, spans, 2)
+        if eq_letters(mode, "on") {
+            session.reply_mode = .On
+            out.push_str("+OK\r\n")
+        } else if eq_letters(mode, "off") {
+            session.reply_mode = .Off
+        } else if eq_letters(mode, "skip") {
+            session.reply_mode = .Skip
+        } else {
+            fail SyntaxError {}
+        }
+    } else if eq_ascii_ci(sub, "no-evict") {
+        if count != 3 { return wrong_arity(mut out, "client|no-evict") }
+        let mode = arg(bytes, spans, 2)
+        if eq_letters(mode, "on") { session.no_evict = true }
+        else if eq_letters(mode, "off") { session.no_evict = false }
+        else { fail SyntaxError {} }
+        client_meta_update_flags(mut ctrl, session.id, session.no_evict, session.no_touch)
+        out.push_str("+OK\r\n")
+    } else if eq_ascii_ci(sub, "no-touch") {
+        if count != 3 { return wrong_arity(mut out, "client|no-touch") }
+        let mode = arg(bytes, spans, 2)
+        if eq_letters(mode, "on") { session.no_touch = true }
+        else if eq_letters(mode, "off") { session.no_touch = false }
+        else { fail SyntaxError {} }
+        client_meta_update_flags(mut ctrl, session.id, session.no_evict, session.no_touch)
+        out.push_str("+OK\r\n")
+    } else if eq_letters(sub, "trackinginfo") {
+        if count != 2 { return wrong_arity(mut out, "client|trackinginfo") }
+        let flags: Vec<str> = []
+        if session.tracking {
+            flags.push("on")
+            if session.tracking_bcast { flags.push("bcast") }
+            if session.tracking_optin { flags.push("optin") }
+            if session.tracking_optout { flags.push("optout") }
+            if session.tracking_optin || session.tracking_optout {
+                match session.caching_next {
+                    .Yes => flags.push("caching-yes"),
+                    .No => flags.push("caching-no"),
+                    .Default => (),
+                }
+            }
+            let noloop = try { pubsub.tracking_noloop.get(session.id)? } catch { std.NotFound {} => false }
+            if noloop { flags.push("noloop") }
+        } else {
+            flags.push("off")
+        }
+        let prefixes: Vec<Vec<u8>> = []
+        for tb in pubsub.tracking_bcast {
+            if tb.client_id == session.id && !tb.prefix.is_empty() {
+                prefixes.push(tb.prefix.clone())
+            }
+        }
+        write_map_header(mut out, 3, session.proto)
+        bulk(mut out, "flags")
+        out.push_str("*${flags.len()}\r\n")
+        for f in flags { bulk(mut out, f) }
+        bulk(mut out, "redirect")
+        number(mut out, -1)
+        bulk(mut out, "prefixes")
+        out.push_str("*${prefixes.len()}\r\n")
+        for pf in prefixes { bulk(mut out, pf) }
+    } else if eq_letters(sub, "tracking") {
+        if count < 3 { return wrong_arity(mut out, "client|tracking") }
+        let mode = arg(bytes, spans, 2)
+        if eq_letters(mode, "off") {
+            if count != 3 { fail SyntaxError {} }
+            pubsub_remove_tracking(mut pubsub, session.id)
+            session.tracking = false
+            session.tracking_bcast = false
+            session.tracking_optin = false
+            session.tracking_optout = false
+            session.caching_next = .Default
+            out.push_str("+OK\r\n")
+            return
+        }
+        if !eq_letters(mode, "on") { fail SyntaxError {} }
+        let bcast = false
+        let optin = false
+        let optout = false
+        let noloop = false
+        let prefixes: Vec<Vec<u8>> = []
+        let p: u64 = 3
+        while p < count {
+            let opt = arg(bytes, spans, p)
+            if eq_letters(opt, "bcast") { bcast = true; p += 1 }
+            else if eq_letters(opt, "optin") { optin = true; p += 1 }
+            else if eq_letters(opt, "optout") { optout = true; p += 1 }
+            else if eq_letters(opt, "noloop") { noloop = true; p += 1 }
+            else if eq_letters(opt, "prefix") {
+                if p + 1 >= count { fail SyntaxError {} }
+                prefixes.push(arg(bytes, spans, p + 1).to_vec())
+                p += 2
+            } else {
+                fail SyntaxError {}
+            }
+        }
+        if optin && optout {
+            out.push_str("-ERR You can't specify both OPTIN and OPTOUT.\r\n")
+            return
+        }
+        if bcast && (optin || optout) {
+            out.push_str("-ERR BCAST option cannot be used with OPTIN or OPTOUT.\r\n")
+            return
+        }
+        if !prefixes.is_empty() && !bcast {
+            out.push_str("-ERR PREFIX option requires BCAST mode to be enabled.\r\n")
+            return
+        }
+        pubsub_remove_tracking(mut pubsub, session.id)
+        if bcast {
+            if prefixes.is_empty() {
+                pubsub.tracking_bcast.push(TrackBcast { client_id: session.id, prefix: [], noloop })
+            } else {
+                for pf in prefixes {
+                    pubsub.tracking_bcast.push(TrackBcast { client_id: session.id, prefix: pf.clone(), noloop })
+                }
+            }
+        } else {
+            pubsub.tracking_noloop.insert(session.id, noloop)
+        }
+        pubsub.tracking_active += 1
+        session.tracking = true
+        session.tracking_bcast = bcast
+        session.tracking_optin = optin
+        session.tracking_optout = optout
+        session.caching_next = .Default
+        out.push_str("+OK\r\n")
+    } else if eq_letters(sub, "caching") {
+        if count != 3 { return wrong_arity(mut out, "client|caching") }
+        if !session.tracking || (!session.tracking_optin && !session.tracking_optout) {
+            out.push_str("-ERR CLIENT CACHING can be called only when the client is in tracking mode with OPTIN or OPTOUT option enabled\r\n")
+            return
+        }
+        let v = arg(bytes, spans, 2)
+        if eq_letters(v, "yes") {
+            session.caching_next = .Yes
+            out.push_str("+OK\r\n")
+        } else if eq_letters(v, "no") {
+            session.caching_next = .No
+            out.push_str("+OK\r\n")
+        } else {
+            fail SyntaxError {}
+        }
+    } else if short_label(sub) is .Some(raw_sub) {
+        out.push_str("-ERR unknown subcommand '$raw_sub'. Try CLIENT HELP.\r\n")
+    } else {
+        out.push_str("-ERR unknown subcommand. Try CLIENT HELP.\r\n")
+    }
+}

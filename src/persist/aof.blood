@@ -1,0 +1,568 @@
+namespace x2b
+
+// AOF state, locking, flush policies, group commit, and compaction driver.
+
+// Binary AOF records frame a 32-bit CRC32C and a tag-packed length header.
+// Multi-step mutations wrap records in TAG_TX (single CRC32C) or TAG_TX_BEGIN/END.
+
+priv const TAG_PUT: u8 = 1u8
+priv const TAG_DEL: u8 = 2u8
+priv const TAG_EXPIRE: u8 = 3u8
+priv const TAG_PERSIST: u8 = 4u8
+priv const TAG_CLEAR: u8 = 5u8
+priv const TAG_MSET: u8 = 6u8
+priv const TAG_MDEL: u8 = 7u8
+priv const TAG_PUT_INT: u8 = 8u8
+priv const TAG_TX: u8 = 9u8
+priv const TAG_RENAME: u8 = 10u8
+priv const TAG_HSET: u8 = 11u8
+priv const TAG_HDEL: u8 = 12u8
+priv const TAG_LPUSH: u8 = 13u8
+priv const TAG_RPUSH: u8 = 14u8
+priv const TAG_LPOP: u8 = 15u8
+priv const TAG_RPOP: u8 = 16u8
+priv const TAG_LSET: u8 = 17u8
+priv const TAG_LTRIM: u8 = 18u8
+priv const TAG_LREM: u8 = 19u8
+priv const TAG_LMOVE: u8 = 20u8
+priv const TAG_SADD: u8 = 21u8
+priv const TAG_SREM: u8 = 22u8
+priv const TAG_ZADD: u8 = 23u8
+priv const TAG_ZREM: u8 = 24u8
+priv const TAG_TX_BEGIN: u8 = 25u8
+priv const TAG_TX_END: u8 = 26u8
+priv const TAG_HEXPIRE: u8 = 27u8
+priv const TAG_HPERSIST: u8 = 28u8
+priv const TAG_LINSERT: u8 = 29u8
+priv const TAG_PFADD: u8 = 30u8
+priv const TAG_PFSET: u8 = 31u8
+priv const TAG_SELECT: u8 = 32u8
+priv const TAG_SWAPDB: u8 = 33u8
+priv const TAG_XADD: u8 = 34u8
+priv const TAG_XDEL: u8 = 35u8
+priv const TAG_XTRIM: u8 = 36u8
+priv const TAG_XSETID: u8 = 37u8
+priv const TAG_XGROUP: u8 = 38u8
+priv const TAG_XGROUP_DELIVER: u8 = 39u8
+priv const TAG_XACK: u8 = 40u8
+priv const TAG_XCLAIM: u8 = 41u8
+priv const TAG_VADD: u8 = 42u8
+priv const TAG_VREM: u8 = 43u8
+priv const TAG_VSETATTR: u8 = 44u8
+priv const TAG_FUNC_LOAD: u8 = 45u8
+priv const TAG_FUNC_DEL: u8 = 46u8
+priv const TAG_FUNC_FLUSH: u8 = 47u8
+priv const TAG_ARSET: u8 = 48u8
+priv const TAG_ARDEL: u8 = 49u8
+priv const TAG_ARDELRANGE: u8 = 50u8
+priv const TAG_ARINSERT: u8 = 51u8
+priv const TAG_ARTRIM: u8 = 52u8
+priv const TAG_ARCURSOR: u8 = 53u8
+priv const TAG_ARRING: u8 = 54u8
+priv const TAG_SEXPIRE: u8 = 55u8
+priv const TAG_SPERSIST: u8 = 56u8
+priv const TAG_XIDMP: u8 = 57u8
+priv const LEN_MASK: u32 = 0x003fffffu32
+priv const LEN_TAG_SHIFT: u32 = 22u32
+priv const MAX_RECORD_LEN: u64 = 134217728
+priv const MAX_TX_RECORD_LEN: u64 = 134217728
+priv const REWRITE_BUF_MAX_BYTES: u64 = 67108864
+priv const SYNC_INTERVAL_MS: i64 = 1000
+const DEFAULT_AUTO_COMPACT_BYTES: u64 = 67108864
+
+@derive(Copy)
+enum SyncPolicy {
+    Always,
+    EverySec,
+    No,
+}
+
+struct CorruptLog {
+    reason: str,
+}
+
+struct AofError {
+    message: str,
+}
+
+struct CompactStream {
+    active: bool = false,
+    db_idx: u8 = 0u8,
+    selected_db: u8 = 0u8,
+    wrote_funcs: bool = false,
+    chunk_buf: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+linear struct Aof {
+    fd: Option<std.os.Fd>,
+    path: str,
+    journal: Journal = Journal {},
+    rec_buf: std.bytes.Bytes = std.bytes.Bytes.new(),
+    sync: SyncPolicy,
+    last_sync_ms: i64,
+    file_bytes: u64,
+    base_bytes: u64,
+    auto_compact_min_bytes: u64,
+    compact_requested: bool,
+    dirty: bool,
+    in_tx: bool,
+    tx_buf: std.bytes.Bytes,
+    rewriting: bool = false,
+    rewrite_buf: std.bytes.Bytes = std.bytes.Bytes.new(),
+    rewrite_start_db: u8 = 0u8,
+    bg_sync_inflight: bool = false,
+    bg_compact_inflight: bool = false,
+    async_mode: bool = false,
+    write_seq: u64 = 0,
+    sync_seq: u64 = 0,
+    gen: u64 = 0,
+    created_empty: bool = false,
+    compact_retry_at_ms: i64 = 0,
+    current_db: u8 = 0u8,
+    funcs: Vec<FuncAofEntry> = [],
+    backup_active: bool = false,
+    backup_delta: std.bytes.Bytes = std.bytes.Bytes.new(),
+    aof_write_err: bool = false,
+    aof_last_err: str = "",
+    compact_stream: CompactStream = CompactStream {},
+}
+
+priv fn push_header(mut out: std.bytes.Bytes) {
+    out.push_byte('X')
+    out.push_byte('2')
+    out.push_byte('B')
+    out.push_byte('A')
+    out.push_byte('O')
+    out.push_byte('F')
+    out.push_byte(0u8)
+    out.push_byte(1u8)
+}
+
+priv fn has_header(bytes: [u8]) -> bool {
+    if bytes.len() < 8 { return false }
+    bytes[0] == 'X' && bytes[1] == '2' && bytes[2] == 'B' && bytes[3] == 'A'
+        && bytes[4] == 'O' && bytes[5] == 'F' && bytes[6] == 0u8 && bytes[7] == 1u8
+}
+
+priv fn sync_parent_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = try { std.path.parent(path)? } catch { std.NotFound {} => "." }
+    try {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+    } catch {
+        err => {
+            if err.kind is .Invalid { return }
+            if err.kind is .Other(code) {
+                if code == std.os.EINVAL || code == std.os.EROFS || code == std.os.ENOSYS { return }
+            }
+            fail err
+        },
+    }
+}
+
+@inline
+priv fn aof_commit_rec(mut aof: Aof) {
+    if aof.rec_buf.is_empty() { return }
+    if aof.backup_active { aof.backup_delta.push_bytes(aof.rec_buf) }
+    journal_append(mut aof.journal, aof.rec_buf)
+    aof.rec_buf.clear()
+}
+
+fn aof_disabled() -> Aof {
+    Aof {
+        fd: .None,
+        path: "",
+        sync: .No,
+        last_sync_ms: 0,
+        file_bytes: 0,
+        base_bytes: 0,
+        auto_compact_min_bytes: 0,
+        compact_requested: false,
+        dirty: false,
+        in_tx: false,
+        tx_buf: std.bytes.Bytes.new(),
+    }
+}
+
+@inline
+fn aof_enabled(aof: Aof) -> bool {
+    aof.fd is .Some
+}
+
+fn parse_sync_policy(value: str) -> Option<SyncPolicy> {
+    if value == "always" {
+        .Some(.Always)
+    } else if value == "everysec" {
+        .Some(.EverySec)
+    } else if value == "no" {
+        .Some(.No)
+    } else {
+        .None
+    }
+}
+
+@overflow(wrap)
+priv fn len_tag(len: u32) -> u32 {
+    (((len ^ 0x9e3779b9u32) * 0x85ebca6bu32) >> LEN_TAG_SHIFT) & 0x3ffu32
+}
+
+priv fn pack_len(len: u32) -> u32 {
+    (len_tag(len) << LEN_TAG_SHIFT) | (len & LEN_MASK)
+}
+
+priv fn finish_record(mut buf: std.bytes.Bytes, start: u64) {
+    let body_start = start + 8
+    let body_len = buf.len() - body_start
+    if body_len >= LEN_MASK.to_u64() {
+        // Extended framing: [pack_len(LEN_MASK), crc32c(len_le || body), body_len: u64 LE, body].
+        let ext = std.bytes.Bytes.with_capacity(start + 16 + body_len)
+        if start > 0 { ext.push_bytes(buf.view_range(0, start)) }
+        ext.push_u32_le(pack_len(LEN_MASK))
+        ext.push_u32_le(0u32)
+        ext.push_u64_le(body_len)
+        ext.push_bytes(buf.view_range(body_start, buf.len()))
+        let crc = std.hash.crc32c(ext.view_range(start + 8, ext.len()))
+        ext.put_u32_le(start + 4, crc)
+        buf = move ext
+        return
+    }
+    let crc = std.hash.crc32c(buf.view_range(body_start, buf.len()))
+    buf.put_u32_le(start, pack_len(body_len.to_u32()))
+    buf.put_u32_le(start + 4, crc)
+}
+
+priv fn encode_compacted_entry(mut buf: std.bytes.Bytes, store: Store, i: u64, mono_now_ms: i64, wall_now_ms: i64) {
+    let entry = store.entries[i]
+    let abs_exp = abs_from_mono(mono_now_ms, wall_now_ms, entry_expiry(store, i))
+    let key = entry_key(store, i)
+    let k = entry.meta.kind()
+    if k is .StrInt {
+        encode_put_i64(mut buf, key, entry_int(store, i), abs_exp)
+    } else if k is .StrBytes {
+        encode_put(mut buf, key, entry_bytes_val(store, i), abs_exp)
+    } else if k is .HashPacked {
+        let packed = pool_slice(store.pool, ref_from_word(entry.val_word))
+        let n = hash_packed_count(packed)
+        let pos: u64 = 2
+        for _ in 0..n {
+            let flen = std.bytes.load_u16_le(packed, pos).to_u64()
+            let vlen = std.bytes.load_u16_le(packed, pos + 2).to_u64()
+            let fs = pos + 4
+            let vs = fs + flen
+            let nx = vs + vlen
+            encode_kv_tag(mut buf, TAG_HSET, key, packed[fs..vs], packed[vs..nx])
+            pos = nx
+        }
+        if abs_exp != NO_EXPIRY { encode_expire(mut buf, key, abs_exp) }
+    } else if k is .Hash {
+        let h = store.hashes[entry.val_word]
+        let emitted: u64 = 0
+        for hi in 0..h.fields.len() {
+            if hash_val_field_is_expired(h, hi, mono_now_ms) { continue }
+            let fe = h.fields[hi]
+            let fb = h.data[fe.f_off.to_u64()..fe.f_off.to_u64() + fe.f_len.to_u64()]
+            let vb = h.data[fe.v_off.to_u64()..fe.v_off.to_u64() + fe.v_len.to_u64()]
+            encode_kv_tag(mut buf, TAG_HSET, key, fb, vb)
+            emitted += 1
+            let fexp = hash_val_field_expiry(h, hi)
+            if fexp != NO_EXPIRY {
+                let abs_fexp = abs_from_mono(mono_now_ms, wall_now_ms, fexp)
+                encode_hexpire(mut buf, key, fb, abs_fexp)
+            }
+        }
+        if emitted > 0 && abs_exp != NO_EXPIRY { encode_expire(mut buf, key, abs_exp) }
+    } else if k is .ListPacked {
+        let packed = pool_slice(store.pool, ref_from_word(entry.val_word))
+        let n = list_packed_count(packed)
+        let pos: u64 = 2
+        for _ in 0..n {
+            let len = std.bytes.load_u16_le(packed, pos).to_u64()
+            let s = pos + 2
+            let nx = s + len
+            encode_k1_tag(mut buf, TAG_RPUSH, key, packed[s..nx])
+            pos = nx
+        }
+        if abs_exp != NO_EXPIRY { encode_expire(mut buf, key, abs_exp) }
+    } else if k is .List {
+        let l = store.lists[entry.val_word]
+        let cursor = ListCursor {}
+        for li in 0..list_val_len(l) {
+            let elem = list_val_next(l, mut cursor, li, false)
+            encode_k1_tag(mut buf, TAG_RPUSH, key, elem)
+        }
+        if abs_exp != NO_EXPIRY { encode_expire(mut buf, key, abs_exp) }
+    } else if k is .Set {
+        let s = store.sets[entry.val_word]
+        let tmp = std.bytes.Bytes.with_capacity(24)
+        let emitted: u64 = 0
+        for si in 0..set_val_len(s) {
+            if set_val_member_is_expired(s, si, mono_now_ms) { continue }
+            let mb = set_val_member_at(s, si, mut tmp)
+            encode_k1_tag(mut buf, TAG_SADD, key, mb)
+            emitted += 1
+            let mexp = set_val_member_expiry(s, si)
+            if mexp != NO_EXPIRY {
+                encode_sexpire(mut buf, key, mb, abs_from_mono(mono_now_ms, wall_now_ms, mexp))
+            }
+        }
+        if emitted > 0 && abs_exp != NO_EXPIRY { encode_expire(mut buf, key, abs_exp) }
+    } else if k is .ZSet {
+        let z = store.zsets[entry.val_word]
+        for zi in 0..zset_val_len(z) {
+            let m = z.members[zi]
+            encode_zadd(mut buf, key, zmember_bytes(z, zi), m.score)
+        }
+        if abs_exp != NO_EXPIRY { encode_expire(mut buf, key, abs_exp) }
+    } else if k is .Hll {
+        let h = store.hlls[entry.val_word]
+        let raw = std.bytes.Bytes.new()
+        hll_encode_payload(h, mut raw)
+        encode_pfset(mut buf, key, h.is_dense, raw)
+        if abs_exp != NO_EXPIRY { encode_expire(mut buf, key, abs_exp) }
+    } else if k is .Stream {
+        let s = store.streams[entry.val_word]
+        if s.length == 0 {
+            // A temporary group creates the empty stream before XSETID.
+            encode_xgroup(mut buf, 0u8, true, key, "", "", sid_zero(), 0)
+            encode_xgroup(mut buf, 2u8, false, key, "", "", sid_zero(), 0)
+        }
+        for blk in s.blocks {
+            for sl in blk.entries {
+                if sl.deleted { continue }
+                let start = encode_xadd_header(mut buf, key, sl.id, sl.field_count.to_u32())
+                let pos = sl.pay_off.to_u64()
+                for _ in 0..sl.field_count.to_u64() {
+                    let fidx = std.bytes.load_u16_le(blk.payload, pos).to_u64()
+                    let vlen = std.bytes.load_u32_le(blk.payload, pos + 2).to_u64()
+                    let foff = blk.field_offs[fidx].to_u64()
+                    let flen = blk.field_lens[fidx].to_u64()
+                    buf.push_u32_le(flen.to_u32())
+                    buf.push_u32_le(vlen.to_u32())
+                    buf.push_bytes(blk.field_dict[foff..foff + flen])
+                    buf.push_bytes(blk.payload[pos + 6..pos + 6 + vlen])
+                    pos += 6 + vlen
+                }
+                finish_record(mut buf, start)
+            }
+        }
+        encode_xsetid(mut buf, key, s.last_id, true, s.entries_added, true, s.max_deleted_id)
+        for offset in 0..s.idmp.len() {
+            let e = s.idmp[(s.idmp_head + offset) % STREAM_IDMP_MAX]
+            encode_xidmp(mut buf, key, e.id, e.pid, e.iid)
+        }
+        for g in s.groups {
+            encode_xgroup(mut buf, 0u8, true, key, g.name, "", g.last_id, g.entries_read)
+            for c in g.consumers {
+                encode_xgroup(mut buf, 3u8, false, key, g.name, c.name, sid_zero(), 0)
+            }
+            for pe in g.pel {
+                let ci = pe.consumer_idx.to_u64()
+                if ci < g.consumers.len() {
+                    encode_xgroup_deliver_flags(mut buf, 2u8, key, g.name, g.consumers[ci].name, pe.id, abs_time_from_mono(mono_now_ms, wall_now_ms, pe.delivery_ms), pe.delivery_count)
+                }
+            }
+        }
+        if abs_exp != NO_EXPIRY { encode_expire(mut buf, key, abs_exp) }
+    } else if k is .VectorSet {
+        let vs = store.vsets[entry.val_word]
+        for ni in 0..vs.nodes.len() {
+            if vs.nodes[ni].deleted { continue }
+            let fv = v_decode_node_f32(vs, ni)
+            let raw = v_f32_to_le_bytes(fv)
+            encode_vadd(mut buf, key, v_node_name(vs, ni), v_node_attr(vs, ni), vs.quant, vs.m, vs.ef_construction, vs.dim, raw)
+        }
+        if abs_exp != NO_EXPIRY { encode_expire(mut buf, key, abs_exp) }
+    } else if k is .Array {
+        let a = store.arrays[entry.val_word]
+        let items = array_collect_all(a)
+        for (idx, val) in items {
+            encode_arset(mut buf, key, idx, val)
+        }
+        if a.cursor != 0 { encode_arcursor(mut buf, key, a.cursor) }
+        if abs_exp != NO_EXPIRY { encode_expire(mut buf, key, abs_exp) }
+    }
+}
+
+priv fn write_compacted_aof_dbs(
+    tmp_path: str,
+    target_path: str,
+    move tmp_fd: std.os.Fd,
+    mode: u32,
+    store: Store,
+    extra_dbs: [Store],
+    funcs: [FuncAofEntry],
+    mono_now_ms: i64,
+    wall_now_ms: i64,
+) -> (std.os.Fd, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    errdefer std.sys.Fs.close_quiet(move tmp_fd)
+    std.sys.set_file_mode(tmp_fd, mode) ?? ()
+    std.sys.Fs.lock(tmp_fd, .ExclusiveNonBlocking)?
+    let written: u64 = 0
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    push_header(mut buf)
+    for fe in funcs {
+        encode_func_load(mut buf, fe.name, fe.code)
+    }
+    for i in 0..store_len(store) {
+        if entry_is_expired(store, i, mono_now_ms) { continue }
+        if hash_all_fields_expired(store, i, mono_now_ms) { continue }
+        if set_all_members_expired(store, i, mono_now_ms) { continue }
+        encode_compacted_entry(mut buf, store, i, mono_now_ms, wall_now_ms)
+        if buf.len() >= 32768 {
+            std.sys.Fs.write_all(tmp_fd, buf)?
+            written += buf.len()
+            buf.clear()
+        }
+    }
+    let wrote_extra = false
+    for d in 0..extra_dbs.len() {
+        let ds = extra_dbs[d]
+        if store_len(ds) == 0 { continue }
+        let wrote_db = false
+        for i in 0..store_len(ds) {
+            if entry_is_expired(ds, i, mono_now_ms) { continue }
+            if hash_all_fields_expired(ds, i, mono_now_ms) { continue }
+            if set_all_members_expired(ds, i, mono_now_ms) { continue }
+            if !wrote_db {
+                encode_select(mut buf, (d + 1).to_u8())
+                wrote_db = true
+                wrote_extra = true
+            }
+            encode_compacted_entry(mut buf, ds, i, mono_now_ms, wall_now_ms)
+            if buf.len() >= 32768 {
+                std.sys.Fs.write_all(tmp_fd, buf)?
+                written += buf.len()
+                buf.clear()
+            }
+        }
+    }
+    if wrote_extra {
+        encode_select(mut buf, 0u8)
+    }
+    if !buf.is_empty() {
+        std.sys.Fs.write_all(tmp_fd, buf)?
+        written += buf.len()
+        buf.clear()
+    }
+    std.sys.Fs.sync(tmp_fd, .Ordered)?
+    std.sys.Fs.rename(tmp_path, target_path)?
+    (move tmp_fd, written)
+}
+
+fn aof_compact_dbs(mut aof: Aof, mut store: Store, extra_dbs: [Store], mono_now_ms: i64, wall_now_ms: i64) needs { std.sys.Fs } fails { AofError } {
+    if !aof_enabled(aof) { return }
+    install_aof_snapshot(mut aof, store, extra_dbs, mono_now_ms, wall_now_ms)?
+}
+
+priv fn install_aof_snapshot(mut aof: Aof, store: Store, extra_dbs: [Store], mono_now_ms: i64, wall_now_ms: i64) needs { std.sys.Fs } fails { AofError } {
+    let mode = aof_file_mode(aof)
+    let (tmp_path, tmp_fd) = try {
+        open_compacted_tmp(aof.path, mode)?
+    } catch {
+        err => fail AofError { message: err.kind.message() },
+    }
+    let (new_fd, written) = try {
+        write_compacted_aof_dbs(tmp_path, aof.path, move tmp_fd, mode, store, extra_dbs, aof.funcs, mono_now_ms, wall_now_ms)?
+    } catch {
+        err => {
+            std.sys.Fs.remove(tmp_path) ?? ()
+            fail AofError { message: err.kind.message() }
+        },
+    }
+    let old_fd = std.mem.replace(mut aof.fd, .Some(move new_fd))
+    match move old_fd {
+        .Some(h) => std.sys.Fs.close_quiet(move h),
+        .None => (),
+    }
+    journal_clear(mut aof.journal)
+    aof.rec_buf.clear()
+    aof.tx_buf.clear()
+    aof.aof_write_err = false
+    aof.aof_last_err = ""
+    aof.in_tx = false
+    aof.current_db = 0u8
+    aof.file_bytes = written
+    aof.base_bytes = written
+    aof.dirty = false
+    aof.compact_requested = false
+    aof.last_sync_ms = mono_now_ms
+    try { sync_parent_dir(aof.path)? } catch {
+        err => fail AofError { message: err.kind.message() },
+    }
+}
+
+fn aof_maybe_compact_dbs(mut aof: Aof, mut store: Store, extra_dbs: [Store], mono_now_ms: i64, wall_now_ms: i64) needs { std.sys.Fs } fails { AofError } {
+    if !aof_enabled(aof) { return }
+    let growth_target = if aof.base_bytes > std.u64.MAX / 2 { std.u64.MAX } else { aof.base_bytes * 2 }
+    if aof.compact_requested || (aof.auto_compact_min_bytes > 0 && aof.file_bytes >= aof.auto_compact_min_bytes && aof.file_bytes >= growth_target) {
+        aof_compact_dbs(mut aof, mut store, extra_dbs, mono_now_ms, wall_now_ms)?
+    }
+}
+
+fn aof_finish(mut aof: Aof) needs { std.sys.Fs } fails { AofError } {
+    if aof.fd is .Some(fd) {
+        while journal_has_pending(aof.journal) {
+            let chunk = journal_peek_aof(aof.journal)
+            if chunk.is_empty() { break }
+            let n = chunk.len()
+            try { std.sys.Fs.write_all(fd, chunk)? } catch {
+                err => {
+                    std.sys.Fs.truncate(fd, aof.file_bytes) ?? ()
+                    aof.aof_write_err = true
+                    aof.aof_last_err = err.kind.message()
+                    fail AofError { message: aof.aof_last_err.clone() }
+                },
+            }
+            journal_advance_aof(mut aof.journal, n)
+            aof.file_bytes += n
+            if !(aof.sync is .No) {
+                aof.dirty = true
+            }
+        }
+        aof.aof_write_err = false
+        aof.aof_last_err = ""
+        if aof.dirty && !(aof.sync is .No) {
+            try { std.sys.Fs.sync(fd, .Ordered)? } catch {
+                err => fail AofError { message: err.kind.message() },
+            }
+            aof.dirty = false
+        }
+    }
+}
+
+priv fn aof_drop_disabled(move aof: Aof) {
+    let Aof { fd, .. } = move aof
+    match move fd {
+        .Some(handle) => {
+            let _ = std.os.into_raw(move handle)
+            assert false
+        },
+        .None => (),
+    }
+}
+
+fn aof_close(move aof: Aof) needs { std.sys.Fs } {
+    let Aof { fd, journal, sync, dirty, aof_write_err, .. } = move aof
+    match move fd {
+        .Some(handle) => {
+            if !aof_write_err {
+                while journal_has_pending(journal) {
+                    let chunk = journal_peek_aof(journal)
+                    if chunk.is_empty() { break }
+                    let n = chunk.len()
+                    try {
+                        std.sys.Fs.write_all(handle, chunk)?
+                        journal_advance_aof(mut journal, n)
+                        dirty = true
+                    } catch {
+                        std.sys.IoError { .. } => break,
+                    }
+                }
+            }
+            if dirty && !(sync is .No) {
+                std.sys.Fs.sync(handle, .Ordered) ?? ()
+            }
+            std.sys.Fs.close_quiet(move handle)
+        },
+        .None => (),
+    }
+}

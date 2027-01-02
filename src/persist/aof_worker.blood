@@ -1,0 +1,265 @@
+namespace x2b
+
+// Background AOF and RDB writer thread state and command loop.
+
+priv const COMPACT_SLICE_ENTRIES: u64 = 512
+priv const COMPACT_CHUNK_BYTES: u64 = 65536
+
+priv enum BgJob {
+    Sync { path: str, seq: u64 },
+    CompactBegin { path: str, mode: u32, gen: u64 },
+    CompactChunk { bytes: Vec<u8> },
+    CompactEnd,
+    CompactAbort,
+    RdbBegin { path: str, seq: u64 },
+    RdbChunk { bytes: Vec<u8> },
+    RdbEnd { saved_at_sec: i64 },
+    RdbAbort,
+    Stop,
+}
+
+priv enum BgResult {
+    SyncDone { ok: bool, message: str, seq: u64 },
+    CompactReady { tmp_path: str, written: u64, gen: u64 },
+    CompactErr { message: str, gen: u64 },
+    RdbDone { ok: bool, message: str, saved_at_sec: i64 },
+}
+
+priv linear struct BgOutHandle {
+    path: str,
+    tmp_path: str,
+    fd: std.os.Fd,
+    written: u64,
+    failed: bool,
+    gen: u64 = 0,
+}
+
+priv linear struct BgWorkerArgs {
+    rx: std.sync.Channel<BgJob>,
+    tx: std.sync.Sink<BgResult>,
+}
+
+struct RdbStreamState {
+    active: bool = false,
+    db_idx: u8 = 0u8,
+    wrote_db_header: bool = false,
+    saved_at_sec: i64 = 0,
+    w: RdbStreamWriter = RdbStreamWriter { crc_table: [] },
+}
+
+linear struct AsyncAof {
+    tx: std.sync.Sink<BgJob>,
+    rx: std.sync.Channel<BgResult>,
+    worker: std.sys.Thread<()>,
+    rdb_stream: RdbStreamState = RdbStreamState {},
+}
+
+priv fn bg_out_abort(move h: Option<BgOutHandle>) needs { std.sys.Fs } {
+    match move h {
+        .Some(out) => {
+            let BgOutHandle { tmp_path, fd, .. } = move out
+            std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.remove(tmp_path) ?? ()
+        },
+        .None => (),
+    }
+}
+
+priv fn bg_worker_run(move args: BgWorkerArgs) needs { std.sys.Fs } {
+    let BgWorkerArgs { rx, tx } = move args
+    defer std.sync.Channel.release(move rx)
+    defer std.sync.Sink.release(move tx)
+    let compact_out: Option<BgOutHandle> = .None
+    let rdb_out: Option<BgOutHandle> = .None
+    defer bg_out_abort(move compact_out)
+    defer bg_out_abort(move rdb_out)
+    while true {
+        let job = try {
+            std.sync.Channel.recv(rx)?
+        } catch {
+            std.sync.ChannelClosed {} => break,
+        }
+        match move job {
+            .Sync { path, seq } => {
+                let res: BgResult = try {
+                    let fd = std.sys.Fs.open(path, .ReadWrite)?
+                    defer std.sys.Fs.close_quiet(move fd)
+                    std.sys.Fs.sync(fd, .Ordered)?
+                    .SyncDone { ok: true, message: "", seq }
+                } catch {
+                    err => .SyncDone { ok: false, message: err.kind.message(), seq },
+                }
+                let _ = std.sync.Sink.send(tx, move res)
+            },
+            .CompactBegin { path, mode, gen } => {
+                let prev = std.mem.replace(mut compact_out, .None)
+                bg_out_abort(move prev)
+                try {
+                    let (tmp_path, tmp_fd) = open_compacted_tmp(path, mode)?
+                    std.sys.set_file_mode(tmp_fd, mode) ?? ()
+                    let old_c = std.mem.replace(mut compact_out, .Some(BgOutHandle { path, tmp_path, fd: move tmp_fd, written: 0, failed: false, gen }))
+                    bg_out_abort(move old_c)
+                } catch {
+                    err => {
+                        let _ = std.sync.Sink.send(tx, .CompactErr { message: err.kind.message(), gen })
+                    },
+                }
+            },
+            .CompactChunk { bytes } => {
+                if !bytes.is_empty() {
+                    let cur = std.mem.replace(mut compact_out, .None)
+                    match move cur {
+                        .Some(h) => {
+                            let BgOutHandle { path, tmp_path, fd, written, failed, gen } = move h
+                            if !failed {
+                                try {
+                                    std.sys.Fs.write_all(fd, bytes)?
+                                    written += bytes.len()
+                                } catch {
+                                    err => {
+                                        failed = true
+                                        let _ = std.sync.Sink.send(tx, .CompactErr { message: err.kind.message(), gen })
+                                    },
+                                }
+                            }
+                            let prev_c = std.mem.replace(mut compact_out, .Some(BgOutHandle { path, tmp_path, fd: move fd, written, failed, gen }))
+                            bg_out_abort(move prev_c)
+                        },
+                        .None => (),
+                    }
+                }
+            },
+            .CompactEnd => {
+                let cur = std.mem.replace(mut compact_out, .None)
+                match move cur {
+                    .Some(h) => {
+                        let BgOutHandle { tmp_path, fd, written, failed, gen, .. } = move h
+                        if failed {
+                            std.sys.Fs.close_quiet(move fd)
+                            std.sys.Fs.remove(tmp_path) ?? ()
+                        } else {
+                            let sync_err: Option<str> = try {
+                                std.sys.Fs.sync(fd, .Ordered)?
+                                .None
+                            } catch {
+                                err => .Some(err.kind.message()),
+                            }
+                            std.sys.Fs.close_quiet(move fd)
+                            let res: BgResult = if sync_err is .Some(msg) {
+                                std.sys.Fs.remove(tmp_path) ?? ()
+                                .CompactErr { message: msg, gen }
+                            } else {
+                                .CompactReady { tmp_path: tmp_path.clone(), written, gen }
+                            }
+                            let _ = std.sync.Sink.send(tx, move res)
+                        }
+                    },
+                    .None => (),
+                }
+            },
+            .CompactAbort => {
+                let prev = std.mem.replace(mut compact_out, .None)
+                bg_out_abort(move prev)
+            },
+            .RdbBegin { path, seq } => {
+                let prev = std.mem.replace(mut rdb_out, .None)
+                bg_out_abort(move prev)
+                let tmp_path = "${path}.tmp.${seq}"
+                try {
+                    let fd = std.sys.Fs.open(tmp_path, .ReadWriteCreateTrunc)?
+                    let old_r = std.mem.replace(mut rdb_out, .Some(BgOutHandle { path, tmp_path, fd: move fd, written: 0, failed: false }))
+                    bg_out_abort(move old_r)
+                } catch {
+                    err => {
+                        let _ = std.sync.Sink.send(tx, .RdbDone { ok: false, message: err.kind.message(), saved_at_sec: 0 })
+                    },
+                }
+            },
+            .RdbChunk { bytes } => {
+                if !bytes.is_empty() {
+                    let cur = std.mem.replace(mut rdb_out, .None)
+                    match move cur {
+                        .Some(h) => {
+                            let BgOutHandle { path, tmp_path, fd, written, failed, gen } = move h
+                            if !failed {
+                                try {
+                                    std.sys.Fs.write_all(fd, bytes)?
+                                    written += bytes.len()
+                                } catch {
+                                    err => {
+                                        failed = true
+                                        let _ = std.sync.Sink.send(tx, .RdbDone { ok: false, message: err.kind.message(), saved_at_sec: 0 })
+                                    },
+                                }
+                            }
+                            let prev_r = std.mem.replace(mut rdb_out, .Some(BgOutHandle { path, tmp_path, fd: move fd, written, failed, gen }))
+                            bg_out_abort(move prev_r)
+                        },
+                        .None => (),
+                    }
+                }
+            },
+            .RdbEnd { saved_at_sec } => {
+                let cur = std.mem.replace(mut rdb_out, .None)
+                match move cur {
+                    .Some(h) => {
+                        let BgOutHandle { path, tmp_path, fd, failed, .. } = move h
+                        if failed {
+                            std.sys.Fs.close_quiet(move fd)
+                            std.sys.Fs.remove(tmp_path) ?? ()
+                        } else {
+                            let sync_err: Option<str> = try {
+                                std.sys.Fs.sync(fd, .Ordered)?
+                                .None
+                            } catch {
+                                err => .Some(err.kind.message()),
+                            }
+                            std.sys.Fs.close_quiet(move fd)
+                            let res: BgResult = if sync_err is .Some(msg) {
+                                std.sys.Fs.remove(tmp_path) ?? ()
+                                .RdbDone { ok: false, message: msg, saved_at_sec }
+                            } else {
+                                try {
+                                    std.sys.Fs.rename(tmp_path, path)?
+                                    .RdbDone { ok: true, message: "", saved_at_sec }
+                                } catch {
+                                    err => {
+                                        std.sys.Fs.remove(tmp_path) ?? ()
+                                        .RdbDone { ok: false, message: err.kind.message(), saved_at_sec }
+                                    },
+                                }
+                            }
+                            let _ = std.sync.Sink.send(tx, move res)
+                        }
+                    },
+                    .None => (),
+                }
+            },
+            .RdbAbort => {
+                let prev = std.mem.replace(mut rdb_out, .None)
+                bg_out_abort(move prev)
+            },
+            .Stop => break,
+        }
+    }
+}
+
+fn async_aof_start() -> Option<AsyncAof> needs { std.sys.Fs, std.sys.Threads } {
+    let job_ch = std.sync.Channel.unbounded<BgJob>()
+    let res_ch = std.sync.Channel.unbounded<BgResult>()
+    let job_tx = std.sync.Channel.sink(job_ch)
+    let res_tx = std.sync.Channel.sink(res_ch)
+    let args = BgWorkerArgs { rx: move job_ch, tx: move res_tx }
+    match std.sys.Thread.spawn(move args, std.sys.Thread.Options { name: .Some("x2b-aof") }, bg_worker_run) {
+        .Ok(worker) => .Some(AsyncAof { tx: move job_tx, rx: move res_ch, worker: move worker }),
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move err
+            let BgWorkerArgs { rx, tx } = move arg
+            std.sync.Channel.release(move rx)
+            std.sync.Sink.release(move tx)
+            std.sync.Sink.release(move job_tx)
+            std.sync.Channel.release(move res_ch)
+            .None
+        },
+    }
+}

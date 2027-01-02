@@ -1,0 +1,618 @@
+namespace x2b
+
+// AOF persistence, truncation, locking, compaction, and power-loss tests.
+
+test "AOF preserves binary data, updates, and absolute expiry across restarts" {
+    provide { std.sys.MemFs() } {
+        let store = Store {}
+        {
+            let aof = { let _ex_db: Vec<Store> = []; aof_open_dbs("x2b.aof", .Always, 0, mut store, mut _ex_db, 100, 1000)? }
+            defer aof_close(move aof)
+            let bin_key: Vec<u8> = [0u8, 'k', 255u8]
+            let bin_val: Vec<u8> = ['v', 0u8, '\r', '\n']
+            aof_put(mut aof, bin_key, bin_val, NO_EXPIRY)
+            aof_put(mut aof, "ttl_keep", "alive", 1500)
+            aof_put(mut aof, "ttl_gone", "soon", 1200)
+            aof_put(mut aof, "temp", "1", NO_EXPIRY)
+            aof_del(mut aof, "temp")
+            aof_put(mut aof, "exp_later", "x", NO_EXPIRY)
+            aof_expire(mut aof, "exp_later", 2000)
+            aof_flush(mut aof, 100)?
+        }
+
+        let reopened = Store {}
+        let aof2 = { let _ex_db: Vec<Store> = []; aof_open_dbs("x2b.aof", .Always, 0, mut reopened, mut _ex_db, 500, 1300)? }
+        defer aof_close(move aof2)
+        let bin_key: Vec<u8> = [0u8, 'k', 255u8]
+        let bin_val: Vec<u8> = ['v', 0u8, '\r', '\n']
+        if lookup(mut reopened, bin_key, 500) is .Some(i) {
+            assert std.bytes.eq(entry_bytes_val(reopened, i), bin_val)
+        } else {
+            assert false
+        }
+        assert lookup(mut reopened, "temp", 500) is .None
+        assert lookup(mut reopened, "ttl_gone", 500) is .None
+        assert lookup(mut reopened, "ttl_keep", 500) is .Some(_)
+        assert lookup(mut reopened, "ttl_keep", 700) is .None
+        assert lookup(mut reopened, "exp_later", 1199) is .Some(_)
+        assert lookup(mut reopened, "exp_later", 1200) is .None
+    }
+}
+
+test "AOF recovers cleanly from truncation at every byte of the final record" {
+    provide { std.sys.MemFs() } {
+        let store = Store {}
+        let first_len: u64 = 0
+        {
+            let aof = { let _ex_db: Vec<Store> = []; aof_open_dbs("trunc.aof", .Always, 0, mut store, mut _ex_db, 0, 1000)? }
+            defer aof_close(move aof)
+            aof_put(mut aof, "first", "one", NO_EXPIRY)
+            aof_flush(mut aof, 0)?
+            let after_first = std.bytes.Bytes.new()
+            std.sys.Fs.read_into("trunc.aof", mut after_first)?
+            first_len = after_first.len()
+
+            aof_put(mut aof, "second", "two", NO_EXPIRY)
+            aof_flush(mut aof, 0)?
+        }
+
+        let full = std.bytes.Bytes.new()
+        std.sys.Fs.read_into("trunc.aof", mut full)?
+        assert full.len() > first_len
+
+        for cut in first_len + 1..full.len() {
+            let truncated = std.bytes.Bytes.new()
+            truncated.push_bytes(full.view_range(0, cut))
+            std.sys.Fs.write("trunc.aof", std.bytes.Bytes.into_vec(move truncated))?
+
+            let recovered = Store {}
+            {
+                let reopened = { let _ex_db: Vec<Store> = []; aof_open_dbs("trunc.aof", .Always, 0, mut recovered, mut _ex_db, 0, 1000)? }
+                defer aof_close(move reopened)
+                assert lookup(mut recovered, "first", 0) is .Some(_)
+                assert lookup(mut recovered, "second", 0) is .None
+                aof_put(mut reopened, "third", "three", NO_EXPIRY)
+                aof_flush(mut reopened, 0)?
+            }
+
+            let final_store = Store {}
+            let final_aof = { let _ex_db: Vec<Store> = []; aof_open_dbs("trunc.aof", .Always, 0, mut final_store, mut _ex_db, 0, 1000)? }
+            aof_close(move final_aof)
+            assert lookup(mut final_store, "first", 0) is .Some(_)
+            assert lookup(mut final_store, "second", 0) is .None
+            assert lookup(mut final_store, "third", 0) is .Some(_)
+        }
+    }
+}
+
+test "AOF rejects mid-file corruption and bad headers" {
+    provide { std.sys.MemFs() } {
+        let bad_header = std.bytes.Bytes.new()
+        bad_header.push_str("NOTANAOF")
+        let s1 = Store {}
+        let rejected_header = try {
+            let _ = { let _ex_db: Vec<Store> = []; let (_off, _) = replay_aof_dbs_full(bad_header, mut s1, mut _ex_db, mut [], 0, 1000)?; _off }
+            false
+        } catch { CorruptLog { .. } => true }
+        assert rejected_header
+
+        let bad_short = std.bytes.Bytes.new()
+        bad_short.push_str("hello")
+        let s_short = Store {}
+        let rejected_short = try {
+            let _ = { let _ex_db: Vec<Store> = []; let (_off, _) = replay_aof_dbs_full(bad_short, mut s_short, mut _ex_db, mut [], 0, 1000)?; _off }
+            false
+        } catch { CorruptLog { .. } => true }
+        assert rejected_short
+
+        let hdr_prefix = std.bytes.Bytes.new()
+        hdr_prefix.push_str("X2B")
+        let s_pfx = Store {}
+        let _ex_pfx: Vec<Store> = []
+        let (_off_pfx, _) = replay_aof_dbs_full(hdr_prefix, mut s_pfx, mut _ex_pfx, mut [], 0, 1000)?
+        assert _off_pfx == 0
+
+        let s2 = Store {}
+        {
+            let aof = { let _ex_db: Vec<Store> = []; aof_open_dbs("mid.aof", .Always, 0, mut s2, mut _ex_db, 0, 1000)? }
+            defer aof_close(move aof)
+            aof_put(mut aof, "a", "1", NO_EXPIRY)
+            aof_put(mut aof, "b", "2", NO_EXPIRY)
+            aof_flush(mut aof, 0)?
+        }
+
+        let raw = std.bytes.Bytes.new()
+        std.sys.Fs.read_into("mid.aof", mut raw)?
+        let flipped = raw.view_of()[17] ^ 1u8
+        raw.set(17, flipped)
+        let s3 = Store {}
+        let rejected_mid = try {
+            let _ = { let _ex_db: Vec<Store> = []; let (_off, _) = replay_aof_dbs_full(raw, mut s3, mut _ex_db, mut [], 0, 1000)?; _off }
+            false
+        } catch { CorruptLog { .. } => true }
+        assert rejected_mid
+
+        let last_body = std.bytes.Bytes.new()
+        std.sys.Fs.read_into("mid.aof", mut last_body)?
+        let last_idx = last_body.len() - 1
+        last_body.set(last_idx, last_body.view_of()[last_idx] ^ 1u8)
+        let s4 = Store {}
+        let rejected_last_body = try {
+            let _ = { let _ex_db: Vec<Store> = []; let (_off, _) = replay_aof_dbs_full(last_body, mut s4, mut _ex_db, mut [], 0, 1000)?; _off }
+            false
+        } catch { CorruptLog { .. } => true }
+        assert rejected_last_body
+
+        let last_crc = std.bytes.Bytes.new()
+        std.sys.Fs.read_into("mid.aof", mut last_crc)?
+        let crc_idx = 8 + 8 + 20 + 4
+        last_crc.set(crc_idx, last_crc.view_of()[crc_idx] ^ 1u8)
+        let s5 = Store {}
+        let rejected_last_crc = try {
+            let _ = { let _ex_db: Vec<Store> = []; let (_off, _) = replay_aof_dbs_full(last_crc, mut s5, mut _ex_db, mut [], 0, 1000)?; _off }
+            false
+        } catch { CorruptLog { .. } => true }
+        assert rejected_last_crc
+    }
+}
+
+test "AOF holds an exclusive lock across open and compaction" {
+    provide { std.sys.MemFs() } {
+        let store = Store {}
+        {
+            let aof1 = { let _ex_db: Vec<Store> = []; aof_open_dbs("lock.aof", .Always, 0, mut store, mut _ex_db, 0, 1000)? }
+            defer aof_close(move aof1)
+            set(mut store, "k1", "v1", NO_EXPIRY, 0)
+            aof_put(mut aof1, "k1", "v1", NO_EXPIRY)
+            aof_flush(mut aof1, 0)?
+
+            let other1 = Store {}
+            let blocked_open = try {
+                let aof_dup = { let _ex_db: Vec<Store> = []; aof_open_dbs("lock.aof", .Always, 0, mut other1, mut _ex_db, 0, 1000)? }
+                aof_close(move aof_dup)
+                false
+            } catch {
+                std.sys.IoError { .. } => true,
+                CorruptLog { .. } => false,
+            }
+            assert blocked_open
+
+            let decoy_in: Vec<u8> = ['k', 'e', 'e', 'p']
+            std.sys.Fs.write("lock.aof.tmp", decoy_in)?
+            aof_compact_dbs(mut aof1, mut store, [], 1, 1001)?
+            let decoy = std.bytes.Bytes.new()
+            std.sys.Fs.read_into("lock.aof.tmp", mut decoy)?
+            assert decoy.to_str()? == "keep"
+            let other2 = Store {}
+            let blocked_after_compact = try {
+                let aof_dup2 = { let _ex_db: Vec<Store> = []; aof_open_dbs("lock.aof", .Always, 0, mut other2, mut _ex_db, 1, 1001)? }
+                aof_close(move aof_dup2)
+                false
+            } catch {
+                std.sys.IoError { .. } => true,
+                CorruptLog { .. } => false,
+            }
+            assert blocked_after_compact
+
+            aof_put(mut aof1, "k2", "v2", NO_EXPIRY)
+            aof_flush(mut aof1, 2)?
+        }
+
+        let reopened = Store {}
+        let aof2 = { let _ex_db: Vec<Store> = []; aof_open_dbs("lock.aof", .Always, 0, mut reopened, mut _ex_db, 3, 1003)? }
+        aof_close(move aof2)
+        assert lookup(mut reopened, "k1", 3) is .Some(_)
+        assert lookup(mut reopened, "k2", 3) is .Some(_)
+    }
+}
+
+test "AOF recovers from zero-padded tails and rejects corrupted length headers" {
+    provide { std.sys.MemFs() } {
+        let store = Store {}
+        let base_len: u64 = 0
+        {
+            let aof = { let _ex_db: Vec<Store> = []; aof_open_dbs("tail.aof", .Always, 0, mut store, mut _ex_db, 0, 1000)? }
+            defer aof_close(move aof)
+            set(mut store, "keep", "1", 2000, 0)
+            aof_put(mut aof, "keep", "1", 3000)
+            aof_persist(mut aof, "keep")
+            set_expiry_at(mut store, "keep", NO_EXPIRY)
+            aof_put(mut aof, "gone", "x", NO_EXPIRY)
+            aof_clear(mut aof)
+            clear(mut store)
+            set(mut store, "live", "final", NO_EXPIRY, 0)
+            aof_put(mut aof, "live", "old", NO_EXPIRY)
+            aof_put(mut aof, "live", "final", NO_EXPIRY)
+            set(mut store, "exp", "soon", 50, 0)
+            aof_put(mut aof, "exp", "soon", 1050)
+            aof_flush(mut aof, 0)?
+            base_len = aof.file_bytes
+        }
+
+        let raw = std.bytes.Bytes.new()
+        std.sys.Fs.read_into("tail.aof", mut raw)?
+        let padded = raw.view_of().to_vec()
+        for _ in 0..16 { padded.push(0u8) }
+        std.sys.Fs.write("tail.aof", padded)?
+        let s_zero = Store {}
+        {
+            let a_zero = { let _ex_db: Vec<Store> = []; aof_open_dbs("tail.aof", .Always, 0, mut s_zero, mut _ex_db, 0, 1000)? }
+            defer aof_close(move a_zero)
+            assert a_zero.file_bytes == base_len
+            assert lookup(mut s_zero, "keep", 0) is .None
+            assert lookup(mut s_zero, "live", 0) is .Some(_)
+            let before_compact = a_zero.file_bytes
+            aof_compact_dbs(mut a_zero, mut s_zero, [], 100, 1100)?
+            assert a_zero.file_bytes < before_compact
+        }
+
+        let s_after = Store {}
+        let a_after = { let _ex_db: Vec<Store> = []; aof_open_dbs("tail.aof", .Always, 0, mut s_after, mut _ex_db, 100, 1100)? }
+        aof_close(move a_after)
+        assert lookup(mut s_after, "live", 100) is .Some(_)
+        assert lookup(mut s_after, "exp", 100) is .None
+
+        // Flipping any bit in record #1's length header must fail replay instead of truncating.
+        let two_rec = Store {}
+        {
+            let aof = { let _ex_db: Vec<Store> = []; aof_open_dbs("len_corrupt.aof", .Always, 0, mut two_rec, mut _ex_db, 0, 1000)? }
+            defer aof_close(move aof)
+            aof_put(mut aof, "first", "one", NO_EXPIRY)
+            aof_put(mut aof, "second", "two", NO_EXPIRY)
+            aof_flush(mut aof, 0)?
+        }
+        let two_raw = std.bytes.Bytes.new()
+        std.sys.Fs.read_into("len_corrupt.aof", mut two_raw)?
+        for byte_idx in 8..12 {
+            for bit in 0..8 {
+                let mutated = two_raw.view_of().to_vec()
+                mutated[byte_idx] = mutated[byte_idx] ^ (1u32 << bit.to_u32()).to_u8()
+                let s_bad = Store {}
+                let rejected = try {
+                    let _ = { let _ex_db: Vec<Store> = []; let (_off, _) = replay_aof_dbs_full(mutated, mut s_bad, mut _ex_db, mut [], 0, 1000)?; _off }
+                    false
+                } catch { CorruptLog { .. } => true }
+                assert rejected
+            }
+        }
+
+        let packed = pack_len(20u32)
+        for bit in 0..32 {
+            let flipped = packed ^ (1u32 << bit.to_u32())
+            let len = (flipped & LEN_MASK).to_u64()
+            let tag = (flipped >> LEN_TAG_SHIFT) & 0x3ffu32
+            assert len == 0 || len > MAX_RECORD_LEN || tag != len_tag(len.to_u32())
+        }
+    }
+}
+
+test "AOF replays MSET and multi-key DEL atomically across truncation" {
+    provide { std.sys.MemFs() } {
+        let mset_buf = std.bytes.Bytes.new()
+        let mset_spans: Vec<Span> = []
+        let mset_args: Vec<[u8]> = ["MSET", "a", "1", "b", "2"]
+        for item in mset_args {
+            let start = mset_buf.len()
+            mset_buf.push_bytes(item)
+            mset_spans.push(Span { start, end: mset_buf.len() })
+        }
+
+        let s1 = Store {}
+        {
+            let aof = { let _ex_db: Vec<Store> = []; aof_open_dbs("atomic.aof", .Always, 0, mut s1, mut _ex_db, 0, 1000)? }
+            defer aof_close(move aof)
+            aof_mset(mut aof, mset_buf, mset_spans)
+            aof_flush(mut aof, 0)?
+        }
+
+        let after_mset = std.bytes.Bytes.new()
+        std.sys.Fs.read_into("atomic.aof", mut after_mset)?
+        let trunc_mset = after_mset.view_range(0, after_mset.len() - 1).to_vec()
+        std.sys.Fs.write("atomic_trunc.aof", trunc_mset)?
+        let s_tm = Store {}
+        let a_tm = { let _ex_db: Vec<Store> = []; aof_open_dbs("atomic_trunc.aof", .Always, 0, mut s_tm, mut _ex_db, 0, 1000)? }
+        aof_close(move a_tm)
+        assert lookup(mut s_tm, "a", 0) is .None
+        assert lookup(mut s_tm, "b", 0) is .None
+
+        let s_m = Store {}
+        {
+            let a_m = { let _ex_db: Vec<Store> = []; aof_open_dbs("atomic.aof", .Always, 0, mut s_m, mut _ex_db, 0, 1000)? }
+            defer aof_close(move a_m)
+            assert lookup(mut s_m, "a", 0) is .Some(_)
+            assert lookup(mut s_m, "b", 0) is .Some(_)
+            let start = aof_mdel_begin(mut a_m)
+            aof_mdel_key(mut a_m, "a")
+            aof_mdel_key(mut a_m, "b")
+            aof_mdel_finish(mut a_m, start, 2)
+            aof_flush(mut a_m, 0)?
+        }
+
+        let after_mdel = std.bytes.Bytes.new()
+        std.sys.Fs.read_into("atomic.aof", mut after_mdel)?
+        let trunc_mdel = after_mdel.view_range(0, after_mdel.len() - 1).to_vec()
+        std.sys.Fs.write("atomic_del_trunc.aof", trunc_mdel)?
+        let s_td = Store {}
+        let a_td = { let _ex_db: Vec<Store> = []; aof_open_dbs("atomic_del_trunc.aof", .Always, 0, mut s_td, mut _ex_db, 0, 1000)? }
+        aof_close(move a_td)
+        assert lookup(mut s_td, "a", 0) is .Some(_)
+        assert lookup(mut s_td, "b", 0) is .Some(_)
+
+        let s_d = Store {}
+        let a_d = { let _ex_db: Vec<Store> = []; aof_open_dbs("atomic.aof", .Always, 0, mut s_d, mut _ex_db, 0, 1000)? }
+        aof_close(move a_d)
+        assert lookup(mut s_d, "a", 0) is .None
+        assert lookup(mut s_d, "b", 0) is .None
+    }
+}
+
+test "AOF replay preserves keys persisted or extended past their original deadline" {
+    provide { std.sys.MemFs() } {
+        let store = Store {}
+        {
+            let aof = { let _ex_db: Vec<Store> = []; aof_open_dbs("persist_replay.aof", .Always, 0, mut store, mut _ex_db, 100, 1000)? }
+            defer aof_close(move aof)
+            aof_put(mut aof, "persisted", "1", 1100)
+            aof_persist(mut aof, "persisted")
+            aof_put(mut aof, "extended", "2", 1100)
+            aof_expire(mut aof, "extended", 3000)
+            aof_put(mut aof, "expired", "3", 1100)
+            aof_flush(mut aof, 100)?
+        }
+
+        let reopened = Store {}
+        let aof2 = { let _ex_db: Vec<Store> = []; aof_open_dbs("persist_replay.aof", .Always, 0, mut reopened, mut _ex_db, 600, 2000)? }
+        defer aof_close(move aof2)
+        assert store_len(reopened) == 2
+        assert pttl(mut reopened, "persisted", 600) == -1
+        assert pttl(mut reopened, "extended", 600) == 1000
+        assert lookup(mut reopened, "expired", 600) is .None
+    }
+}
+
+test "AOF auto-compaction waits for 2x growth above the compacted base size" {
+    provide { std.sys.MemFs() } {
+        let store = Store {}
+        let big: Vec<u8> = Vec.filled(4096, 'x')
+        let aof = { let _ex_db: Vec<Store> = []; aof_open_dbs("auto_compact.aof", .Always, 1024, mut store, mut _ex_db, 0, 1000)? }
+        defer aof_close(move aof)
+
+        set(mut store, "big", big, NO_EXPIRY, 0)
+        aof_put(mut aof, "big", big, NO_EXPIRY)
+        aof_flush(mut aof, 0)?
+        assert aof.base_bytes == 8
+        aof_maybe_compact_dbs(mut aof, mut store, [], 1, 1001)?
+        let compacted_base = aof.base_bytes
+        assert compacted_base == aof.file_bytes
+        assert compacted_base > 4096
+
+        // Small growth stays below 2x base_bytes and must not re-compact.
+        set(mut store, "small", "1", NO_EXPIRY, 2)
+        aof_put(mut aof, "small", "1", NO_EXPIRY)
+        aof_flush(mut aof, 2)?
+        let after_small = aof.file_bytes
+        assert after_small > compacted_base
+        assert after_small < compacted_base * 2
+        aof_maybe_compact_dbs(mut aof, mut store, [], 3, 1003)?
+        assert aof.file_bytes == after_small
+        assert aof.base_bytes == compacted_base
+
+        // Overwriting with the large value pushes file_bytes past 2x base_bytes and compacts.
+        set(mut store, "big", big, NO_EXPIRY, 4)
+        aof_put(mut aof, "big", big, NO_EXPIRY)
+        aof_flush(mut aof, 4)?
+        assert aof.file_bytes >= compacted_base * 2
+        aof_maybe_compact_dbs(mut aof, mut store, [], 5, 1005)?
+        assert aof.file_bytes < after_small + 4096
+        assert aof.base_bytes == aof.file_bytes
+    }
+}
+
+priv layer AofCrashTarget: std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        let s = Store {}
+        let aof = try { { let _ex_db: Vec<Store> = []; aof_open_dbs("crash.aof", .Always, 0, mut s, mut _ex_db, 0, 1000)? } } catch {
+            CorruptLog { reason } => fail std.sys.IoError { kind: .Invalid, path: reason },
+            err => fail err,
+        }
+        defer aof_close(move aof)
+        set(mut s, "k1", "v1", NO_EXPIRY, 0)
+        aof_put(mut aof, "k1", "v1", NO_EXPIRY)
+        try { aof_flush(mut aof, 0)? } catch {
+            AofError { message } => fail std.sys.IoError { kind: .Other(std.sim.CUT_ERRNO), path: message },
+        }
+    }
+
+    fn run() fails { std.sys.IoError } {
+        let s = Store {}
+        let aof = try { { let _ex_db: Vec<Store> = []; aof_open_dbs("crash.aof", .Always, 0, mut s, mut _ex_db, 1, 1001)? } } catch {
+            CorruptLog { reason } => fail std.sys.IoError { kind: .Invalid, path: reason },
+            err => fail err,
+        }
+        defer aof_close(move aof)
+        set(mut s, "k2", "v2", NO_EXPIRY, 1)
+        aof_put(mut aof, "k2", "v2", NO_EXPIRY)
+        try {
+            aof_flush(mut aof, 1)?
+            aof_compact_dbs(mut aof, mut s, [], 2, 1002)?
+        } catch {
+            AofError { message } => fail std.sys.IoError { kind: .Other(std.sim.CUT_ERRNO), path: message },
+        }
+        set(mut s, "k3", "v3", NO_EXPIRY, 3)
+        aof_put(mut aof, "k3", "v3", NO_EXPIRY)
+        try { aof_flush(mut aof, 3)? } catch {
+            AofError { message } => fail std.sys.IoError { kind: .Other(std.sim.CUT_ERRNO), path: message },
+        }
+    }
+
+    fn verify() -> bool fails { std.sys.IoError } {
+        let s = Store {}
+        let ok = try {
+            let aof = { let _ex_db: Vec<Store> = []; aof_open_dbs("crash.aof", .Always, 0, mut s, mut _ex_db, 4, 1004)? }
+            aof_close(move aof)
+            true
+        } catch {
+            CorruptLog { .. } => false,
+            std.sys.IoError { .. } => false,
+        }
+        if !ok { return false }
+        let k1_ok = if lookup(mut s, "k1", 4) is .Some(i) { std.bytes.eq(entry_bytes_val(s, i), "v1") } else { false }
+        let k2_state = lookup(mut s, "k2", 4)
+        let k2_ok = if k2_state is .Some(i) { std.bytes.eq(entry_bytes_val(s, i), "v2") } else { true }
+        let k3_state = lookup(mut s, "k3", 4)
+        let k3_ok = if k3_state is .Some(i) { std.bytes.eq(entry_bytes_val(s, i), "v3") && k2_state is .Some(_) } else { true }
+        k1_ok && k2_ok && k3_ok
+    }
+}
+
+test "AOF survives simulated power loss at every write, sync, and compaction edge" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, AofCrashTarget } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.passed()
+        assert sweep.baseline()
+        assert sweep.edges() > 0
+        assert sweep.checks() > 0
+
+        for seed in 0..std.sim.CUT_CRASH_SEEDS {
+            let _ = std.sim.Disk.run(.Reset)?
+            let s0 = Store {}
+            {
+                let aof = { let _ex_db: Vec<Store> = []; aof_open_dbs("crash.aof", .Always, 0, mut s0, mut _ex_db, 0, 1000)? }
+                defer aof_close(move aof)
+                set(mut s0, "k1", "v1", NO_EXPIRY, 0)
+                aof_put(mut aof, "k1", "v1", NO_EXPIRY)
+                aof_flush(mut aof, 0)?
+                set(mut s0, "k2", "v2", NO_EXPIRY, 1)
+                aof_put(mut aof, "k2", "v2", NO_EXPIRY)
+                aof_flush(mut aof, 1)?
+                aof_compact_dbs(mut aof, mut s0, [], 2, 1002)?
+                set(mut s0, "k3", "v3", NO_EXPIRY, 3)
+                aof_put(mut aof, "k3", "v3", NO_EXPIRY)
+                aof_flush(mut aof, 3)?
+            }
+            std.sim.Disk.crash(seed)
+            let rec = Store {}
+            let aof_r = { let _ex_db: Vec<Store> = []; aof_open_dbs("crash.aof", .Always, 0, mut rec, mut _ex_db, 4, 1004)? }
+            aof_close(move aof_r)
+            assert lookup(mut rec, "k1", 4) is .Some(_)
+            assert lookup(mut rec, "k2", 4) is .Some(_)
+            assert lookup(mut rec, "k3", 4) is .Some(_)
+        }
+    }
+}
+
+test "AOF replays TAG_TX atomically across truncation, inner corruption, and RENAME" {
+    provide { std.sys.MemFs() } {
+        let store = Store {}
+        let base_len: u64 = 0
+        {
+            let aof = { let _ex_db: Vec<Store> = []; aof_open_dbs("tx.aof", .Always, 0, mut store, mut _ex_db, 0, 1000)? }
+            defer aof_close(move aof)
+            aof_put(mut aof, "base", "0", NO_EXPIRY)
+            aof_flush(mut aof, 0)?
+            let b = std.bytes.Bytes.new()
+            std.sys.Fs.read_into("tx.aof", mut b)?
+            base_len = b.len()
+
+            aof_tx_begin(mut aof)
+            aof_put(mut aof, "t1", "one", NO_EXPIRY)
+            aof_put_i64(mut aof, "t2", 42, 5000)
+            aof_rename(mut aof, "t2", "t2r")
+            aof_tx_commit(mut aof)
+            aof_flush(mut aof, 1)?
+        }
+
+        let full = std.bytes.Bytes.new()
+        std.sys.Fs.read_into("tx.aof", mut full)?
+        assert full.len() > base_len
+
+        // Truncating any byte of TAG_TX rolls back the entire transaction.
+        for cut in base_len + 1..full.len() {
+            std.sys.Fs.write("tx_cut.aof", full.view_range(0, cut).to_vec())?
+            let rs = Store {}
+            let ra = { let _ex_db: Vec<Store> = []; aof_open_dbs("tx_cut.aof", .Always, 0, mut rs, mut _ex_db, 2, 1002)? }
+            aof_close(move ra)
+            assert lookup(mut rs, "base", 2) is .Some(_)
+            assert lookup(mut rs, "t1", 2) is .None
+            assert lookup(mut rs, "t2", 2) is .None
+            assert lookup(mut rs, "t2r", 2) is .None
+        }
+
+        // Complete TAG_TX applies all records including RENAME preserving int + expiry.
+        let ok_s = Store {}
+        let ok_a = { let _ex_db: Vec<Store> = []; aof_open_dbs("tx.aof", .Always, 0, mut ok_s, mut _ex_db, 2, 1002)? }
+        aof_close(move ok_a)
+        assert lookup(mut ok_s, "t1", 2) is .Some(_)
+        assert lookup(mut ok_s, "t2", 2) is .None
+        let .Some(ridx) = lookup(mut ok_s, "t2r", 2) else { assert false; return }
+        assert entry_is_int(ok_s, ridx) && entry_int(ok_s, ridx) == 42
+        assert pttl(mut ok_s, "t2r", 2) == 3998
+
+        // Corrupt inner record inside valid outer CRC32C must fail atomically.
+        let bad = std.bytes.Bytes.new()
+        bad.push_bytes(full.view_range(0, base_len))
+        let inner = full.view_range(base_len + 9, full.len()).to_vec()
+        inner[inner.len() - 1] = inner[inner.len() - 1] ^ 1u8
+        let tx_start = bad.len()
+        bad.push_u64_le(0u64)
+        bad.push_byte(TAG_TX)
+        bad.push_bytes(inner)
+        finish_record(mut bad, tx_start)
+        let bad_s = Store {}
+        let rejected = try {
+            let _ = { let _ex_db: Vec<Store> = []; let (_off, _) = replay_aof_dbs_full(bad, mut bad_s, mut _ex_db, mut [], 2, 1002)?; _off }
+            false
+        } catch { CorruptLog { .. } => true }
+        assert rejected
+        assert lookup(mut bad_s, "t1", 2) is .None
+        assert lookup(mut bad_s, "t2r", 2) is .None
+    }
+}
+
+priv layer TxCrashTarget: std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        let s = Store {}
+        let aof = try { { let _ex_db: Vec<Store> = []; aof_open_dbs("tx_crash.aof", .Always, 0, mut s, mut _ex_db, 0, 1000)? } } catch {
+            CorruptLog { reason } => fail std.sys.IoError { kind: .Invalid, path: reason },
+            err => fail err,
+        }
+        defer aof_close(move aof)
+        aof_put(mut aof, "init", "ok", NO_EXPIRY)
+        try { aof_flush(mut aof, 0)? } catch {
+            AofError { message } => fail std.sys.IoError { kind: .Other(std.sim.CUT_ERRNO), path: message },
+        }
+    }
+
+    fn run() fails { std.sys.IoError } {
+        let s = Store {}
+        let aof = try { { let _ex_db: Vec<Store> = []; aof_open_dbs("tx_crash.aof", .Always, 0, mut s, mut _ex_db, 1, 1001)? } } catch {
+            CorruptLog { reason } => fail std.sys.IoError { kind: .Invalid, path: reason },
+            err => fail err,
+        }
+        defer aof_close(move aof)
+        aof_tx_begin(mut aof)
+        aof_put(mut aof, "a", "1", NO_EXPIRY)
+        aof_put(mut aof, "b", "2", NO_EXPIRY)
+        aof_tx_commit(mut aof)
+        try { aof_flush(mut aof, 1)? } catch {
+            AofError { message } => fail std.sys.IoError { kind: .Other(std.sim.CUT_ERRNO), path: message },
+        }
+    }
+
+    fn verify() -> bool fails { std.sys.IoError } {
+        let s = Store {}
+        let ok = try {
+            let aof = { let _ex_db: Vec<Store> = []; aof_open_dbs("tx_crash.aof", .Always, 0, mut s, mut _ex_db, 2, 1002)? }
+            aof_close(move aof)
+            true
+        } catch {
+            CorruptLog { .. } => false,
+            std.sys.IoError { .. } => false,
+        }
+        if !ok { return false }
+        let init_ok = lookup(mut s, "init", 2) is .Some(_)
+        let has_a = lookup(mut s, "a", 2) is .Some(_)
+        let has_b = lookup(mut s, "b", 2) is .Some(_)
+        init_ok && (has_a == has_b)
+    }
+}

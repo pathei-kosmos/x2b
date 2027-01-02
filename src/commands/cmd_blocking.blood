@@ -1,0 +1,277 @@
+namespace x2b
+
+// Blocking list, sorted set, and stream command handlers.
+
+@cold
+priv fn exec_blocking_cmd(
+    mut store: Store,
+    mut session: Session,
+    mut aof: Aof,
+    mut ctrl: ServerControl,
+    cmd: Cmd,
+    bytes: [u8],
+    spans: [Span],
+    now_ms: i64,
+    in_tx_exec: bool,
+    mut out: std.bytes.Bytes,
+) fails { SyntaxError, InvalidInteger, OutOfMemory, WrongType } {
+    let count = spans.len()
+    let reply_limit = ctrl.limits.reply_limit
+    match cmd {
+        .BlPop | .BrPop => {
+            if count < 3 { return wrong_arity(mut out, cmd_name(cmd)) }
+            let left = cmd is .BlPop
+            let timeout_opt = try {
+                block_parse_timeout(arg(bytes, spans, count - 1), now_ms)?
+            } catch {
+                InvalidFloat {} => { out.push_str("-ERR timeout is not a float or out of range\r\n"); return },
+            }
+            let .Some(deadline_ms) = timeout_opt else {
+                out.push_str("-ERR timeout is negative\r\n")
+                return
+            }
+            let keys_n = count - 2
+            for i in 0..keys_n {
+                let k = arg(bytes, spans, 1 + i)
+                if lookup(mut store, k, now_ms) is .Some(idx) {
+                    if !is_list(entry_kind(store, idx)) { fail WrongType {} }
+                    if list_pop_one(mut store, k, left, now_ms)? is .Some(elem) {
+                        if left { aof_lpop(mut aof, k, 1) } else { aof_rpop(mut aof, k, 1) }
+                        out.push_str("*2\r\n")
+                        bulk(mut out, k)
+                        bulk(mut out, elem)
+                        return
+                    }
+                }
+            }
+            if in_tx_exec {
+                write_block_null(mut out, session.proto)
+                return
+            }
+            let keys: Vec<Vec<u8>> = []
+            for i in 0..keys_n { keys.push(arg(bytes, spans, 1 + i).to_vec()) }
+            block_register(mut ctrl.blocked, store.sip_key, BlockedClient {
+                client_id: session.id,
+                db: session.db,
+                proto: session.proto,
+                deadline_ms,
+                keys: move keys,
+                kind: .ListPop { left },
+            })
+            session.blocked = true
+            session_refresh_plain(mut session)
+        },
+        .BlMove => {
+            if count != 6 { return wrong_arity(mut out, "blmove") }
+            let src = arg(bytes, spans, 1)
+            let dst = arg(bytes, spans, 2)
+            let .Some(from_left) = parse_list_dir(arg(bytes, spans, 3)) else { fail SyntaxError {} }
+            let .Some(to_left) = parse_list_dir(arg(bytes, spans, 4)) else { fail SyntaxError {} }
+            let timeout_opt = try {
+                block_parse_timeout(arg(bytes, spans, 5), now_ms)?
+            } catch {
+                InvalidFloat {} => { out.push_str("-ERR timeout is not a float or out of range\r\n"); return },
+            }
+            let .Some(deadline_ms) = timeout_opt else {
+                out.push_str("-ERR timeout is negative\r\n")
+                return
+            }
+            if list_move_one(mut store, mut aof, src, dst, from_left, to_left, now_ms, reply_limit, mut out)? { return }
+            if in_tx_exec {
+                write_null(mut out, session.proto)
+                return
+            }
+            block_register(mut ctrl.blocked, store.sip_key, BlockedClient {
+                client_id: session.id,
+                db: session.db,
+                proto: session.proto,
+                deadline_ms,
+                keys: [src.to_vec()],
+                kind: .ListMove { dst: dst.to_vec(), from_left, to_left },
+            })
+            session.blocked = true
+            session_refresh_plain(mut session)
+        },
+        .Blmpop => {
+            if count < 5 { return wrong_arity(mut out, "blmpop") }
+            let timeout_opt = try {
+                block_parse_timeout(arg(bytes, spans, 1), now_ms)?
+            } catch {
+                InvalidFloat {} => { out.push_str("-ERR timeout is not a float or out of range\r\n"); return },
+            }
+            let .Some(deadline_ms) = timeout_opt else {
+                out.push_str("-ERR timeout is negative\r\n")
+                return
+            }
+            let nk_i = integer(arg(bytes, spans, 2))?
+            if nk_i <= 0 {
+                out.push_str("-ERR numkeys can't be non-positive value\r\n")
+                return
+            }
+            let nk = nk_i.to_u64()
+            if nk > count - 4 { fail SyntaxError {} }
+            let dir_pos = 3 + nk
+            let .Some(left) = parse_list_dir(arg(bytes, spans, dir_pos)) else { fail SyntaxError {} }
+            let pop_count: u64 = 1
+            if dir_pos + 1 < count {
+                if dir_pos + 3 != count || !eq_letters(arg(bytes, spans, dir_pos + 1), "count") { fail SyntaxError {} }
+                let ci = integer(arg(bytes, spans, dir_pos + 2))?
+                if ci <= 0 {
+                    out.push_str("-ERR count should be greater than 0\r\n")
+                    return
+                }
+                pop_count = ci.to_u64()
+            }
+            for i in 0..nk {
+                let k = arg(bytes, spans, 3 + i)
+                if lookup(mut store, k, now_ms) is .Some(idx) {
+                    if !is_list(entry_kind(store, idx)) { fail WrongType {} }
+                    if list_pop_range(mut store, mut aof, k, idx, left, pop_count, true, reply_limit, mut out) { return }
+                }
+            }
+            if in_tx_exec {
+                write_block_null(mut out, session.proto)
+                return
+            }
+            let keys: Vec<Vec<u8>> = []
+            for i in 0..nk { keys.push(arg(bytes, spans, 3 + i).to_vec()) }
+            block_register(mut ctrl.blocked, store.sip_key, BlockedClient {
+                client_id: session.id,
+                db: session.db,
+                proto: session.proto,
+                deadline_ms,
+                keys: move keys,
+                kind: .ListMPop { left, count: pop_count },
+            })
+            session.blocked = true
+            session_refresh_plain(mut session)
+        },
+        .BzPopMin | .BzPopMax => {
+            if count < 3 { return wrong_arity(mut out, cmd_name(cmd)) }
+            let max = cmd is .BzPopMax
+            let timeout_opt = try {
+                block_parse_timeout(arg(bytes, spans, count - 1), now_ms)?
+            } catch {
+                InvalidFloat {} => { out.push_str("-ERR timeout is not a float or out of range\r\n"); return },
+            }
+            let .Some(deadline_ms) = timeout_opt else {
+                out.push_str("-ERR timeout is negative\r\n")
+                return
+            }
+            let keys_n = count - 2
+            for i in 0..keys_n {
+                let k = arg(bytes, spans, 1 + i)
+                if lookup(mut store, k, now_ms) is .Some(idx) {
+                    if !(entry_kind(store, idx) is .ZSet) { fail WrongType {} }
+                    if zset_pop_one(mut store, k, max, now_ms) is .Some((m, sc)) {
+                        aof_zrem(mut aof, k, m)
+                        format_zpop_single(mut out, k, m, sc, session.proto)
+                        return
+                    }
+                }
+            }
+            if in_tx_exec {
+                write_block_null(mut out, session.proto)
+                return
+            }
+            let keys: Vec<Vec<u8>> = []
+            for i in 0..keys_n { keys.push(arg(bytes, spans, 1 + i).to_vec()) }
+            block_register(mut ctrl.blocked, store.sip_key, BlockedClient {
+                client_id: session.id,
+                db: session.db,
+                proto: session.proto,
+                deadline_ms,
+                keys: move keys,
+                kind: .ZSetPop { max },
+            })
+            session.blocked = true
+            session_refresh_plain(mut session)
+        },
+        .Bzmpop => {
+            if count < 5 { return wrong_arity(mut out, "bzmpop") }
+            let timeout_opt = try {
+                block_parse_timeout(arg(bytes, spans, 1), now_ms)?
+            } catch {
+                InvalidFloat {} => { out.push_str("-ERR timeout is not a float or out of range\r\n"); return },
+            }
+            let .Some(deadline_ms) = timeout_opt else {
+                out.push_str("-ERR timeout is negative\r\n")
+                return
+            }
+            let nk_i = integer(arg(bytes, spans, 2))?
+            if nk_i <= 0 {
+                out.push_str("-ERR numkeys can't be non-positive value\r\n")
+                return
+            }
+            let nk = nk_i.to_u64()
+            if nk > count - 4 { fail SyntaxError {} }
+            let dir_pos = 3 + nk
+            let dir = arg(bytes, spans, dir_pos)
+            let max = if eq_letters(dir, "max") { true }
+                else if eq_letters(dir, "min") { false }
+                else { fail SyntaxError {} }
+            let pop_count: u64 = 1
+            if dir_pos + 1 < count {
+                if dir_pos + 3 != count || !eq_letters(arg(bytes, spans, dir_pos + 1), "count") { fail SyntaxError {} }
+                let ci = integer(arg(bytes, spans, dir_pos + 2))?
+                if ci <= 0 {
+                    out.push_str("-ERR count should be greater than 0\r\n")
+                    return
+                }
+                pop_count = ci.to_u64()
+            }
+            for i in 0..nk {
+                let k = arg(bytes, spans, 3 + i)
+                if lookup(mut store, k, now_ms) is .Some(idx) {
+                    if !(entry_kind(store, idx) is .ZSet) { fail WrongType {} }
+                    if zset_pop_range(mut store, mut aof, k, idx, max, pop_count, now_ms, session.proto, reply_limit, mut out) { return }
+                }
+            }
+            if in_tx_exec {
+                write_block_null(mut out, session.proto)
+                return
+            }
+            let keys: Vec<Vec<u8>> = []
+            for i in 0..nk { keys.push(arg(bytes, spans, 3 + i).to_vec()) }
+            block_register(mut ctrl.blocked, store.sip_key, BlockedClient {
+                client_id: session.id,
+                db: session.db,
+                proto: session.proto,
+                deadline_ms,
+                keys: move keys,
+                kind: .ZSetMPop { max, count: pop_count },
+            })
+            session.blocked = true
+            session_refresh_plain(mut session)
+        },
+        .Bzmove => {
+            if count != 5 { return wrong_arity(mut out, "bzmove") }
+            let src = arg(bytes, spans, 1)
+            let dst = arg(bytes, spans, 2)
+            let dir = arg(bytes, spans, 3)
+            let max = if eq_letters(dir, "max") { true } else if eq_letters(dir, "min") { false } else { fail SyntaxError {} }
+            let dl_opt = try { block_parse_timeout(arg(bytes, spans, 4), now_ms)? } catch {
+                InvalidFloat {} => { out.push_str("-ERR timeout is not a float or out of range\r\n"); return },
+            }
+            let .Some(deadline_ms) = dl_opt else {
+                out.push_str("-ERR timeout is negative\r\n"); return
+            }
+            if zset_move_one(mut store, mut aof, src, dst, max, now_ms, session.proto, reply_limit, mut out)? { return }
+            if in_tx_exec {
+                write_block_null(mut out, session.proto)
+                return
+            }
+            block_register(mut ctrl.blocked, store.sip_key, BlockedClient {
+                client_id: session.id,
+                db: session.db,
+                proto: session.proto,
+                deadline_ms,
+                keys: [src.to_vec()],
+                kind: .ZSetMove { dst: dst.to_vec(), max },
+            })
+            session.blocked = true
+            session_refresh_plain(mut session)
+        },
+        _ => {},
+    }
+}

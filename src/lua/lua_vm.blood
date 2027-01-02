@@ -1,0 +1,615 @@
+namespace x2b
+
+// Lua VM call frames and bytecode interpreter loop.
+
+priv fn lua_push_frame(mut vm: LuaVm, cid: u32, args: [LuaVal], want_ret: i16, is_pcall: bool) fails { LuaError } {
+    if vm.frames.len() >= LUA_MAX_CALL_DEPTH {
+        fail LuaError { message: "stack overflow" }
+    }
+    let pid = vm.closures[cid.to_u64()].proto_id
+    let nlocals = vm.protos[pid.to_u64()].nlocals.to_u64()
+    let nparams = vm.protos[pid.to_u64()].nparams.to_u64()
+    let locals: Vec<LuaVal> = Vec.filled(nlocals, .Nil)
+    let slot_uv: Vec<i32> = Vec.filled(nlocals, -1)
+    for i in 0..nlocals {
+        if vm.protos[pid.to_u64()].captured.len() > i && vm.protos[pid.to_u64()].captured[i] {
+            let uid = vm.upvals.len().to_u32()
+            vm.upvals.push(LuaUpval { val: .Nil })
+            slot_uv[i] = uid.to_i32()
+        }
+    }
+    for i in 0..nparams {
+        if i >= args.len() { break }
+        if slot_uv[i] >= 0 {
+            vm.upvals[slot_uv[i].to_u64()].val = args[i]
+        } else {
+            locals[i] = args[i]
+        }
+    }
+    let varargs: Vec<LuaVal> = []
+    if vm.protos[pid.to_u64()].is_vararg && args.len() > nparams {
+        for i in nparams..args.len() { varargs.push(args[i]) }
+    }
+    let base = vm.stack.len()
+    vm.frames.push(LuaFrame {
+        closure_id: cid,
+        proto_id: pid,
+        pc: 0,
+        base,
+        want_ret,
+        is_pcall,
+        locals: move locals,
+        slot_uv: move slot_uv,
+        varargs: move varargs,
+    })
+}
+
+priv fn lua_deliver_results(mut vm: LuaVm, results: [LuaVal], base: u64, want: i16) fails { LuaError } {
+    vm.stack.truncate(base)
+    if want == -1i16 {
+        vm.last_nret = results.len()
+        for r in results { lua_push(mut vm, r)? }
+    } else {
+        let w = want.to_u64()
+        for i in 0..w {
+            lua_push(mut vm, if i < results.len() { results[i] } else { .Nil })?
+        }
+        vm.last_nret = w
+    }
+}
+
+priv fn lua_raise(mut vm: LuaVm, msg: str) -> Option<LuaError> {
+    // Unwind to nearest pcall frame, otherwise return fatal error.
+    while !vm.frames.is_empty() {
+        let fi = vm.frames.len() - 1
+        let f = vm.frames[fi]
+        let is_pc = f.is_pcall
+        let base = f.base
+        let want = f.want_ret
+        vm.frames.truncate(fi)
+        if is_pc {
+            let err_val = try { lua_str_val(mut vm, msg)? } catch { LuaError { .. } => .Nil }
+            let res: Vec<LuaVal> = [.Bool(false), err_val]
+            return try {
+                lua_deliver_results(mut vm, res, base, want)?
+                .None
+            } catch {
+                e => .Some(e),
+            }
+        }
+    }
+    .Some(LuaError { message: msg.clone() })
+}
+
+priv fn lua_get_mt(vm: LuaVm, v: LuaVal) -> Option<u32> {
+    match v {
+        .Table(tid) => vm.tables[tid.to_u64()].metatable,
+        .Str(_) => if vm.str_mt_tid > 0u32 { .Some(vm.str_mt_tid) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn lua_num_op(vm: LuaVm, v: LuaVal) -> f64 fails { LuaError } {
+    match lua_to_number(vm, v) {
+        .Some(n) => n,
+        .None => fail LuaError { message: "attempt to perform arithmetic on a ${lua_type_name(v)} value" },
+    }
+}
+
+fn lua_vm_start_chunk(mut vm: LuaVm, move chunk: LuaChunk, args: [LuaVal]) fails { LuaError } {
+    let base_pid = vm.protos.len().to_u32()
+    for pr in chunk.protos {
+        let strs_c: Vec<Vec<u8>> = Vec.with_capacity(pr.strs.len())
+        for s in pr.strs { strs_c.push(s.clone()) }
+        vm.protos.push(LuaProto {
+            code: pr.code.clone(),
+            nums: pr.nums.clone(),
+            strs: move strs_c,
+            nparams: pr.nparams,
+            is_vararg: pr.is_vararg,
+            nlocals: pr.nlocals,
+            captured: pr.captured.clone(),
+            upval_descs: pr.upval_descs.clone(),
+        })
+    }
+    let root_pid = base_pid + chunk.root
+    // Remap NewClosure proto ids if appended onto existing protos.
+    if base_pid > 0u32 {
+        for pi in base_pid.to_u64()..vm.protos.len() {
+            for oi in 0..vm.protos[pi].code.len() {
+                match vm.protos[pi].code[oi] {
+                    .NewClosure(cp) => { vm.protos[pi].code[oi] = .NewClosure(cp + base_pid) },
+                    _ => (),
+                }
+            }
+        }
+    }
+    let cid = vm.closures.len().to_u32()
+    vm.closures.push(LuaClosure { proto_id: root_pid })
+    vm.stack.clear()
+    vm.frames.clear()
+    vm.last_nret = 0
+    vm.steps = 0
+    lua_push_frame(mut vm, cid, args, -1i16, false)?
+}
+
+fn lua_vm_start_closure(mut vm: LuaVm, fn_val: LuaVal, args: [LuaVal]) fails { LuaError } {
+    match fn_val {
+        .Closure(cid) => {
+            vm.stack.clear()
+            vm.frames.clear()
+            vm.last_nret = 0
+            vm.steps = 0
+            lua_push_frame(mut vm, cid, args, -1i16, false)?
+        },
+        _ => fail LuaError { message: "expected Lua function callback" },
+    }
+}
+
+fn lua_vm_resume(mut vm: LuaVm, results: [LuaVal], is_err: bool, err_msg: str) -> LuaRunState {
+    if is_err {
+        if lua_raise(mut vm, err_msg) is .Some(err) {
+            return .Error { message: err.message }
+        }
+        return lua_vm_run(mut vm)
+    }
+    let base = vm.host_base
+    let want = vm.host_want
+    let _ = try { lua_deliver_results(mut vm, results, base, want)? } catch {
+        LuaError { message } => {
+            if lua_raise(mut vm, message) is .Some(err) {
+                return .Error { message: err.message }
+            }
+        },
+    }
+    lua_vm_run(mut vm)
+}
+
+fn lua_vm_run(mut vm: LuaVm) -> LuaRunState {
+    let stop_depth: u64 = 0
+    lua_vm_run_until(mut vm, stop_depth)
+}
+
+priv fn lua_vm_call_sync(mut vm: LuaVm, fn_val: LuaVal, args: [LuaVal], want: i16) -> Vec<LuaVal> fails { LuaError } {
+    let saved_depth = vm.frames.len()
+    let saved_stack = vm.stack.len()
+    match fn_val {
+        .Native(nid) => {
+            return lua_call_native(mut vm, nid, args)?
+        },
+        .Closure(cid) => {
+            lua_push_frame(mut vm, cid, args, want, false)?
+        },
+        _ => fail LuaError { message: "attempt to call a ${lua_type_name(fn_val)} value" },
+    }
+    match lua_vm_run_until(mut vm, saved_depth) {
+        .Done { results } => move results,
+        .Error { message } => fail LuaError { message },
+        .HostCall { .. } => {
+            vm.frames.truncate(saved_depth)
+            vm.stack.truncate(saved_stack)
+            fail LuaError { message: "cannot yield across callback boundary" }
+        },
+    }
+}
+
+priv fn lua_vm_run_until(mut vm: LuaVm, stop_depth: u64) -> LuaRunState {
+    while vm.frames.len() > stop_depth {
+        vm.steps += 1
+        if vm.steps > vm.max_steps {
+            return .Error { message: "script reached max execution steps" }
+        }
+        let fi = vm.frames.len() - 1
+        let pid = vm.frames[fi].proto_id.to_u64()
+        let pc = vm.frames[fi].pc
+        if pc >= vm.protos[pid].code.len() {
+            let fbase = vm.frames[fi].base
+            let fwant = vm.frames[fi].want_ret
+            let fis_pc = vm.frames[fi].is_pcall
+            vm.frames.truncate(fi)
+            if fi == stop_depth {
+                return .Done { results: [] }
+            }
+            let res: Vec<LuaVal> = if fis_pc { [.Bool(true)] } else { [] }
+            let _ = try { lua_deliver_results(mut vm, res, fbase, fwant)? } catch {
+                LuaError { message } => return .Error { message },
+            }
+            continue
+        }
+        let op = vm.protos[pid].code[pc]
+        vm.frames[fi].pc = pc + 1
+        let step_err: Option<LuaError> = try {
+            match op {
+                .PushNil => lua_push(mut vm, .Nil)?,
+                .PushBool(b) => lua_push(mut vm, .Bool(b))?,
+                .PushNum(id) => lua_push(mut vm, .Num(vm.protos[pid].nums[id.to_u64()]))?,
+                .PushStr(id) => {
+                    let s = vm.protos[pid].strs[id.to_u64()].clone()
+                    let v = lua_str_val(mut vm, s)?
+                    lua_push(mut vm, v)?
+                },
+                .Pop => { let _ = lua_pop(mut vm)? },
+                .LoadLocal(slot) => {
+                    let uv = vm.frames[fi].slot_uv[slot.to_u64()]
+                    let v = if uv >= 0 { vm.upvals[uv.to_u64()].val } else { vm.frames[fi].locals[slot.to_u64()] }
+                    lua_push(mut vm, v)?
+                },
+                .StoreLocal(slot) => {
+                    let v = lua_pop(mut vm)?
+                    let uv = vm.frames[fi].slot_uv[slot.to_u64()]
+                    if uv >= 0 { vm.upvals[uv.to_u64()].val = v } else { vm.frames[fi].locals[slot.to_u64()] = v }
+                },
+                .LoadUpval(idx) => {
+                    let cid = vm.frames[fi].closure_id.to_u64()
+                    let uid = vm.closures[cid].upvals[idx.to_u64()].to_u64()
+                    lua_push(mut vm, vm.upvals[uid].val)?
+                },
+                .StoreUpval(idx) => {
+                    let v = lua_pop(mut vm)?
+                    let cid = vm.frames[fi].closure_id.to_u64()
+                    let uid = vm.closures[cid].upvals[idx.to_u64()].to_u64()
+                    vm.upvals[uid].val = v
+                },
+                .LoadGlobal(id) => {
+                    let s = vm.protos[pid].strs[id.to_u64()].clone()
+                    let k = lua_str_val(mut vm, s)?
+                    let v = lua_table_get(vm, vm.globals_tid, k)
+                    lua_push(mut vm, v)?
+                },
+                .StoreGlobal(id) => {
+                    let v = lua_pop(mut vm)?
+                    let s = vm.protos[pid].strs[id.to_u64()].clone()
+                    let k = lua_str_val(mut vm, s)?
+                    lua_table_set(mut vm, vm.globals_tid, k, v)?
+                },
+                .NewTable => {
+                    let tid = lua_new_table(mut vm)?
+                    lua_push(mut vm, .Table(tid))?
+                },
+                .GetTable => {
+                    let k = lua_pop(mut vm)?
+                    let obj = lua_pop(mut vm)?
+                    let res: LuaVal = .Nil
+                    if obj is .Table(tid) {
+                        res = lua_table_get(vm, tid, k)
+                        if res is .Nil {
+                            if lua_get_mt(vm, obj) is .Some(mt) {
+                                let ik = lua_str_val(mut vm, "__index")?
+                                let idx_mm = lua_table_get(vm, mt, ik)
+                                match idx_mm {
+                                    .Table(mt_tbl) => { res = lua_table_get(vm, mt_tbl, k) },
+                                    .Closure(_) | .Native(_) => {
+                                        let r = lua_vm_call_sync(mut vm, idx_mm, [obj, k], 1i16)?
+                                        res = if r.is_empty() { .Nil } else { r[0] }
+                                    },
+                                    _ => (),
+                                }
+                            }
+                        }
+                    } else if lua_get_mt(vm, obj) is .Some(mt) {
+                        let ik = lua_str_val(mut vm, "__index")?
+                        let idx_mm = lua_table_get(vm, mt, ik)
+                        match idx_mm {
+                            .Table(mt_tbl) => { res = lua_table_get(vm, mt_tbl, k) },
+                            _ => (),
+                        }
+                    } else {
+                        fail LuaError { message: "attempt to index a ${lua_type_name(obj)} value" }
+                    }
+                    lua_push(mut vm, res)?
+                },
+                .SetTable => {
+                    let val = lua_pop(mut vm)?
+                    let k = lua_pop(mut vm)?
+                    let obj = lua_pop(mut vm)?
+                    match obj {
+                        .Table(tid) => {
+                            let existing = lua_table_get(vm, tid, k)
+                            if existing is .Nil {
+                                if lua_get_mt(vm, obj) is .Some(mt) {
+                                    let nk = lua_str_val(mut vm, "__newindex")?
+                                    let ni_mm = lua_table_get(vm, mt, nk)
+                                    match ni_mm {
+                                        .Table(mt_tbl) => { lua_table_set(mut vm, mt_tbl, k, val)? },
+                                        .Closure(_) | .Native(_) => {
+                                            let _ = lua_vm_call_sync(mut vm, ni_mm, [obj, k, val], 0i16)?
+                                        },
+                                        _ => { lua_table_set(mut vm, tid, k, val)? },
+                                    }
+                                } else {
+                                    lua_table_set(mut vm, tid, k, val)?
+                                }
+                            } else {
+                                lua_table_set(mut vm, tid, k, val)?
+                            }
+                        },
+                        _ => fail LuaError { message: "attempt to index a ${lua_type_name(obj)} value" },
+                    }
+                },
+                .SetTableKeep => {
+                    let val = lua_pop(mut vm)?
+                    let k = lua_pop(mut vm)?
+                    let tbl = vm.stack[vm.stack.len() - 1]
+                    match tbl {
+                        .Table(tid) => lua_table_set(mut vm, tid, k, val)?,
+                        _ => fail LuaError { message: "internal table ctor error" },
+                    }
+                },
+                .SetArray(idx) => {
+                    let val = lua_pop(mut vm)?
+                    let tbl = vm.stack[vm.stack.len() - 1]
+                    match tbl {
+                        .Table(tid) => lua_table_set(mut vm, tid, .Num(idx.to_f64()), val)?,
+                        _ => fail LuaError { message: "internal table ctor error" },
+                    }
+                },
+                .SetArrayLast(start_idx) => {
+                    let cnt = vm.last_nret
+                    let vals: Vec<LuaVal> = Vec.filled(cnt, .Nil)
+                    let i = cnt
+                    while i > 0 { i -= 1; vals[i] = lua_pop(mut vm)? }
+                    let tbl = vm.stack[vm.stack.len() - 1]
+                    match tbl {
+                        .Table(tid) => {
+                            for j in 0..cnt {
+                                lua_table_set(mut vm, tid, .Num((start_idx.to_u64() + j).to_f64()), vals[j])?
+                            }
+                        },
+                        _ => fail LuaError { message: "internal table ctor error" },
+                    }
+                },
+                .NewClosure(child_pid) => {
+                    let cid = lua_make_closure(mut vm, child_pid)
+                    lua_push(mut vm, .Closure(cid))?
+                },
+                .LoadVararg(want) => {
+                    let vas = vm.frames[fi].varargs.clone()
+                    if want == -1i16 {
+                        vm.last_nret = vas.len()
+                        for v in vas { lua_push(mut vm, v)? }
+                    } else {
+                        let w = want.to_u64()
+                        for i in 0..w {
+                            lua_push(mut vm, if i < vas.len() { vas[i] } else { .Nil })?
+                        }
+                        vm.last_nret = w
+                    }
+                },
+                .Add => { let b = lua_num_op(vm, lua_pop(mut vm)?)?; let a = lua_num_op(vm, lua_pop(mut vm)?)?; lua_push(mut vm, .Num(a + b))? },
+                .Sub => { let b = lua_num_op(vm, lua_pop(mut vm)?)?; let a = lua_num_op(vm, lua_pop(mut vm)?)?; lua_push(mut vm, .Num(a - b))? },
+                .Mul => { let b = lua_num_op(vm, lua_pop(mut vm)?)?; let a = lua_num_op(vm, lua_pop(mut vm)?)?; lua_push(mut vm, .Num(a * b))? },
+                .Div => { let b = lua_num_op(vm, lua_pop(mut vm)?)?; let a = lua_num_op(vm, lua_pop(mut vm)?)?; lua_push(mut vm, .Num(a / b))? },
+                .Mod => {
+                    let b = lua_num_op(vm, lua_pop(mut vm)?)?
+                    let a = lua_num_op(vm, lua_pop(mut vm)?)?
+                    lua_push(mut vm, .Num(a - std.f64.floor(a / b) * b))?
+                },
+                .Pow => { let b = lua_num_op(vm, lua_pop(mut vm)?)?; let a = lua_num_op(vm, lua_pop(mut vm)?)?; lua_push(mut vm, .Num(std.f64.pow(a, b)))? },
+                .Neg => { let a = lua_num_op(vm, lua_pop(mut vm)?)?; lua_push(mut vm, .Num(0.0 - a))? },
+                .Not => { let a = lua_pop(mut vm)?; lua_push(mut vm, .Bool(!lua_val_truthy(a)))? },
+                .Len => {
+                    let a = lua_pop(mut vm)?
+                    let n: u64 = match a {
+                        .Str(sid) => vm.strings[sid.to_u64()].len(),
+                        .Table(tid) => lua_table_len(vm, tid),
+                        _ => fail LuaError { message: "attempt to get length of a ${lua_type_name(a)} value" },
+                    }
+                    lua_push(mut vm, .Num(n.to_f64()))?
+                },
+                .Concat(cnt) => {
+                    let n = cnt.to_u64()
+                    let parts: Vec<LuaVal> = Vec.filled(n, .Nil)
+                    let i = n
+                    while i > 0 { i -= 1; parts[i] = lua_pop(mut vm)? }
+                    let buf = std.bytes.Bytes.new()
+                    for pv in parts {
+                        match pv {
+                            .Str(sid) => buf.push_bytes(vm.strings[sid.to_u64()]),
+                            .Num(num) => buf.push_str(lua_num_to_str(num)),
+                            _ => fail LuaError { message: "attempt to concatenate a ${lua_type_name(pv)} value" },
+                        }
+                    }
+                    let res = lua_str_val(mut vm, buf)?
+                    lua_push(mut vm, res)?
+                },
+                .Eq => { let b = lua_pop(mut vm)?; let a = lua_pop(mut vm)?; lua_push(mut vm, .Bool(lua_val_eq(vm, a, b)))? },
+                .Ne => { let b = lua_pop(mut vm)?; let a = lua_pop(mut vm)?; lua_push(mut vm, .Bool(!lua_val_eq(vm, a, b)))? },
+                .Lt | .Le | .Gt | .Ge => {
+                    let b = lua_pop(mut vm)?
+                    let a = lua_pop(mut vm)?
+                    let res = match a {
+                        .Num(na) => match b {
+                            .Num(nb) => match op {
+                                .Lt => na < nb, .Le => na <= nb, .Gt => na > nb, _ => na >= nb,
+                            },
+                            _ => fail LuaError { message: "attempt to compare ${lua_type_name(a)} with ${lua_type_name(b)}" },
+                        },
+                        .Str(sa) => match b {
+                            .Str(sb) => {
+                                let cmp = lua_cmp_bytes(vm.strings[sa.to_u64()], vm.strings[sb.to_u64()])
+                                match op {
+                                    .Lt => cmp < 0, .Le => cmp <= 0, .Gt => cmp > 0, _ => cmp >= 0,
+                                }
+                            },
+                            _ => fail LuaError { message: "attempt to compare ${lua_type_name(a)} with ${lua_type_name(b)}" },
+                        },
+                        _ => fail LuaError { message: "attempt to compare ${lua_type_name(a)} with ${lua_type_name(b)}" },
+                    }
+                    lua_push(mut vm, .Bool(res))?
+                },
+                .Jump(rel) => { vm.frames[fi].pc = (vm.frames[fi].pc.to_i64() + rel.to_i64()).to_u64() },
+                .JumpIfFalse(rel) => {
+                    let v = lua_pop(mut vm)?
+                    if !lua_val_truthy(v) { vm.frames[fi].pc = (vm.frames[fi].pc.to_i64() + rel.to_i64()).to_u64() }
+                },
+                .JumpIfTrue(rel) => {
+                    let v = lua_pop(mut vm)?
+                    if lua_val_truthy(v) { vm.frames[fi].pc = (vm.frames[fi].pc.to_i64() + rel.to_i64()).to_u64() }
+                },
+                .JumpIfFalseKeep(rel) => {
+                    if !lua_val_truthy(vm.stack[vm.stack.len() - 1]) {
+                        vm.frames[fi].pc = (vm.frames[fi].pc.to_i64() + rel.to_i64()).to_u64()
+                    }
+                },
+                .JumpIfTrueKeep(rel) => {
+                    if lua_val_truthy(vm.stack[vm.stack.len() - 1]) {
+                        vm.frames[fi].pc = (vm.frames[fi].pc.to_i64() + rel.to_i64()).to_u64()
+                    }
+                },
+                .ForPrep(vs) => {
+                    let vu = vs.to_u64()
+                    let init_v = if vm.frames[fi].slot_uv[vu] >= 0 { vm.upvals[vm.frames[fi].slot_uv[vu].to_u64()].val } else { vm.frames[fi].locals[vu] }
+                    let init = lua_num_op(vm, init_v)?
+                    let lim = lua_num_op(vm, vm.frames[fi].locals[vu + 1])?
+                    let stp = lua_num_op(vm, vm.frames[fi].locals[vu + 2])?
+                    if vm.frames[fi].slot_uv[vu] >= 0 {
+                        let uid = vm.upvals.len().to_u32()
+                        vm.upvals.push(LuaUpval { val: .Num(init) })
+                        vm.frames[fi].slot_uv[vu] = uid.to_i32()
+                    } else {
+                        vm.frames[fi].locals[vu] = .Num(init)
+                    }
+                    vm.frames[fi].locals[vu + 1] = .Num(lim)
+                    vm.frames[fi].locals[vu + 2] = .Num(stp)
+                    let ok = if stp >= 0.0 { init <= lim } else { init >= lim }
+                    if !ok {
+                        // Skip loop body to matching ForLoop + 1.
+                        let scan = vm.frames[fi].pc
+                        let depth: u64 = 1
+                        while scan < vm.protos[pid].code.len() {
+                            match vm.protos[pid].code[scan] {
+                                .ForPrep(_) => { depth += 1 },
+                                .ForLoop(fs, _) => {
+                                    depth -= 1
+                                    if depth == 0 && fs == vs { scan += 1; break }
+                                },
+                                _ => (),
+                            }
+                            scan += 1
+                        }
+                        vm.frames[fi].pc = scan
+                    }
+                },
+                .ForLoop(vs, back) => {
+                    let vu = vs.to_u64()
+                    let cur_v = if vm.frames[fi].slot_uv[vu] >= 0 { vm.upvals[vm.frames[fi].slot_uv[vu].to_u64()].val } else { vm.frames[fi].locals[vu] }
+                    let cur = lua_num_op(vm, cur_v)?
+                    let lim = lua_num_op(vm, vm.frames[fi].locals[vu + 1])?
+                    let stp = lua_num_op(vm, vm.frames[fi].locals[vu + 2])?
+                    let nxt = cur + stp
+                    let ok = if stp >= 0.0 { nxt <= lim } else { nxt >= lim }
+                    if ok {
+                        if vm.frames[fi].slot_uv[vu] >= 0 {
+                            let uid = vm.upvals.len().to_u32()
+                            vm.upvals.push(LuaUpval { val: .Num(nxt) })
+                            vm.frames[fi].slot_uv[vu] = uid.to_i32()
+                        } else {
+                            vm.frames[fi].locals[vu] = .Num(nxt)
+                        }
+                        vm.frames[fi].pc = (vm.frames[fi].pc.to_i64() + back.to_i64()).to_u64()
+                    }
+                },
+                .Call(fixed, want) | .CallLast(fixed, want) => {
+                    let argc = if op is .CallLast(_, _) { fixed.to_u64() + vm.last_nret } else { fixed.to_u64() }
+                    let args: Vec<LuaVal> = Vec.filled(argc, .Nil)
+                    let i = argc
+                    while i > 0 { i -= 1; args[i] = lua_pop(mut vm)? }
+                    let fn_val = lua_pop(mut vm)?
+                    match fn_val {
+                        .Closure(cid) => {
+                            lua_push_frame(mut vm, cid, args, want, false)?
+                        },
+                        .Native(nid) => {
+                            if nid >= 100u16 && nid <= 115u16 {
+                                vm.host_base = vm.stack.len()
+                                vm.host_want = want
+                                return .HostCall { native_id: nid, args: move args }
+                            }
+                            if nid == LUA_NAT_PCALL {
+                                if args.is_empty() { fail LuaError { message: "bad argument #1 to 'pcall' (value expected)" } }
+                                let target = args[0]
+                                let cargs: Vec<LuaVal> = if args.len() > 1 { args[1..args.len()].to_vec() } else { [] }
+                                match target {
+                                    .Closure(cid) => {
+                                        lua_push_frame(mut vm, cid, cargs, want, true)?
+                                    },
+                                    .Native(tnid) => {
+                                        if tnid >= 100u16 && tnid <= 115u16 {
+                                            // Push a sentinel pcall frame so host error unwinds cleanly.
+                                            let base_s = vm.stack.len()
+                                            let dummy_cid = vm.closures[0].proto_id
+                                            let _ = dummy_cid
+                                            vm.frames.push(LuaFrame { closure_id: 0u32, proto_id: 0u32, pc: vm.protos[0].code.len(), base: base_s, want_ret: want, is_pcall: true })
+                                            vm.host_base = base_s
+                                            vm.host_want = -1i16
+                                            return .HostCall { native_id: tnid, args: move cargs }
+                                        }
+                                        let pc_res: Result<Vec<LuaVal>, LuaError> = try {
+                                            .Ok(lua_call_native(mut vm, tnid, cargs)?)
+                                        } catch {
+                                            e => .Err(e),
+                                        }
+                                        let out_r: Vec<LuaVal> = match move pc_res {
+                                            .Ok(rs) => {
+                                                let v: Vec<LuaVal> = [.Bool(true)]
+                                                for x in rs { v.push(x) }
+                                                v
+                                            },
+                                            .Err(LuaError { message }) => {
+                                                [.Bool(false), lua_str_val(mut vm, message)?]
+                                            },
+                                        }
+                                        lua_deliver_results(mut vm, out_r, vm.stack.len(), want)?
+                                    },
+                                    _ => {
+                                        let out_r: Vec<LuaVal> = [.Bool(false), lua_str_val(mut vm, "attempt to call a ${lua_type_name(target)} value")?]
+                                        lua_deliver_results(mut vm, out_r, vm.stack.len(), want)?
+                                    },
+                                }
+                            } else {
+                                let res = lua_call_native(mut vm, nid, args)?
+                                lua_deliver_results(mut vm, res, vm.stack.len(), want)?
+                            }
+                        },
+                        .GmatchIter(gid) => {
+                            let res = lua_call_native(mut vm, LUA_NAT_STR_GMATCH_ITER, [.Num(gid.to_f64())])?
+                            lua_deliver_results(mut vm, res, vm.stack.len(), want)?
+                        },
+                        _ => fail LuaError { message: "attempt to call a ${lua_type_name(fn_val)} value" },
+                    }
+                },
+                .Return(fixed) | .ReturnLast(fixed) => {
+                    let nret = if op is .ReturnLast(_) { fixed.to_u64() + vm.last_nret } else { fixed.to_u64() }
+                    let res: Vec<LuaVal> = Vec.filled(nret, .Nil)
+                    let i = nret
+                    while i > 0 { i -= 1; res[i] = lua_pop(mut vm)? }
+                    let fbase = vm.frames[fi].base
+                    let fwant = vm.frames[fi].want_ret
+                    let fis_pc = vm.frames[fi].is_pcall
+                    vm.frames.truncate(fi)
+                    if fi == stop_depth {
+                        return .Done { results: move res }
+                    }
+                    if fis_pc {
+                        let wrapped: Vec<LuaVal> = [.Bool(true)]
+                        for x in res { wrapped.push(x) }
+                        lua_deliver_results(mut vm, wrapped, fbase, fwant)?
+                    } else {
+                        lua_deliver_results(mut vm, res, fbase, fwant)?
+                    }
+                },
+                .SetLastNret(n) => { vm.last_nret = n.to_u64() },
+                .PushLastNret => { lua_push(mut vm, .Num(vm.last_nret.to_f64()))? },
+            }
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        if step_err is .Some(LuaError { message }) {
+            if lua_raise(mut vm, message) is .Some(fatal) {
+                return .Error { message: fatal.message }
+            }
+        }
+    }
+    .Done { results: [] }
+}

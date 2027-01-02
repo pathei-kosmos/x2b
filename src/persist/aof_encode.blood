@@ -1,0 +1,582 @@
+namespace x2b
+
+// AOF binary encoders for strings, keys, hashes, lists, sets, and sorted sets.
+
+priv fn encode_put(mut buf: std.bytes.Bytes, key: [u8], value: [u8], abs_expires_at_ms: i64) {
+    let start = buf.len()
+    buf.reserve(26 + key.len() + value.len())
+    buf.push_u64_le(0u64)
+    buf.push_byte(TAG_PUT)
+    buf.push_u32_le(key.len().to_u32())
+    buf.push_u32_le(value.len().to_u32())
+    if abs_expires_at_ms != NO_EXPIRY {
+        buf.push_byte(1u8)
+        buf.push_u64_le(abs_expires_at_ms.to_u64())
+    } else {
+        buf.push_byte(0u8)
+        buf.push_u64_le(0u64)
+    }
+    buf.push_bytes(key)
+    buf.push_bytes(value)
+    finish_record(mut buf, start)
+}
+
+priv fn encode_put_i64(mut buf: std.bytes.Bytes, key: [u8], value: i64, abs_expires_at_ms: i64) {
+    let start = buf.len()
+    buf.reserve(30 + key.len())
+    buf.push_u64_le(0u64)
+    buf.push_byte(TAG_PUT_INT)
+    buf.push_u32_le(key.len().to_u32())
+    if abs_expires_at_ms != NO_EXPIRY {
+        buf.push_byte(1u8)
+        buf.push_u64_le(abs_expires_at_ms.to_u64())
+    } else {
+        buf.push_byte(0u8)
+        buf.push_u64_le(0u64)
+    }
+    buf.push_u64_le(value.to_u64())
+    buf.push_bytes(key)
+    finish_record(mut buf, start)
+}
+
+fn aof_put(mut aof: Aof, key: [u8], value: [u8], abs_expires_at_ms: i64) {
+    if !aof_enabled(aof) { return }
+    if aof.in_tx {
+        encode_put(mut aof.tx_buf, key, value, abs_expires_at_ms)
+    } else {
+        encode_put(mut aof.rec_buf, key, value, abs_expires_at_ms); aof_commit_rec(mut aof)
+    }
+}
+
+fn aof_put_i64(mut aof: Aof, key: [u8], value: i64, abs_expires_at_ms: i64) {
+    if !aof_enabled(aof) { return }
+    if aof.in_tx {
+        encode_put_i64(mut aof.tx_buf, key, value, abs_expires_at_ms)
+    } else {
+        encode_put_i64(mut aof.rec_buf, key, value, abs_expires_at_ms); aof_commit_rec(mut aof)
+    }
+}
+
+priv fn encode_del(mut buf: std.bytes.Bytes, key: [u8]) {
+    let start = buf.len()
+    buf.push_u64_le(0u64)
+    buf.push_byte(TAG_DEL)
+    buf.push_u32_le(key.len().to_u32())
+    buf.push_bytes(key)
+    finish_record(mut buf, start)
+}
+
+fn aof_del(mut aof: Aof, key: [u8]) {
+    if !aof_enabled(aof) { return }
+    if aof.in_tx {
+        encode_del(mut aof.tx_buf, key)
+    } else {
+        encode_del(mut aof.rec_buf, key); aof_commit_rec(mut aof)
+    }
+}
+
+priv fn encode_expire(mut buf: std.bytes.Bytes, key: [u8], abs_expires_at_ms: i64) {
+    let start = buf.len()
+    buf.push_u64_le(0u64)
+    buf.push_byte(TAG_EXPIRE)
+    buf.push_u32_le(key.len().to_u32())
+    buf.push_u64_le(abs_expires_at_ms.to_u64())
+    buf.push_bytes(key)
+    finish_record(mut buf, start)
+}
+
+fn aof_expire(mut aof: Aof, key: [u8], abs_expires_at_ms: i64) {
+    if !aof_enabled(aof) { return }
+    if aof.in_tx {
+        encode_expire(mut aof.tx_buf, key, abs_expires_at_ms)
+    } else {
+        encode_expire(mut aof.rec_buf, key, abs_expires_at_ms); aof_commit_rec(mut aof)
+    }
+}
+
+priv fn encode_persist(mut buf: std.bytes.Bytes, key: [u8]) {
+    let start = buf.len()
+    buf.push_u64_le(0u64)
+    buf.push_byte(TAG_PERSIST)
+    buf.push_u32_le(key.len().to_u32())
+    buf.push_bytes(key)
+    finish_record(mut buf, start)
+}
+
+fn aof_persist(mut aof: Aof, key: [u8]) {
+    if !aof_enabled(aof) { return }
+    if aof.in_tx {
+        encode_persist(mut aof.tx_buf, key)
+    } else {
+        encode_persist(mut aof.rec_buf, key); aof_commit_rec(mut aof)
+    }
+}
+
+priv fn encode_clear(mut buf: std.bytes.Bytes) {
+    let start = buf.len()
+    buf.push_u64_le(0u64)
+    buf.push_byte(TAG_CLEAR)
+    finish_record(mut buf, start)
+}
+
+fn aof_clear(mut aof: Aof) {
+    if !aof_enabled(aof) { return }
+    if aof.in_tx {
+        encode_clear(mut aof.tx_buf)
+    } else {
+        encode_clear(mut aof.rec_buf); aof_commit_rec(mut aof)
+    }
+}
+
+priv fn encode_select(mut buf: std.bytes.Bytes, db: u8) {
+    let start = buf.len()
+    buf.push_u64_le(0u64)
+    buf.push_byte(TAG_SELECT)
+    buf.push_byte(db)
+    finish_record(mut buf, start)
+}
+
+fn aof_select(mut aof: Aof, db: u8) {
+    if !aof_enabled(aof) || aof.current_db == db { return }
+    if aof.in_tx {
+        encode_select(mut aof.tx_buf, db)
+    } else {
+        encode_select(mut aof.rec_buf, db); aof_commit_rec(mut aof)
+    }
+    aof.current_db = db
+}
+
+priv fn encode_swapdb(mut buf: std.bytes.Bytes, db1: u8, db2: u8) {
+    let start = buf.len()
+    buf.push_u64_le(0u64)
+    buf.push_byte(TAG_SWAPDB)
+    buf.push_byte(db1)
+    buf.push_byte(db2)
+    finish_record(mut buf, start)
+}
+
+fn aof_swapdb(mut aof: Aof, db1: u8, db2: u8) {
+    if !aof_enabled(aof) || db1 == db2 { return }
+    if aof.in_tx {
+        encode_swapdb(mut aof.tx_buf, db1, db2)
+    } else {
+        encode_swapdb(mut aof.rec_buf, db1, db2); aof_commit_rec(mut aof)
+    }
+}
+
+priv fn encode_rename(mut buf: std.bytes.Bytes, key: [u8], newkey: [u8]) {
+    let start = buf.len()
+    buf.push_u64_le(0u64)
+    buf.push_byte(TAG_RENAME)
+    buf.push_u32_le(key.len().to_u32())
+    buf.push_u32_le(newkey.len().to_u32())
+    buf.push_bytes(key)
+    buf.push_bytes(newkey)
+    finish_record(mut buf, start)
+}
+
+fn aof_rename(mut aof: Aof, key: [u8], newkey: [u8]) {
+    if !aof_enabled(aof) { return }
+    if aof.in_tx {
+        encode_rename(mut aof.tx_buf, key, newkey)
+    } else {
+        encode_rename(mut aof.rec_buf, key, newkey); aof_commit_rec(mut aof)
+    }
+}
+
+priv fn encode_mset(mut buf: std.bytes.Bytes, bytes: [u8], spans: [Span]) {
+    let start = buf.len()
+    let pair_count = (spans.len() - 1) / 2
+    buf.push_u64_le(0u64)
+    buf.push_byte(TAG_MSET)
+    buf.push_u32_le(pair_count.to_u32())
+    let i: u64 = 1
+    while i < spans.len() {
+        let key = arg(bytes, spans, i)
+        let value = arg(bytes, spans, i + 1)
+        buf.push_u32_le(key.len().to_u32())
+        buf.push_u32_le(value.len().to_u32())
+        buf.push_bytes(key)
+        buf.push_bytes(value)
+        i += 2
+    }
+    finish_record(mut buf, start)
+}
+
+fn aof_mset(mut aof: Aof, bytes: [u8], spans: [Span]) {
+    if !aof_enabled(aof) { return }
+    let body_len: u64 = 5
+    let i: u64 = 1
+    while i < spans.len() {
+        body_len += 8 + arg(bytes, spans, i).len() + arg(bytes, spans, i + 1).len()
+        i += 2
+    }
+    if body_len > MAX_RECORD_LEN {
+        let wrap_tx = !aof.in_tx
+        if wrap_tx { aof_tx_begin(mut aof) }
+        defer if wrap_tx { aof_tx_commit(mut aof) }
+        let j: u64 = 1
+        while j < spans.len() {
+            aof_put(mut aof, arg(bytes, spans, j), arg(bytes, spans, j + 1), NO_EXPIRY)
+            j += 2
+        }
+        return
+    }
+    if aof.in_tx {
+        encode_mset(mut aof.tx_buf, bytes, spans)
+    } else {
+        encode_mset(mut aof.rec_buf, bytes, spans); aof_commit_rec(mut aof)
+    }
+}
+
+fn aof_mdel(mut aof: Aof, bytes: [u8], key_spans: [Span]) {
+    if !aof_enabled(aof) || key_spans.is_empty() { return }
+    let body_len: u64 = 5
+    for sp in key_spans {
+        body_len += 4 + (sp.end - sp.start)
+    }
+    if body_len > MAX_RECORD_LEN {
+        let wrap_tx = !aof.in_tx
+        if wrap_tx { aof_tx_begin(mut aof) }
+        defer if wrap_tx { aof_tx_commit(mut aof) }
+        for sp in key_spans {
+            aof_del(mut aof, bytes[sp.start..sp.end])
+        }
+        return
+    }
+    let start = aof_mdel_begin(mut aof)
+    for sp in key_spans {
+        aof_mdel_key(mut aof, bytes[sp.start..sp.end])
+    }
+    aof_mdel_finish(mut aof, start, key_spans.len())
+}
+
+fn aof_mdel_begin(mut aof: Aof) -> u64 {
+    if aof.in_tx {
+        let start = aof.tx_buf.len()
+        aof.tx_buf.push_u64_le(0u64)
+        aof.tx_buf.push_byte(TAG_MDEL)
+        aof.tx_buf.push_u32_le(0u32)
+        start
+    } else {
+        aof.rec_buf.clear()
+        let start = aof.rec_buf.len()
+        aof.rec_buf.push_u64_le(0u64)
+        aof.rec_buf.push_byte(TAG_MDEL)
+        aof.rec_buf.push_u32_le(0u32)
+        start
+    }
+}
+
+fn aof_mdel_key(mut aof: Aof, key: [u8]) {
+    if aof.in_tx {
+        aof.tx_buf.push_u32_le(key.len().to_u32())
+        aof.tx_buf.push_bytes(key)
+    } else {
+        aof.rec_buf.push_u32_le(key.len().to_u32())
+        aof.rec_buf.push_bytes(key)
+    }
+}
+
+fn aof_mdel_finish(mut aof: Aof, start: u64, count: u64) {
+    if aof.in_tx {
+        aof.tx_buf.put_u32_le(start + 9, count.to_u32())
+        finish_record(mut aof.tx_buf, start)
+    } else {
+        aof.rec_buf.put_u32_le(start + 9, count.to_u32())
+        finish_record(mut aof.rec_buf, start)
+        aof_commit_rec(mut aof)
+    }
+}
+
+priv fn encode_kv_tag(mut buf: std.bytes.Bytes, tag: u8, key: [u8], field: [u8], value: [u8]) {
+    let start = buf.len()
+    buf.push_u64_le(0u64)
+    buf.push_byte(tag)
+    buf.push_u32_le(key.len().to_u32())
+    buf.push_u32_le(field.len().to_u32())
+    buf.push_u32_le(value.len().to_u32())
+    buf.push_bytes(key)
+    buf.push_bytes(field)
+    buf.push_bytes(value)
+    finish_record(mut buf, start)
+}
+
+priv fn encode_k1_tag(mut buf: std.bytes.Bytes, tag: u8, key: [u8], arg1: [u8]) {
+    let start = buf.len()
+    buf.push_u64_le(0u64)
+    buf.push_byte(tag)
+    buf.push_u32_le(key.len().to_u32())
+    buf.push_u32_le(arg1.len().to_u32())
+    buf.push_bytes(key)
+    buf.push_bytes(arg1)
+    finish_record(mut buf, start)
+}
+
+priv fn encode_pop_tag(mut buf: std.bytes.Bytes, tag: u8, key: [u8], count: u64) {
+    let start = buf.len()
+    buf.push_u64_le(0u64)
+    buf.push_byte(tag)
+    buf.push_u32_le(key.len().to_u32())
+    buf.push_u64_le(count)
+    buf.push_bytes(key)
+    finish_record(mut buf, start)
+}
+
+priv fn encode_lset(mut buf: std.bytes.Bytes, key: [u8], idx: i64, elem: [u8]) {
+    let start = buf.len()
+    buf.push_u64_le(0u64)
+    buf.push_byte(TAG_LSET)
+    buf.push_u32_le(key.len().to_u32())
+    buf.push_u64_le(idx.to_u64())
+    buf.push_u32_le(elem.len().to_u32())
+    buf.push_bytes(key)
+    buf.push_bytes(elem)
+    finish_record(mut buf, start)
+}
+
+priv fn encode_ltrim(mut buf: std.bytes.Bytes, key: [u8], s: i64, t: i64) {
+    let start = buf.len()
+    buf.push_u64_le(0u64)
+    buf.push_byte(TAG_LTRIM)
+    buf.push_u32_le(key.len().to_u32())
+    buf.push_u64_le(s.to_u64())
+    buf.push_u64_le(t.to_u64())
+    buf.push_bytes(key)
+    finish_record(mut buf, start)
+}
+
+priv fn encode_lrem(mut buf: std.bytes.Bytes, key: [u8], rem_count: i64, elem: [u8]) {
+    let start = buf.len()
+    buf.push_u64_le(0u64)
+    buf.push_byte(TAG_LREM)
+    buf.push_u32_le(key.len().to_u32())
+    buf.push_u64_le(rem_count.to_u64())
+    buf.push_u32_le(elem.len().to_u32())
+    buf.push_bytes(key)
+    buf.push_bytes(elem)
+    finish_record(mut buf, start)
+}
+
+priv fn encode_lmove(mut buf: std.bytes.Bytes, src: [u8], dst: [u8], from_left: bool, to_left: bool) {
+    let start = buf.len()
+    buf.push_u64_le(0u64)
+    buf.push_byte(TAG_LMOVE)
+    let flags: u8 = (if from_left { 1u8 } else { 0u8 }) | (if to_left { 2u8 } else { 0u8 })
+    buf.push_byte(flags)
+    buf.push_u32_le(src.len().to_u32())
+    buf.push_u32_le(dst.len().to_u32())
+    buf.push_bytes(src)
+    buf.push_bytes(dst)
+    finish_record(mut buf, start)
+}
+
+priv fn encode_zadd(mut buf: std.bytes.Bytes, key: [u8], member: [u8], score: f64) {
+    let start = buf.len()
+    buf.push_u64_le(0u64)
+    buf.push_byte(TAG_ZADD)
+    buf.push_u32_le(key.len().to_u32())
+    buf.push_u32_le(member.len().to_u32())
+    buf.push_u64_le(std.f64.to_bits(score))
+    buf.push_bytes(key)
+    buf.push_bytes(member)
+    finish_record(mut buf, start)
+}
+
+fn aof_hset(mut aof: Aof, key: [u8], field: [u8], value: [u8]) {
+    if !aof_enabled(aof) { return }
+    if aof.in_tx { encode_kv_tag(mut aof.tx_buf, TAG_HSET, key, field, value) }
+    else { encode_kv_tag(mut aof.rec_buf, TAG_HSET, key, field, value); aof_commit_rec(mut aof) }
+}
+
+fn aof_hdel(mut aof: Aof, key: [u8], field: [u8]) {
+    if !aof_enabled(aof) { return }
+    if aof.in_tx { encode_k1_tag(mut aof.tx_buf, TAG_HDEL, key, field) }
+    else { encode_k1_tag(mut aof.rec_buf, TAG_HDEL, key, field); aof_commit_rec(mut aof) }
+}
+
+fn aof_lpush(mut aof: Aof, key: [u8], elem: [u8]) {
+    if !aof_enabled(aof) { return }
+    if aof.in_tx { encode_k1_tag(mut aof.tx_buf, TAG_LPUSH, key, elem) }
+    else { encode_k1_tag(mut aof.rec_buf, TAG_LPUSH, key, elem); aof_commit_rec(mut aof) }
+}
+
+fn aof_rpush(mut aof: Aof, key: [u8], elem: [u8]) {
+    if !aof_enabled(aof) { return }
+    if aof.in_tx { encode_k1_tag(mut aof.tx_buf, TAG_RPUSH, key, elem) }
+    else { encode_k1_tag(mut aof.rec_buf, TAG_RPUSH, key, elem); aof_commit_rec(mut aof) }
+}
+
+fn aof_lpop(mut aof: Aof, key: [u8], count: u64) {
+    if !aof_enabled(aof) { return }
+    if aof.in_tx { encode_pop_tag(mut aof.tx_buf, TAG_LPOP, key, count) }
+    else { encode_pop_tag(mut aof.rec_buf, TAG_LPOP, key, count); aof_commit_rec(mut aof) }
+}
+
+fn aof_rpop(mut aof: Aof, key: [u8], count: u64) {
+    if !aof_enabled(aof) { return }
+    if aof.in_tx { encode_pop_tag(mut aof.tx_buf, TAG_RPOP, key, count) }
+    else { encode_pop_tag(mut aof.rec_buf, TAG_RPOP, key, count); aof_commit_rec(mut aof) }
+}
+
+fn aof_lset(mut aof: Aof, key: [u8], idx: i64, elem: [u8]) {
+    if !aof_enabled(aof) { return }
+    if aof.in_tx { encode_lset(mut aof.tx_buf, key, idx, elem) }
+    else { encode_lset(mut aof.rec_buf, key, idx, elem); aof_commit_rec(mut aof) }
+}
+
+fn aof_ltrim(mut aof: Aof, key: [u8], s: i64, t: i64) {
+    if !aof_enabled(aof) { return }
+    if aof.in_tx { encode_ltrim(mut aof.tx_buf, key, s, t) }
+    else { encode_ltrim(mut aof.rec_buf, key, s, t); aof_commit_rec(mut aof) }
+}
+
+fn aof_lrem(mut aof: Aof, key: [u8], rem_count: i64, elem: [u8]) {
+    if !aof_enabled(aof) { return }
+    if aof.in_tx { encode_lrem(mut aof.tx_buf, key, rem_count, elem) }
+    else { encode_lrem(mut aof.rec_buf, key, rem_count, elem); aof_commit_rec(mut aof) }
+}
+
+priv fn aof_lmove(mut aof: Aof, src: [u8], dst: [u8], from_left: bool, to_left: bool) {
+    if !aof_enabled(aof) { return }
+    if aof.in_tx { encode_lmove(mut aof.tx_buf, src, dst, from_left, to_left) }
+    else { encode_lmove(mut aof.rec_buf, src, dst, from_left, to_left); aof_commit_rec(mut aof) }
+}
+
+fn aof_sadd(mut aof: Aof, key: [u8], member: [u8]) {
+    if !aof_enabled(aof) { return }
+    if aof.in_tx { encode_k1_tag(mut aof.tx_buf, TAG_SADD, key, member) }
+    else { encode_k1_tag(mut aof.rec_buf, TAG_SADD, key, member); aof_commit_rec(mut aof) }
+}
+
+fn aof_srem(mut aof: Aof, key: [u8], member: [u8]) {
+    if !aof_enabled(aof) { return }
+    if aof.in_tx { encode_k1_tag(mut aof.tx_buf, TAG_SREM, key, member) }
+    else { encode_k1_tag(mut aof.rec_buf, TAG_SREM, key, member); aof_commit_rec(mut aof) }
+}
+
+fn aof_zadd(mut aof: Aof, key: [u8], member: [u8], score: f64) {
+    if !aof_enabled(aof) { return }
+    if aof.in_tx { encode_zadd(mut aof.tx_buf, key, member, score) }
+    else { encode_zadd(mut aof.rec_buf, key, member, score); aof_commit_rec(mut aof) }
+}
+
+priv fn encode_hexpire(mut buf: std.bytes.Bytes, key: [u8], field: [u8], abs_ms: i64) {
+    let start = buf.len()
+    buf.push_u64_le(0u64)
+    buf.push_byte(TAG_HEXPIRE)
+    buf.push_u32_le(key.len().to_u32())
+    buf.push_u32_le(field.len().to_u32())
+    buf.push_u64_le(abs_ms.to_u64())
+    buf.push_bytes(key)
+    buf.push_bytes(field)
+    finish_record(mut buf, start)
+}
+
+priv fn encode_linsert(mut buf: std.bytes.Bytes, key: [u8], pivot: [u8], elem: [u8], before: bool) {
+    let start = buf.len()
+    buf.push_u64_le(0u64)
+    buf.push_byte(TAG_LINSERT)
+    buf.push_byte(if before { 1u8 } else { 0u8 })
+    buf.push_u32_le(key.len().to_u32())
+    buf.push_u32_le(pivot.len().to_u32())
+    buf.push_u32_le(elem.len().to_u32())
+    buf.push_bytes(key)
+    buf.push_bytes(pivot)
+    buf.push_bytes(elem)
+    finish_record(mut buf, start)
+}
+
+fn aof_hexpire(mut aof: Aof, key: [u8], field: [u8], abs_ms: i64) {
+    if !aof_enabled(aof) { return }
+    if aof.in_tx { encode_hexpire(mut aof.tx_buf, key, field, abs_ms) }
+    else { encode_hexpire(mut aof.rec_buf, key, field, abs_ms); aof_commit_rec(mut aof) }
+}
+
+fn aof_hpersist(mut aof: Aof, key: [u8], field: [u8]) {
+    if !aof_enabled(aof) { return }
+    if aof.in_tx { encode_k1_tag(mut aof.tx_buf, TAG_HPERSIST, key, field) }
+    else { encode_k1_tag(mut aof.rec_buf, TAG_HPERSIST, key, field); aof_commit_rec(mut aof) }
+}
+
+fn aof_linsert(mut aof: Aof, key: [u8], pivot: [u8], elem: [u8], before: bool) {
+    if !aof_enabled(aof) { return }
+    if aof.in_tx { encode_linsert(mut aof.tx_buf, key, pivot, elem, before) }
+    else { encode_linsert(mut aof.rec_buf, key, pivot, elem, before); aof_commit_rec(mut aof) }
+}
+
+fn aof_zrem(mut aof: Aof, key: [u8], member: [u8]) {
+    if !aof_enabled(aof) { return }
+    if aof.in_tx { encode_k1_tag(mut aof.tx_buf, TAG_ZREM, key, member) }
+    else { encode_k1_tag(mut aof.rec_buf, TAG_ZREM, key, member); aof_commit_rec(mut aof) }
+}
+
+fn aof_tx_begin(mut aof: Aof) {
+    if !aof_enabled(aof) { return }
+    aof.tx_buf.clear()
+    aof.in_tx = true
+}
+
+fn aof_tx_commit(mut aof: Aof) {
+    if !aof.in_tx { return }
+    aof.in_tx = false
+    if aof.tx_buf.is_empty() { return }
+    if aof.tx_buf.len() + 1 > LEN_MASK.to_u64() {
+        aof.rec_buf.clear()
+        aof.rec_buf.push_u64_le(0u64)
+        aof.rec_buf.push_byte(TAG_TX_BEGIN)
+        finish_record(mut aof.rec_buf, 0)
+        aof_commit_rec(mut aof)
+        if aof.backup_active { aof.backup_delta.push_bytes(aof.tx_buf) }
+        journal_append(mut aof.journal, aof.tx_buf)
+        aof.rec_buf.push_u64_le(0u64)
+        aof.rec_buf.push_byte(TAG_TX_END)
+        finish_record(mut aof.rec_buf, 0)
+        aof_commit_rec(mut aof)
+        aof.tx_buf.clear()
+        return
+    }
+    aof.rec_buf.clear()
+    aof.rec_buf.push_u64_le(0u64)
+    aof.rec_buf.push_byte(TAG_TX)
+    aof.rec_buf.push_bytes(aof.tx_buf)
+    finish_record(mut aof.rec_buf, 0)
+    aof_commit_rec(mut aof)
+    aof.tx_buf.clear()
+}
+
+priv fn encode_pfset(mut buf: std.bytes.Bytes, key: [u8], is_dense: bool, payload: [u8]) {
+    let start = buf.len()
+    buf.push_u64_le(0u64)
+    buf.push_byte(TAG_PFSET)
+    buf.push_byte(if is_dense { 1u8 } else { 0u8 })
+    buf.push_u32_le(key.len().to_u32())
+    buf.push_u32_le(payload.len().to_u32())
+    buf.push_bytes(key)
+    buf.push_bytes(payload)
+    finish_record(mut buf, start)
+}
+
+fn aof_pfadd(mut aof: Aof, key: [u8], elem: [u8]) {
+    if !aof_enabled(aof) { return }
+    if aof.in_tx { encode_k1_tag(mut aof.tx_buf, TAG_PFADD, key, elem) }
+    else { encode_k1_tag(mut aof.rec_buf, TAG_PFADD, key, elem); aof_commit_rec(mut aof) }
+}
+
+fn aof_pfset(mut aof: Aof, key: [u8], is_dense: bool, payload: [u8]) {
+    if !aof_enabled(aof) { return }
+    if aof.in_tx { encode_pfset(mut aof.tx_buf, key, is_dense, payload) }
+    else { encode_pfset(mut aof.rec_buf, key, is_dense, payload); aof_commit_rec(mut aof) }
+}
+
+priv fn encode_xadd_header(mut buf: std.bytes.Bytes, key: [u8], id: StreamId, count: u32) -> u64 {
+    let start = buf.len()
+    buf.push_u64_le(0u64)
+    buf.push_byte(TAG_XADD)
+    buf.push_u32_le(key.len().to_u32())
+    buf.push_u64_le(id.ms)
+    buf.push_u64_le(id.seq)
+    buf.push_u32_le(count)
+    buf.push_bytes(key)
+    start
+}

@@ -1,0 +1,508 @@
+namespace x2b
+
+// Vector set FILTER expression lexer, parser, and evaluator.
+
+// Compact JSON attribute filter evaluator.
+@derive(Copy)
+priv enum FValKind { Null, Bool, Num, Str }
+
+priv struct FVal {
+    kind: FValKind,
+    b: bool = false,
+    n: f64 = 0.0,
+    s: Vec<u8> = [],
+}
+
+priv fn f_skip_ws(src: [u8], mut p: u64) {
+    while p < src.len() && (src[p] == ' ' || src[p] == '\t' || src[p] == '\r' || src[p] == '\n') {
+        p += 1
+    }
+}
+
+priv fn f_parse_json_str(src: [u8], mut p: u64) -> Option<Vec<u8>> {
+    if p >= src.len() || src[p] != '"' { return .None }
+    p += 1
+    let out: Vec<u8> = []
+    while p < src.len() {
+        let c = src[p]
+        if c == '"' {
+            p += 1
+            return .Some(move out)
+        }
+        if c == '\\' && p + 1 < src.len() {
+            p += 1
+            out.push(src[p])
+            p += 1
+        } else {
+            out.push(c)
+            p += 1
+        }
+    }
+    .None
+}
+
+priv fn json_lookup_field(json: [u8], field: [u8]) -> FVal {
+    let p: u64 = 0
+    f_skip_ws(json, mut p)
+    if p >= json.len() || json[p] != '{' { return FVal { kind: .Null } }
+    p += 1
+    while p < json.len() {
+        f_skip_ws(json, mut p)
+        if p >= json.len() || json[p] == '}' { return FVal { kind: .Null } }
+        let .Some(key) = f_parse_json_str(json, mut p) else { return FVal { kind: .Null } }
+        f_skip_ws(json, mut p)
+        if p >= json.len() || json[p] != ':' { return FVal { kind: .Null } }
+        p += 1
+        f_skip_ws(json, mut p)
+        if p >= json.len() { return FVal { kind: .Null } }
+        let matched = std.bytes.eq(key, field)
+        let c = json[p]
+        if c == '"' {
+            let .Some(sv) = f_parse_json_str(json, mut p) else { return FVal { kind: .Null } }
+            if matched { return FVal { kind: .Str, s: move sv } }
+        } else if c == 't' && p + 4 <= json.len() && std.bytes.eq(json[p..p + 4], "true") {
+            p += 4
+            if matched { return FVal { kind: .Bool, b: true } }
+        } else if c == 'f' && p + 5 <= json.len() && std.bytes.eq(json[p..p + 5], "false") {
+            p += 5
+            if matched { return FVal { kind: .Bool, b: false } }
+        } else if c == 'n' && p + 4 <= json.len() && std.bytes.eq(json[p..p + 4], "null") {
+            p += 4
+            if matched { return FVal { kind: .Null } }
+        } else if c == '{' || c == '[' {
+            let open_c = c
+            let close_c: u8 = if c == '{' { '}' } else { ']' }
+            let val_start = p
+            let depth: u64 = 1
+            p += 1
+            while p < json.len() && depth > 0 {
+                if json[p] == '"' {
+                    let _ = f_parse_json_str(json, mut p)
+                } else {
+                    if json[p] == open_c { depth += 1 }
+                    else if json[p] == close_c { depth -= 1 }
+                    p += 1
+                }
+            }
+            if matched {
+                return FVal { kind: .Str, s: json[val_start..p].to_vec() }
+            }
+        } else {
+            let st = p
+            while p < json.len() && json[p] != ',' && json[p] != '}' && json[p] != ' ' && json[p] != '\t' && json[p] != '\r' && json[p] != '\n' {
+                p += 1
+            }
+            if matched {
+                let num = try { parse_redis_f64(json[st..p])? } catch { InvalidFloat {} => return FVal { kind: .Null } }
+                return FVal { kind: .Num, n: num }
+            }
+        }
+        f_skip_ws(json, mut p)
+        if p < json.len() && json[p] == ',' { p += 1 }
+    }
+    FVal { kind: .Null }
+}
+
+priv fn json_lookup_path(json: [u8], path: [u8]) -> FVal {
+    let cur = json.to_vec()
+    let i: u64 = 0
+    while i < path.len() {
+        let st = i
+        while i < path.len() && path[i] != '.' { i += 1 }
+        let val = json_lookup_field(cur, path[st..i])
+        if i >= path.len() { return val }
+        if !(val.kind is .Str) { return FVal { kind: .Null } }
+        cur = val.s
+        i += 1
+    }
+    FVal { kind: .Null }
+}
+
+priv fn f_to_num(v: FVal) -> Option<f64> {
+    match v.kind {
+        .Num => .Some(v.n),
+        .Bool => .Some(if v.b { 1.0 } else { 0.0 }),
+        .Str => try { .Some(parse_redis_f64(v.s)?) } catch { InvalidFloat {} => .None },
+        .Null => .None,
+    }
+}
+
+priv const FILTER_MAX_STEPS: u64 = 2048
+
+priv fn f_is_ident_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn f_kw_at(expr: [u8], p: u64, kw: str) -> bool {
+    let n = kw.len()
+    if p + n > expr.len() || !eq_letters(expr[p..p + n], kw) { return false }
+    p + n == expr.len() || !f_is_ident_char(expr[p + n])
+}
+
+priv fn f_parse_primary_val(expr: [u8], mut p: u64, attr: [u8], depth: u64, mut steps: u64) -> FVal {
+    if depth > 64 || steps >= FILTER_MAX_STEPS { return FVal { kind: .Null } }
+    steps += 1
+    f_skip_ws(expr, mut p)
+    if p >= expr.len() { return FVal { kind: .Null } }
+    let c = expr[p]
+    if c == '-' || c == '+' {
+        let next_is_num = p + 1 < expr.len() && (expr[p + 1] >= '0' && expr[p + 1] <= '9')
+        if !next_is_num {
+            p += 1
+            let inner = f_parse_primary_val(expr, mut p, attr, depth + 1, mut steps)
+            let .Some(v) = f_to_num(inner) else { return FVal { kind: .Null } }
+            return FVal { kind: .Num, n: if c == '-' { -v } else { v } }
+        }
+    }
+    if c == '(' {
+        p += 1
+        let inner = f_eval_add(expr, mut p, attr, depth + 1, mut steps)
+        f_skip_ws(expr, mut p)
+        if p < expr.len() && expr[p] == ')' { p += 1 }
+        return inner
+    }
+    if c == '.' {
+        p += 1
+        let st = p
+        while p < expr.len() {
+            let ch = expr[p]
+            if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-' || ch == '.' {
+                p += 1
+            } else { break }
+        }
+        return json_lookup_path(attr, expr[st..p])
+    }
+    if c == '"' || c == '\'' {
+        let q = c
+        p += 1
+        let out: Vec<u8> = []
+        while p < expr.len() && expr[p] != q {
+            if expr[p] == '\\' && p + 1 < expr.len() { p += 1 }
+            out.push(expr[p])
+            p += 1
+        }
+        if p < expr.len() { p += 1 }
+        return FVal { kind: .Str, s: move out }
+    }
+    if f_kw_at(expr, p, "true") {
+        p += 4
+        return FVal { kind: .Bool, b: true }
+    }
+    if f_kw_at(expr, p, "false") {
+        p += 5
+        return FVal { kind: .Bool, b: false }
+    }
+    if f_kw_at(expr, p, "null") {
+        p += 4
+        return FVal { kind: .Null }
+    }
+    let st = p
+    while p < expr.len() {
+        let ch = expr[p]
+        if (ch >= '0' && ch <= '9') || ch == '-' || ch == '+' || ch == '.' || ch == 'e' || ch == 'E' {
+            p += 1
+        } else { break }
+    }
+    if p > st {
+        let num = try { parse_redis_f64(expr[st..p])? } catch { InvalidFloat {} => return FVal { kind: .Null } }
+        return FVal { kind: .Num, n: num }
+    }
+    FVal { kind: .Null }
+}
+
+priv fn f_eval_pow(expr: [u8], mut p: u64, attr: [u8], depth: u64, mut steps: u64) -> FVal {
+    if depth > 64 || steps >= FILTER_MAX_STEPS { return FVal { kind: .Null } }
+    let lhs = f_parse_primary_val(expr, mut p, attr, depth + 1, mut steps)
+    f_skip_ws(expr, mut p)
+    if p + 2 <= expr.len() && std.bytes.eq(expr[p..p + 2], "**") {
+        p += 2
+        let rhs = f_eval_pow(expr, mut p, attr, depth + 1, mut steps)
+        let (.Some(a), .Some(b)) = (f_to_num(lhs), f_to_num(rhs)) else { return FVal { kind: .Null } }
+        return FVal { kind: .Num, n: std.f64.pow(a, b) }
+    }
+    lhs
+}
+
+priv fn f_eval_mul(expr: [u8], mut p: u64, attr: [u8], depth: u64, mut steps: u64) -> FVal {
+    if depth > 64 || steps >= FILTER_MAX_STEPS { return FVal { kind: .Null } }
+    let lhs = f_eval_pow(expr, mut p, attr, depth + 1, mut steps)
+    while steps < FILTER_MAX_STEPS {
+        f_skip_ws(expr, mut p)
+        if p >= expr.len() { break }
+        let op = expr[p]
+        if op == '*' || op == '/' || op == '%' {
+            p += 1
+            let rhs = f_eval_pow(expr, mut p, attr, depth + 1, mut steps)
+            let (.Some(a), .Some(b)) = (f_to_num(lhs), f_to_num(rhs)) else { return FVal { kind: .Null } }
+            if (op == '/' || op == '%') && b == 0.0 { return FVal { kind: .Null } }
+            let r = if op == '*' { a * b } else if op == '/' { a / b } else { a - std.f64.floor(a / b) * b }
+            lhs = FVal { kind: .Num, n: r }
+        } else { break }
+    }
+    lhs
+}
+
+priv fn f_eval_add(expr: [u8], mut p: u64, attr: [u8], depth: u64, mut steps: u64) -> FVal {
+    if depth > 64 || steps >= FILTER_MAX_STEPS { return FVal { kind: .Null } }
+    let lhs = f_eval_mul(expr, mut p, attr, depth + 1, mut steps)
+    while steps < FILTER_MAX_STEPS {
+        f_skip_ws(expr, mut p)
+        if p >= expr.len() { break }
+        let op = expr[p]
+        if op == '+' || op == '-' {
+            p += 1
+            let rhs = f_eval_mul(expr, mut p, attr, depth + 1, mut steps)
+            let (.Some(a), .Some(b)) = (f_to_num(lhs), f_to_num(rhs)) else { return FVal { kind: .Null } }
+            lhs = FVal { kind: .Num, n: if op == '+' { a + b } else { a - b } }
+        } else { break }
+    }
+    lhs
+}
+
+priv fn f_val_eq(a: FVal, b: FVal) -> bool {
+    match a.kind {
+        .Null => b.kind is .Null,
+        .Bool => b.kind is .Bool && a.b == b.b,
+        .Num => match f_to_num(b) { .Some(y) => a.n == y, .None => false },
+        .Str => b.kind is .Str && std.bytes.eq(a.s, b.s),
+    }
+}
+
+priv fn f_next_is_val_op(expr: [u8], p: u64) -> bool {
+    let q = p
+    f_skip_ws(expr, mut q)
+    if q >= expr.len() { return false }
+    let c = expr[q]
+    if c == '+' || c == '-' || c == '*' || c == '/' || c == '%' || c == '<' || c == '>' {
+        return true
+    }
+    if q + 2 <= expr.len() && (std.bytes.eq(expr[q..q + 2], "==") || std.bytes.eq(expr[q..q + 2], "!=")) {
+        return true
+    }
+    f_kw_at(expr, q, "in")
+}
+
+priv fn f_eval_or(expr: [u8], mut p: u64, attr: [u8], depth: u64, mut steps: u64) -> bool {
+    if depth > 64 || steps >= FILTER_MAX_STEPS { return false }
+    let lhs = f_eval_and(expr, mut p, attr, depth + 1, mut steps)
+    while steps < FILTER_MAX_STEPS {
+        f_skip_ws(expr, mut p)
+        if f_kw_at(expr, p, "or") {
+            p += 2
+            let rhs = f_eval_and(expr, mut p, attr, depth + 1, mut steps)
+            lhs = lhs || rhs
+        } else { break }
+    }
+    lhs
+}
+
+priv fn f_eval_and(expr: [u8], mut p: u64, attr: [u8], depth: u64, mut steps: u64) -> bool {
+    if depth > 64 || steps >= FILTER_MAX_STEPS { return false }
+    let lhs = f_eval_not(expr, mut p, attr, depth + 1, mut steps)
+    while steps < FILTER_MAX_STEPS {
+        f_skip_ws(expr, mut p)
+        if f_kw_at(expr, p, "and") {
+            p += 3
+            let rhs = f_eval_not(expr, mut p, attr, depth + 1, mut steps)
+            lhs = lhs && rhs
+        } else { break }
+    }
+    lhs
+}
+
+priv fn f_eval_not(expr: [u8], mut p: u64, attr: [u8], depth: u64, mut steps: u64) -> bool {
+    if depth > 64 || steps >= FILTER_MAX_STEPS { return false }
+    steps += 1
+    f_skip_ws(expr, mut p)
+    if f_kw_at(expr, p, "not") {
+        p += 3
+        return !f_eval_not(expr, mut p, attr, depth + 1, mut steps)
+    }
+    if p < expr.len() && expr[p] == '(' {
+        let saved = p
+        let saved_steps = steps
+        p += 1
+        let inner = f_eval_or(expr, mut p, attr, depth + 1, mut steps)
+        f_skip_ws(expr, mut p)
+        if p < expr.len() && expr[p] == ')' {
+            p += 1
+            if !f_next_is_val_op(expr, p) {
+                return inner
+            }
+        }
+        p = saved
+        steps = saved_steps
+    }
+    let lhs = f_eval_add(expr, mut p, attr, depth + 1, mut steps)
+    f_skip_ws(expr, mut p)
+    if p + 2 <= expr.len() && std.bytes.eq(expr[p..p + 2], "==") {
+        p += 2
+        let rhs = f_eval_add(expr, mut p, attr, depth + 1, mut steps)
+        return f_val_eq(lhs, rhs)
+    }
+    if p + 2 <= expr.len() && std.bytes.eq(expr[p..p + 2], "!=") {
+        p += 2
+        let rhs = f_eval_add(expr, mut p, attr, depth + 1, mut steps)
+        return !f_val_eq(lhs, rhs)
+    }
+    if p + 2 <= expr.len() && std.bytes.eq(expr[p..p + 2], "<=") {
+        p += 2
+        let rhs = f_eval_add(expr, mut p, attr, depth + 1, mut steps)
+        let (.Some(a), .Some(b)) = (f_to_num(lhs), f_to_num(rhs)) else { return false }
+        return a <= b
+    }
+    if p + 2 <= expr.len() && std.bytes.eq(expr[p..p + 2], ">=") {
+        p += 2
+        let rhs = f_eval_add(expr, mut p, attr, depth + 1, mut steps)
+        let (.Some(a), .Some(b)) = (f_to_num(lhs), f_to_num(rhs)) else { return false }
+        return a >= b
+    }
+    if p < expr.len() && expr[p] == '<' {
+        p += 1
+        let rhs = f_eval_add(expr, mut p, attr, depth + 1, mut steps)
+        let (.Some(a), .Some(b)) = (f_to_num(lhs), f_to_num(rhs)) else { return false }
+        return a < b
+    }
+    if p < expr.len() && expr[p] == '>' {
+        p += 1
+        let rhs = f_eval_add(expr, mut p, attr, depth + 1, mut steps)
+        let (.Some(a), .Some(b)) = (f_to_num(lhs), f_to_num(rhs)) else { return false }
+        return a > b
+    }
+    if f_kw_at(expr, p, "in") {
+        p += 2
+        f_skip_ws(expr, mut p)
+        if p >= expr.len() || expr[p] != '[' { return false }
+        p += 1
+        let hit = false
+        while p < expr.len() && steps < FILTER_MAX_STEPS {
+            f_skip_ws(expr, mut p)
+            if p >= expr.len() || expr[p] == ']' {
+                if p < expr.len() { p += 1 }
+                break
+            }
+            let item = f_eval_add(expr, mut p, attr, depth + 1, mut steps)
+            if f_val_eq(lhs, item) { hit = true }
+            f_skip_ws(expr, mut p)
+            if p < expr.len() && expr[p] == ',' { p += 1 }
+        }
+        return hit
+    }
+    match lhs.kind {
+        .Bool => lhs.b,
+        .Num => lhs.n != 0.0,
+        .Str => !lhs.s.is_empty(),
+        .Null => false,
+    }
+}
+
+priv fn v_eval_filter(expr: [u8], attr: [u8]) -> bool {
+    if expr.is_empty() { return true }
+    if expr.len() > 4096 { return false }
+    let p: u64 = 0
+    let steps: u64 = 0
+    let res = f_eval_or(expr, mut p, attr, 0, mut steps)
+    if steps >= FILTER_MAX_STEPS { return false }
+    res
+}
+
+priv fn v_append_node_raw(
+    mut vs: VSetVal,
+    sip_key: std.crypto.SipKey,
+    name: [u8],
+    attr: [u8],
+    vec_f32: [f32],
+    level: u8,
+    move links: Vec<Vec<u32>>,
+) {
+    let nid = vs.nodes.len().to_u32()
+    let name_off = vs.names.len().to_u32()
+    vs.names.push_bytes(name)
+    let attr_off = vs.attrs.len().to_u32()
+    vs.attrs.push_bytes(attr)
+    if !attr.is_empty() { vs.attr_count += 1 }
+    let vec_off = if vs.quant == VQUANT_NOQUANT {
+        let vo = vs.f32_arena.len().to_u32()
+        let norm = vec_f32.to_vec()
+        v_l2_normalize(mut norm)
+        for x in norm { vs.f32_arena.push(x) }
+        vo
+    } else if vs.quant == VQUANT_Q8 {
+        let vo = vs.q8_arena.len().to_u32()
+        let (qv, sc) = v_quantize_q8(vec_f32)
+        for q in qv { vs.q8_arena.push(q) }
+        vs.q8_scales.push(sc)
+        vo
+    } else {
+        let vo = vs.bin_arena.len().to_u32()
+        vs.bin_arena.push_bytes(v_quantize_bin(vec_f32))
+        vo
+    }
+    vs.nodes.push(VNode {
+        name_off,
+        name_len: name.len().to_u32(),
+        attr_off,
+        attr_len: attr.len().to_u32(),
+        vec_off,
+        level,
+        deleted: false,
+        links: move links,
+    })
+    vs.visited_gen.push(0u32)
+    vs.live_count += 1
+    let kh = hash_key(sip_key, name)
+    let idx_opt: Option<u64> = try { .Some(vs.name_to_node.index_of(kh)?) } catch { std.NotFound {} => .None }
+    match idx_opt {
+        .Some(bi) => {
+            let vals = vs.name_to_node.values_view_mut()
+            vals[bi].push(nid)
+        },
+        .None => {
+            vs.name_to_node.insert(kh, [nid])
+        },
+    }
+}
+
+priv fn v_parse_vec_input(bytes: [u8], spans: [Span], mut pos: u64) -> Option<Vec<f32>> fails { SyntaxError, InvalidInteger } {
+    let count = spans.len()
+    if pos + 1 >= count { fail SyntaxError {} }
+    let mode = arg(bytes, spans, pos)
+    if eq_ascii_ci(mode, "fp32") {
+        let blob = arg(bytes, spans, pos + 1)
+        if blob.len() == 0 || blob.len() % 4 != 0 { return .None }
+        let dim = blob.len() / 4
+        if dim > VSET_MAX_DIM.to_u64() { return .None }
+        let out: Vec<f32> = Vec.with_capacity(dim)
+        for i in 0..dim {
+            let bits = std.bytes.load_u32_le(blob, i * 4)
+            let fv = std.f32.from_bits(bits)
+            if !std.f32.is_finite(fv) { return .None }
+            out.push(fv)
+        }
+        pos += 2
+        .Some(move out)
+    } else if eq_letters(mode, "values") {
+        let d_i = integer(arg(bytes, spans, pos + 1))?
+        if d_i <= 0 || d_i.to_u64() > VSET_MAX_DIM.to_u64() { return .None }
+        let dim = d_i.to_u64()
+        if pos + 2 + dim > count { fail SyntaxError {} }
+        let out: Vec<f32> = Vec.with_capacity(dim)
+        for i in 0..dim {
+            let fv = try { parse_redis_f64(arg(bytes, spans, pos + 2 + i))?.to_f32() } catch { InvalidFloat {} => return .None }
+            if !std.f32.is_finite(fv) { return .None }
+            out.push(fv)
+        }
+        pos += 2 + dim
+        .Some(move out)
+    } else {
+        fail SyntaxError {}
+    }
+}
+
+priv fn v_f32_to_le_bytes(vec: [f32]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(vec.len() * 4)
+    for x in vec {
+        out.push_u32_le(std.f32.to_bits(x))
+    }
+    out
+}

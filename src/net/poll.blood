@@ -1,0 +1,760 @@
+namespace x2b
+
+// Poll fallback event loop, housekeeping, shutdown flush, and socket tests.
+
+priv fn serve_poll(
+    listener: std.os.Fd,
+    tls_listen_raw: i32,
+    mut tls_server: Option<tls.TlsServer>,
+    move store: Store,
+    move extra_dbs: Vec<Store>,
+    mut aof: Aof,
+    mut bg: Option<AsyncAof>,
+    max_clients: u64,
+    signals: std.sys.SignalWatcher,
+    requirepass: str,
+    limits: Limits,
+    idle_timeout_ms: i64,
+    rdb_dir: str,
+    rdb_filename: str,
+    move rdb_save_rules: Vec<SaveRule>,
+    move boot: BootOpts,
+) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poll) ?? ()
+    watch(mut poll, listener)?
+    if tls_listen_raw >= 0 {
+        std.sys.Poll.register(mut poll, tls_listen_raw, std.sys.Token { raw: TLS_LISTEN_TOKEN }, std.sys.Interest.of(.Readable))?
+    }
+    let extra_listeners = boot.extra_listeners.clone()
+    for eraw in extra_listeners {
+        if eraw >= 0 {
+            std.sys.Poll.register(mut poll, eraw, std.sys.Token { raw: eraw.to_u64() }, std.sys.Interest.of(.Readable))?
+        }
+    }
+    let has_signal_fd = false
+    if std.sys.Signals.poll_fd(signals) is .Some(sig_fd) {
+        std.sys.Poll.register(mut poll, sig_fd.raw_fd(), std.sys.Token { raw: SIGNAL_TOKEN }, std.sys.Interest.of(.Readable))?
+        has_signal_fd = true
+    }
+    let wall_offset_us = (std.sys.Clock.wall().ns - std.sys.Clock.now().to_i64()) / 1000
+    let wall_offset_ms = wall_offset_us / 1000
+    let server = Server { store, max_clients, started_at_ms: now_ms(), wall_offset_ms, wall_offset_us, has_signal_fd, extra_listeners: move extra_listeners }
+    defer close_clients(server.clients)
+    let tls_slots: Vec<ClientTls> = []
+    let tls_free: Vec<u64> = []
+    defer tls_slots_close_all(move tls_slots)
+    let ready = Vec.with_capacity(std.sys.POLL_BATCH)
+    let BootOpts { config_path, aof_path, aof_filename, acl_file, notify_flags, slowlog_threshold_us, slowlog_max_len, acl_loaded, protected_mode, has_non_loopback_bind, latency_threshold_ms, extra_addrs, primary_addr, tls_addr, bind_host, listen_port, extra_binds, tls_port, tls_cert_file, tls_key_file, unixsocket, unixsocketperm, backup_dirname, backup_sealed_ttl_s, cluster_boot, .. } = move boot
+    server.primary_addr = primary_addr
+    server.tls_addr = tls_addr
+    server.extra_addrs = extra_addrs
+    server.extra_retry_at_ms = Vec.filled(server.extra_listeners.len(), 0)
+    let ctrl = ServerControl {
+        requirepass: requirepass.clone(),
+        limits,
+        idle_timeout_ms,
+        max_clients,
+        notify_flags,
+        slowlog_threshold_us,
+        slowlog_max_len,
+        extra_dbs: move extra_dbs,
+        rdb_dir: rdb_dir.clone(),
+        rdb_filename: rdb_filename.clone(),
+        rdb_save_rules: move rdb_save_rules,
+        bind_host,
+        listen_port,
+        extra_binds,
+        tls_port,
+        tls_cert_file,
+        tls_key_file,
+        unixsocket,
+        unixsocketperm,
+        backup_dirname,
+        backup_sealed_ttl_s,
+        last_save_sec: wall_ms() / 1000,
+        config_path,
+        aof_path,
+        aof_filename,
+        acl_file,
+        protected_mode,
+        has_non_loopback_bind,
+        latency_threshold_ms,
+        cluster: move cluster_boot,
+    }
+    if acl_loaded is .Some(loaded_acl) { ctrl.acl = move loaded_acl }
+    if !acl_seed_rng(mut ctrl.acl) {
+        fail std.sys.IoError { kind: .Other(std.os.EIO), path: "" }
+    }
+    let _ = backlog_init_replid(mut ctrl.repl.backlog)
+    if !aof.funcs.is_empty() {
+        let errs = scripts_restore_from_aof(mut ctrl.scripts, server.store.sip_key, aof.funcs)
+        for e in errs { std.sys.Stdio.eprintln("warn: failed to restore Lua library: $e") }
+    }
+    let repl_tls: ReplTls = .Closed
+    defer repl_tls_close(move repl_tls)
+    defer migrate_state_close(mut ctrl.migrate)
+    let cbus = ClusterBusState {}
+    if ctrl.cluster.enabled {
+        cbus.listen_raw = cluster_bus_listen(ctrl.bind_host, ctrl.cluster.bus_port)
+    }
+    defer cluster_bus_close(move cbus)
+    while poll_once(mut server, mut aof, listener, tls_listen_raw, tls_server, mut tls_slots, mut tls_free, mut poll, mut ready, signals, mut ctrl)? {
+        if ctrl.tls_reload_pending {
+            maybe_reload_tls(mut ctrl, mut tls_server)
+        }
+        if ctrl.appendonly_toggle is .Some(_) || ctrl.acl_save_pending || ctrl.acl_load_pending || ctrl.config_rewrite_pending {
+            apply_deferred_ops(mut ctrl, mut server.store, mut aof, now_ms(), wall_offset_ms)
+        }
+        if ctrl.backup.active_base_pending || ctrl.backup.active_seal_pending || ctrl.backup.active_abort_pending || ctrl.backup.cleanup_pending || !aof.backup_delta.is_empty() {
+            backup_tick(mut ctrl, server.store, mut aof, now_ms(), wall_offset_ms)
+        }
+        if ctrl.repl.has_replicas || !ctrl.repl.waiters.is_empty() || ctrl.repl.rdb_snapshot_pending || ctrl.repl.is_replica || ctrl.repl.link_disconnect_req {
+            let rnow = now_ms()
+            let rstats = ServerStats { clients: server.clients.len(), uptime_s: (rnow - server.started_at_ms) / 1000, wall_us: std.sys.Clock.wall().ns / 1000 }
+            repl_tick(mut ctrl, mut server.store, mut aof, mut server.pubsub, mut repl_tls, rnow, wall_offset_ms, rstats)
+        }
+        if !ctrl.repl.repl_pushes.is_empty() {
+            drain_repl_pushes_poll(mut ctrl, mut server.store, mut server.pubsub, mut poll, mut server.clients, mut server.id_to_fd, mut tls_slots, mut tls_free, mut server.tls_active)
+        }
+        if !ctrl.migrate.pending.is_empty() || !ctrl.migrate.pool.is_empty() {
+            migrate_tick(mut ctrl, mut server.store, mut aof, now_ms())
+        }
+        if ctrl.cluster.enabled {
+            cluster_bus_tick(mut cbus, mut ctrl.cluster, mut server.pubsub, tls_server, ctrl.repl.tls_ca_cert_file, now_ms())
+        }
+        if aof.async_mode || bg is .Some(_) {
+            let cur_now = now_ms()
+            let cur_bg = std.mem.replace(mut bg, .None)
+            match move cur_bg {
+                .Some(w) => {
+                    try {
+                        async_aof_tick(mut w, mut aof, mut server.store, mut ctrl, cur_now, wall_offset_ms)?
+                    } catch {
+                        AofError { message } => {
+                            aof.aof_write_err = true
+                            aof.aof_last_err = message
+                        },
+                    }
+                    let prev = std.mem.replace(mut bg, .Some(move w))
+                    match move prev {
+                        .Some(extra) => async_aof_stop(move extra, mut aof),
+                        .None => (),
+                    }
+                },
+                .None => (),
+            }
+        }
+        if ctrl.rdb_save_pending || ctrl.bgsave_requested {
+            ctrl.rdb_save_pending = false
+            ctrl.bgsave_requested = false
+            rdb_sync_save_now(mut ctrl, server.store, now_ms(), wall_offset_ms)
+        }
+    }
+}
+
+@cold
+priv fn close_idle_poll(mut server: Server, mut ctrl: ServerControl, mut poll: std.sys.Poller, mut tls_slots: Vec<ClientTls>, mut tls_free: Vec<u64>, now: i64, idle_timeout_ms: i64) needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
+    if (idle_timeout_ms <= 0 && server.tls_active == 0) || server.clients.is_empty() { return }
+    let raws: Vec<i32> = Vec.with_capacity(server.clients.len())
+    for raw in server.clients.keys_view() {
+        raws.push(raw)
+    }
+    let to_close: Vec<i32> = []
+    let pos: u64 = 0
+    for c in server.clients.values_view() {
+        let hs_expired = match c.tls_idx {
+            .Some(tidx) => tls_is_handshake_expired(tls_slots, tidx, now),
+            .None => false,
+        }
+        let idle_expired = idle_timeout_ms > 0 && c.session.sub_count == 0 && !c.session.blocked && now - c.last_active_ms >= idle_timeout_ms
+        if hs_expired || idle_expired {
+            to_close.push(raws[pos])
+        }
+        pos += 1
+    }
+    for raw in to_close {
+        close_poll_client(mut server.clients, mut server.store, mut server.pubsub, mut ctrl, mut server.id_to_fd, mut poll, mut tls_slots, mut tls_free, mut server.tls_active, raw)
+    }
+}
+
+@cold
+priv fn close_poll_client(
+    mut clients: Map<i32, Client>,
+    mut store: Store,
+    mut pubsub: PubSub,
+    mut ctrl: ServerControl,
+    mut id_to_fd: Map<u64, i32>,
+    mut poll: std.sys.Poller,
+    mut tls_slots: Vec<ClientTls>,
+    mut tls_free: Vec<u64>,
+    mut tls_active: u64,
+    raw: i32,
+) needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
+    let idx_opt: Option<u64> = try { .Some(clients.index_of(raw)?) } catch { std.NotFound {} => .None }
+    if idx_opt is .Some(idx) {
+        let cid: u64 = 0
+        {
+            let entries = clients.values_view_mut()
+            cid = entries[idx].session.id
+            if client_tls_drop(mut tls_slots, mut tls_free, entries[idx].tls_idx) && tls_active > 0 { tls_active -= 1 }
+            entries[idx].tls_idx = .None
+            entries[idx].tls_pending = false
+            session_cleanup(mut store, mut ctrl, mut entries[idx].session)
+        }
+        pubsub_unsubscribe_all(mut pubsub, cid)
+        repl_remove_replica(mut ctrl.repl, cid)
+        block_remove_client(mut ctrl.blocked, cid)
+        client_meta_remove(mut ctrl, cid)
+        let _ = id_to_fd.remove(cid)
+        let _ = clients.remove(raw)
+        std.sys.Poll.deregister(mut poll, raw) ?? ()
+        std.sys.Net.close_quiet(std.os.from_raw(raw))
+    }
+}
+
+@cold
+priv fn poll_housekeeping(
+    mut server: Server,
+    mut aof: Aof,
+    listener: std.os.Fd,
+    tls_listen_raw: i32,
+    mut poll: std.sys.Poller,
+    mut tls_slots: Vec<ClientTls>,
+    mut tls_free: Vec<u64>,
+    mut ctrl: ServerControl,
+    now: i64,
+    wall_offset_ms: i64,
+    idle_timeout_ms: i64,
+) needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    if now >= server.reclaim_at_ms {
+        let want_ev = server.pubsub.tracking_active > 0 || (ctrl.notify_flags & (NOTIFY_K | NOTIFY_E)) != 0u32
+        if ctrl.active_expire_enabled {
+            server.store.track_events = want_ev
+            reclaim(mut server.store, now)
+            server.store.track_events = false
+            let evicted0 = std.mem.replace(mut server.store.evicted_or_expired_keys, [])
+            drain_store_events(evicted0, server.store.sip_key, mut server.pubsub, ctrl, 0u8)
+            for i in 0..ctrl.extra_dbs.len() {
+                if store_len(ctrl.extra_dbs[i]) > 0 {
+                    ctrl.extra_dbs[i].track_events = want_ev
+                    reclaim(mut ctrl.extra_dbs[i], now)
+                    ctrl.extra_dbs[i].track_events = false
+                    let ev_i = std.mem.replace(mut ctrl.extra_dbs[i].evicted_or_expired_keys, [])
+                    let sip_i = ctrl.extra_dbs[i].sip_key
+                    drain_store_events(ev_i, sip_i, mut server.pubsub, ctrl, (i + 1).to_u8())
+                }
+            }
+        }
+        close_idle_poll(mut server, mut ctrl, mut poll, mut tls_slots, mut tls_free, now, idle_timeout_ms)
+        server.reclaim_at_ms = now + RECLAIM_MS
+    }
+    if ctrl.pause_until_ms != 0 && now >= ctrl.pause_until_ms {
+        ctrl.pause_until_ms = 0
+        ctrl.pause_write_only = false
+        let raws: Vec<i32> = []
+        for raw in server.clients.keys_view() { raws.push(raw) }
+        let entries = server.clients.values_view_mut()
+        for i in 0..raws.len() {
+            if entries[i].paused {
+                entries[i].paused = false
+                if wants_write(entries[i]) {
+                    std.sys.Poll.modify(mut poll, raws[i], std.sys.Token { raw: raws[i].to_u64() }, std.sys.Interest.of(.Writable)) ?? ()
+                }
+            }
+        }
+    }
+    if !ctrl.lazy_free.is_empty() {
+        lazy_free_tick(mut ctrl)
+    }
+    if ctrl.blocked.min_deadline_ms > 0 && now >= ctrl.blocked.min_deadline_ms {
+        block_expire_timeouts(mut ctrl.blocked, mut server.pubsub, now)
+    }
+    if !ctrl.blocked.pending_wake_keys.is_empty() {
+        drain_pending_wakes(mut server.store, mut aof, mut server.pubsub, mut ctrl, now)
+    }
+    if aof.aof_write_err && (journal_has_pending(aof.journal) || aof.dirty) {
+        try {
+            aof_flush(mut aof, now)?
+            if aof.dirty && !journal_has_pending(aof.journal) && !aof.async_mode {
+                if aof.fd is .Some(fd) {
+                    try { std.sys.Fs.sync(fd, .Ordered)? } catch {
+                        err => fail AofError { message: err.kind.message() },
+                    }
+                    aof.dirty = false
+                    aof.aof_write_err = false
+                    aof.aof_last_err = ""
+                }
+            }
+        } catch {
+            AofError { message } => {
+                aof.aof_write_err = true
+                aof.aof_last_err = message
+            },
+        }
+    }
+    if !aof.async_mode && !aof.aof_write_err {
+        try {
+            aof_tick(mut aof, now)?
+            aof_maybe_compact_dbs(mut aof, mut server.store, ctrl.extra_dbs, now, now + wall_offset_ms)?
+        } catch {
+            AofError { message } => {
+                aof.aof_write_err = true
+                aof.aof_last_err = message
+            },
+        }
+        if rdb_rules_due(ctrl, (now + wall_offset_ms) / 1000) {
+            rdb_sync_save_now(mut ctrl, server.store, now, wall_offset_ms)
+        }
+    }
+    if server.retry_at_ms != 0 && now >= server.retry_at_ms {
+        watch(mut poll, listener)?
+        server.retry_at_ms = 0
+    }
+    if tls_listen_raw >= 0 && server.tls_retry_at_ms != 0 && now >= server.tls_retry_at_ms {
+        std.sys.Poll.register(mut poll, tls_listen_raw, std.sys.Token { raw: TLS_LISTEN_TOKEN }, std.sys.Interest.of(.Readable))?
+        server.tls_retry_at_ms = 0
+    }
+    for ei in 0..server.extra_listeners.len() {
+        if ei < server.extra_retry_at_ms.len() && server.extra_listeners[ei] >= 0 && server.extra_retry_at_ms[ei] != 0 && now >= server.extra_retry_at_ms[ei] {
+            let eraw = server.extra_listeners[ei]
+            std.sys.Poll.register(mut poll, eraw, std.sys.Token { raw: eraw.to_u64() }, std.sys.Interest.of(.Readable))?
+            server.extra_retry_at_ms[ei] = 0
+        }
+    }
+}
+
+@cold
+priv fn accept_ready(
+    listener: std.os.Fd,
+    mut poll: std.sys.Poller,
+    mut server: Server,
+    mut ctrl: ServerControl,
+    now: i64,
+    requirepass: str,
+) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    server.max_clients = ctrl.max_clients
+    if server.clients.len() >= server.max_clients {
+        std.sys.Poll.deregister_fd(mut poll, listener.borrow())?
+        server.retry_at_ms = now + RETRY_MS
+    } else {
+        try {
+            for _ in 0..ACCEPT_LIMIT {
+                if server.clients.len() >= server.max_clients { break }
+                let prev_id = server.next_id
+                if !accept(listener, mut poll, mut server, requirepass, now)? { break }
+                client_meta_add_addr(mut ctrl, prev_id, now, server.primary_addr)
+            }
+        } catch {
+            std.sys.IoError { .. } => {
+                // A full descriptor table leaves the listener continuously readable.
+                std.sys.Poll.deregister_fd(mut poll, listener.borrow())?
+                server.retry_at_ms = now + RETRY_MS
+            },
+        }
+    }
+}
+
+priv fn poll_once(
+    mut server: Server,
+    mut aof: Aof,
+    listener: std.os.Fd,
+    tls_listen_raw: i32,
+    tls_server: Option<tls.TlsServer>,
+    mut tls_slots: Vec<ClientTls>,
+    mut tls_free: Vec<u64>,
+    mut poll: std.sys.Poller,
+    mut ready: Vec<std.sys.PollEvent>,
+    signals: std.sys.SignalWatcher,
+    mut ctrl: ServerControl,
+) -> bool needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals } fails { std.sys.IoError } {
+    let wait_ms: u64 = if aof.compact_stream.active {
+        1
+    } else if ctrl.blocked.min_deadline_ms > 0 {
+        let cur = now_ms()
+        let rem = ctrl.blocked.min_deadline_ms - cur
+        if rem <= 1 { 1 } else if rem >= RETRY_MS { RETRY_MS.to_u64() } else { rem.to_u64() }
+    } else {
+        RETRY_MS.to_u64()
+    }
+    let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(wait_ms * 1000000))?
+    if !server.has_signal_fd && std.sys.Signals.try_recv(signals)? is .Some(_) { return false }
+    let now_ns = std.sys.Clock.now()
+    let now = (now_ns / 1000000).to_i64()
+    let wall_offset_ms = server.wall_offset_ms
+    let elapsed_s = (now - server.started_at_ms) / 1000
+    let stats = ServerStats {
+        clients: server.clients.len(),
+        uptime_s: if elapsed_s < 0 { 0 } else { elapsed_s },
+        wall_us: (now_ns / 1000).to_i64() + server.wall_offset_us,
+    }
+    let extra_retry_due = for et in server.extra_retry_at_ms { if et != 0 && now >= et { break true } } else { false }
+    if now >= server.reclaim_at_ms || aof.dirty || aof.aof_write_err || aof.compact_requested || (server.retry_at_ms != 0 && now >= server.retry_at_ms) || (server.tls_retry_at_ms != 0 && now >= server.tls_retry_at_ms) || extra_retry_due || (ctrl.pause_until_ms != 0 && now >= ctrl.pause_until_ms) || (ctrl.blocked.min_deadline_ms > 0 && now >= ctrl.blocked.min_deadline_ms) || !ctrl.lazy_free.is_empty() {
+        poll_housekeeping(mut server, mut aof, listener, tls_listen_raw, mut poll, mut tls_slots, mut tls_free, mut ctrl, now, wall_offset_ms, ctrl.idle_timeout_ms)?
+    }
+    if !ctrl.blocked.wake_replies.is_empty() || !server.pubsub.pending.is_empty() || !server.pubsub.raw_pushes.is_empty() {
+        drain_pubsub_poll(mut server.pubsub, mut server.store, mut ctrl, mut poll, mut server.clients, mut server.id_to_fd, mut tls_slots, mut tls_free, mut server.tls_active, ctrl.limits.pubsub_limit)
+    }
+    if !ctrl.blocked.unblocked_ids.is_empty() {
+        drain_unblocked_poll(mut ctrl, mut poll, mut server.clients, mut server.id_to_fd)
+    }
+    for event in ready {
+        if event.token.raw == SIGNAL_TOKEN {
+            if std.sys.Signals.try_recv(signals)? is .Some(_) { return false }
+            continue
+        }
+        if event.token.raw == TLS_LISTEN_TOKEN {
+            server.max_clients = ctrl.max_clients
+            if server.clients.len() >= server.max_clients {
+                std.sys.Poll.deregister(mut poll, tls_listen_raw) ?? ()
+                server.tls_retry_at_ms = now + RETRY_MS
+            } else {
+                try {
+                    for _ in 0..ACCEPT_LIMIT {
+                        if server.clients.len() >= server.max_clients { break }
+                        let prev_id = server.next_id
+                        if !accept_tls(tls_listen_raw, tls_server, mut poll, mut server, mut tls_slots, mut tls_free, ctrl.requirepass, now)? { break }
+                        client_meta_add_addr(mut ctrl, prev_id, now, server.tls_addr)
+                    }
+                } catch {
+                    std.sys.IoError { .. } => {
+                        std.sys.Poll.deregister(mut poll, tls_listen_raw) ?? ()
+                        server.tls_retry_at_ms = now + RETRY_MS
+                    },
+                }
+            }
+            continue
+        }
+        if event.token.raw == listener.borrow().raw_fd().to_u64() {
+            accept_ready(listener, mut poll, mut server, mut ctrl, now, ctrl.requirepass)?
+        } else {
+            let extra_hit: Option<u64> = for ei in 0..server.extra_listeners.len() {
+                if server.extra_listeners[ei] >= 0 && event.token.raw == server.extra_listeners[ei].to_u64() { break .Some(ei) }
+            } else { .None }
+            if extra_hit is .Some(ei) {
+                let eraw = server.extra_listeners[ei]
+                let eaddr = if ei < server.extra_addrs.len() { server.extra_addrs[ei].clone() } else { "127.0.0.1:0" }
+                if server.clients.len() >= server.max_clients {
+                    std.sys.Poll.deregister(mut poll, eraw) ?? ()
+                    if ei < server.extra_retry_at_ms.len() { server.extra_retry_at_ms[ei] = now + RETRY_MS }
+                } else {
+                    let efd = std.os.from_raw(eraw)
+                    let ok = try {
+                        for _ in 0..ACCEPT_LIMIT {
+                            if server.clients.len() >= server.max_clients { break }
+                            let prev_id = server.next_id
+                            if !accept(efd, mut poll, mut server, ctrl.requirepass, now)? { break }
+                            client_meta_add_addr(mut ctrl, prev_id, now, eaddr)
+                        }
+                        true
+                    } catch { std.sys.IoError { .. } => false }
+                    let _ = std.os.into_raw(move efd)
+                    if !ok {
+                        std.sys.Poll.deregister(mut poll, eraw) ?? ()
+                        if ei < server.extra_retry_at_ms.len() { server.extra_retry_at_ms[ei] = now + RETRY_MS }
+                    }
+                }
+                continue
+            }
+            update(mut server.store, mut aof, mut server.pubsub, mut server.spans, mut poll, mut server.clients, mut server.id_to_fd, mut tls_slots, mut tls_free, mut server.tls_active, event.token, now, wall_offset_ms, stats, mut ctrl)
+            if !ctrl.blocked.wake_replies.is_empty() || !server.pubsub.pending.is_empty() || !server.pubsub.raw_pushes.is_empty() {
+                drain_pubsub_poll(mut server.pubsub, mut server.store, mut ctrl, mut poll, mut server.clients, mut server.id_to_fd, mut tls_slots, mut tls_free, mut server.tls_active, ctrl.limits.pubsub_limit)
+            }
+            if !ctrl.blocked.unblocked_ids.is_empty() {
+                drain_unblocked_poll(mut ctrl, mut poll, mut server.clients, mut server.id_to_fd)
+            }
+            if !ctrl.kill_ids.is_empty() {
+                drain_kills_poll(mut ctrl, mut server.store, mut server.pubsub, mut poll, mut server.clients, mut server.id_to_fd, mut tls_slots, mut tls_free, mut server.tls_active)
+            }
+            if ctrl.shutdown_requested {
+                drain_shutdown_poll(mut server.clients)
+                return false
+            }
+        }
+    }
+    if !server.has_signal_fd && std.sys.Signals.try_recv(signals)? is .Some(_) { false } else { true }
+}
+
+@cold
+priv fn drain_shutdown_poll(mut clients: Map<i32, Client>) needs { std.os.Libc, std.sys.Net } {
+    let raws: Vec<i32> = Vec.with_capacity(clients.len())
+    for raw in clients.keys_view() {
+        raws.push(raw)
+    }
+    let entries = clients.values_view_mut()
+    for i in 0..raws.len() {
+        if entries[i].sent < entries[i].output.len() {
+            let fd = std.os.from_raw(raws[i])
+            let sent = try { std.sys.Net.send_from(fd, entries[i].output, entries[i].sent)? } catch {
+                std.sys.IoError { .. } => 0,
+            }
+            entries[i].sent += sent
+            let _ = std.os.into_raw(move fd)
+        }
+    }
+}
+
+priv fn close_clients(clients: Map<i32, Client>) needs { std.os.Libc, std.sys.Net } {
+    for raw in clients.keys_view() {
+        std.sys.Net.close_quiet(std.os.from_raw(raw))
+    }
+}
+
+test "a partial request leaves another client free to pipeline" {
+    provide { std.os.Libc, std.sys.MemFs(), std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimNetStore(), std.sim.SimClock, std.sim.SimRandom, std.sim.SimNet, std.sim.SimPoll, std.sys.Signals.Test() } {
+        let addr = std.sys.SocketAddr.localhost(6380)
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer std.sys.Signals.close(move signals) ?? ()
+        let server = Server {}
+        let aof = aof_disabled()
+        defer aof_close(move aof)
+        defer close_clients(server.clients)
+        watch(mut poll, listener)?
+        let ready = Vec.with_capacity(std.sys.POLL_BATCH)
+        let ctrl = ServerControl {}
+
+        let first = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move first)
+        let tls_s: Option<tls.TlsServer> = .None
+        defer tls_close_opt(move tls_s)
+        let tls_slots: Vec<ClientTls> = []
+        let tls_free: Vec<u64> = []
+        defer tls_slots_close_all(move tls_slots)
+        assert poll_once(mut server, mut aof, listener, -1, tls_s, mut tls_slots, mut tls_free, mut poll, mut ready, signals, mut ctrl)?
+        std.sys.Net.send(first, "*1\r\n$4\r\nPI")?
+        assert poll_once(mut server, mut aof, listener, -1, tls_s, mut tls_slots, mut tls_free, mut poll, mut ready, signals, mut ctrl)?
+
+        let second = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move second)
+        assert poll_once(mut server, mut aof, listener, -1, tls_s, mut tls_slots, mut tls_free, mut poll, mut ready, signals, mut ctrl)?
+        let pipeline = std.bytes.Bytes.new()
+        for _ in 0..COMMAND_LIMIT + 1 { pipeline.push_str("*1\r\n$4\r\nPING\r\n") }
+        std.sys.Net.send(second, pipeline)?
+        // Receive the whole request buffer, then send just one byte.
+        std.sim.TapeCtrl.load([0, 1])
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { short_io: true })
+        assert poll_once(mut server, mut aof, listener, -1, tls_s, mut tls_slots, mut tls_free, mut poll, mut ready, signals, mut ctrl)?
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults {})
+        assert std.sys.Net.readable(second)? == 1
+
+        std.sys.Net.send(first, "NG\r\n")?
+        assert poll_once(mut server, mut aof, listener, -1, tls_s, mut tls_slots, mut tls_free, mut poll, mut ready, signals, mut ctrl)?
+        let replies = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_upto(first, mut replies, 64)? == 7
+        assert replies.to_str()? == "+PONG\r\n"
+        assert std.sys.Net.readable(second)? == COMMAND_LIMIT * 7
+        assert poll_once(mut server, mut aof, listener, -1, tls_s, mut tls_slots, mut tls_free, mut poll, mut ready, signals, mut ctrl)?
+        replies.clear()
+        let expected = ""
+        for _ in 0..COMMAND_LIMIT + 1 { expected.push("+PONG\r\n") }
+        while replies.len() < expected.len() {
+            assert std.sys.Net.recv_upto(second, mut replies, 1024)? > 0
+        }
+        assert replies.to_str()? == expected
+    }
+}
+
+test "disconnecting a slow or mid-frame client leaves other clients moving" {
+    provide { std.os.Libc, std.sys.MemFs(), std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimNetStore(), std.sim.SimClock, std.sim.SimRandom, std.sim.SimNet, std.sim.SimPoll, std.sys.Signals.Test() } {
+        let addr = std.sys.SocketAddr.localhost(6380)
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer std.sys.Signals.close(move signals) ?? ()
+        let server = Server {}
+        let aof = aof_disabled()
+        defer aof_close(move aof)
+        defer close_clients(server.clients)
+        watch(mut poll, listener)?
+        let ready = Vec.with_capacity(std.sys.POLL_BATCH)
+        let ctrl = ServerControl {}
+
+        let tls_s: Option<tls.TlsServer> = .None
+        defer tls_close_opt(move tls_s)
+        let tls_slots: Vec<ClientTls> = []
+        let tls_free: Vec<u64> = []
+        defer tls_slots_close_all(move tls_slots)
+        {
+            let first = std.sys.Net.connect(addr, .None)?
+            defer std.sys.Net.close_quiet(move first)
+            assert poll_once(mut server, mut aof, listener, -1, tls_s, mut tls_slots, mut tls_free, mut poll, mut ready, signals, mut ctrl)?
+            std.sys.Net.send(first, "*1\r\n$4\r\nPI")?
+            assert poll_once(mut server, mut aof, listener, -1, tls_s, mut tls_slots, mut tls_free, mut poll, mut ready, signals, mut ctrl)?
+        }
+        assert poll_once(mut server, mut aof, listener, -1, tls_s, mut tls_slots, mut tls_free, mut poll, mut ready, signals, mut ctrl)?
+
+        {
+            let second = std.sys.Net.connect(addr, .None)?
+            defer std.sys.Net.close_quiet(move second)
+            assert poll_once(mut server, mut aof, listener, -1, tls_s, mut tls_slots, mut tls_free, mut poll, mut ready, signals, mut ctrl)?
+            std.sys.Net.send(second, "*1\r\n$4\r\nPING\r\n*1\r\n$4\r\nPING\r\n")?
+            std.sim.TapeCtrl.load([0, 1])
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults { short_io: true })
+            assert poll_once(mut server, mut aof, listener, -1, tls_s, mut tls_slots, mut tls_free, mut poll, mut ready, signals, mut ctrl)?
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults {})
+        }
+        assert poll_once(mut server, mut aof, listener, -1, tls_s, mut tls_slots, mut tls_free, mut poll, mut ready, signals, mut ctrl)?
+
+        let third = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move third)
+        assert poll_once(mut server, mut aof, listener, -1, tls_s, mut tls_slots, mut tls_free, mut poll, mut ready, signals, mut ctrl)?
+        std.sys.Net.send(third, "*2\r\n$6\r\nCLIENT\r\n$2\r\nID\r\n*1\r\n$4\r\nPING\r\n")?
+        assert poll_once(mut server, mut aof, listener, -1, tls_s, mut tls_slots, mut tls_free, mut poll, mut ready, signals, mut ctrl)?
+        let replies = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_upto(third, mut replies, 64)? == 11
+        assert replies.to_str()? == ":3\r\n+PONG\r\n"
+        assert server.clients.len() == 1
+    }
+}
+
+test "SIGINT stops the poll loop cleanly" {
+    provide { std.os.Libc, std.sys.MemFs(), std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimNetStore(), std.sim.SimClock, std.sim.SimRandom, std.sim.SimNet, std.sim.SimPoll, std.sys.Signals.Test() } {
+        let addr = std.sys.SocketAddr.localhost(6380)
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer std.sys.Signals.close(move signals) ?? ()
+        let server = Server {}
+        let aof = aof_disabled()
+        defer aof_close(move aof)
+        defer close_clients(server.clients)
+        watch(mut poll, listener)?
+        let ready = Vec.with_capacity(std.sys.POLL_BATCH)
+
+        std.sys.Signals.Test.inject(.Int)
+        let ctrl = ServerControl {}
+        let tls_s: Option<tls.TlsServer> = .None
+        defer tls_close_opt(move tls_s)
+        let tls_slots: Vec<ClientTls> = []
+        let tls_free: Vec<u64> = []
+        defer tls_slots_close_all(move tls_slots)
+        assert !(poll_once(mut server, mut aof, listener, -1, tls_s, mut tls_slots, mut tls_free, mut poll, mut ready, signals, mut ctrl)?)
+    }
+}
+
+test "a pipelined binary SET survives every split and buffer reuse" {
+    let wire = "*3\r\n$3\r\nsEt\r\n$2\r\nk\0\r\n$4\r\nv\0\r\n\r\n"
+    provide { std.sys.MemFs(), std.sim.SimClockStore(), std.sim.SimClock } {
+        for split in 0..wire.len() {
+            let store = Store {}
+            let session = Session {}
+        let aof = aof_disabled()
+        let pubsub = PubSub {}
+        defer aof_close(move aof)
+        let spans: Vec<Span> = Vec.with_capacity(64)
+        let input = std.bytes.Bytes.new()
+        let output = std.bytes.Bytes.new()
+        let ctrl = ServerControl {}
+        input.push_str("*1\r\n$4\r\nPING\r\n")
+        input.push_str(wire[0..split])
+        assert reply(mut store, mut session, mut aof, mut pubsub, mut spans, mut input, 0, 0, ServerStats {}, mut ctrl, mut output) is .Read
+        assert output.to_str()? == "+PONG\r\n"
+        assert store_len(store) == 0
+        input.push_str(wire[split..wire.len()])
+        assert reply(mut store, mut session, mut aof, mut pubsub, mut spans, mut input, 0, 0, ServerStats {}, mut ctrl, mut output) is .Read
+        input.push_str("*2\r\n$3\r\nGET\r\n$2\r\nk\0\r\n")
+        assert reply(mut store, mut session, mut aof, mut pubsub, mut spans, mut input, 0, 0, ServerStats {}, mut ctrl, mut output) is .Read
+        assert output.to_str()? == "+PONG\r\n+OK\r\n$4\r\nv\0\r\n\r\n"
+        assert input.len() == 0
+        }
+    }
+}
+
+test "command errors preserve framing but a bad bulk terminator closes the connection" {
+    provide { std.sys.MemFs(), std.sim.SimClockStore(), std.sim.SimClock } {
+        let store = Store {}
+        let session = Session {}
+        let aof = aof_disabled()
+        let pubsub = PubSub {}
+        defer aof_close(move aof)
+        let spans: Vec<Span> = Vec.with_capacity(64)
+        let input = std.bytes.Bytes.new()
+        let output = std.bytes.Bytes.new()
+        let ctrl = ServerControl {}
+        input.push_str("*2\r\n$4\r\nPING\r\n$3\r\n\0\r\n\r\n")
+        input.push_str("*1\r\n$3\r\nBAD\r\n*1\r\n$4\r\nPING\r\n")
+        input.push_str("*1\r\n$4\r\nPING!\n")
+        assert reply(mut store, mut session, mut aof, mut pubsub, mut spans, mut input, 0, 0, ServerStats {}, mut ctrl, mut output) is .Close
+        assert output.to_str()? == "$3\r\n\0\r\n\r\n-ERR unknown command\r\n+PONG\r\n"
+    }
+}
+
+test "large replies stop at the byte budget before the command limit" {
+    provide { std.sys.MemFs(), std.sim.SimClockStore(), std.sim.SimClock } {
+        let store = Store {}
+        let session = Session {}
+        let aof = aof_disabled()
+        let pubsub = PubSub {}
+        defer aof_close(move aof)
+        let spans: Vec<Span> = Vec.with_capacity(64)
+        let ctrl = ServerControl { limits: Limits { arg_limit: 64, bulk_limit: 65536, req_limit: 131072, reply_limit: 131072, tx_bytes: 131072, pubsub_limit: 524288 } }
+        let key: Vec<u8> = []
+        set(mut store, key, Vec.filled(65536, 0u8), NO_EXPIRY, 0)
+        let input = std.bytes.Bytes.new()
+        let output = std.bytes.Bytes.new()
+        for _ in 0..3 { input.push_str("*2\r\n$3\r\nGET\r\n$0\r\n\r\n") }
+        let sent: u64 = 0
+        let turns: u64 = 0
+        while true {
+            let next = reply(mut store, mut session, mut aof, mut pubsub, mut spans, mut input, 0, 0, ServerStats {}, mut ctrl, mut output)
+            assert output.len() <= ctrl.limits.reply_limit
+            sent += output.len()
+            turns += 1
+            output.clear()
+            if next is .Read { break }
+            assert next is .Resume
+        }
+        assert turns > 1
+        assert sent == 3 * (65536 + 10)
+    }
+}
+
+test "reply switches limits after AUTH in one buffer and restores PRE_AUTH_LIMITS after RESET" {
+    provide { std.sys.MemFs(), std.sim.SimClockStore(), std.sim.SimClock } {
+        let store = Store {}
+        let pubsub = PubSub {}
+        let aof = aof_disabled()
+        defer aof_close(move aof)
+        let spans: Vec<Span> = Vec.with_capacity(64)
+        let ctrl = ServerControl { requirepass: "secret" }
+        let session = Session { id: 1, authenticated: false, plain: false }
+        let input = std.bytes.Bytes.new()
+        let output = std.bytes.Bytes.new()
+        let big = std.bytes.Bytes.with_capacity(20480)
+        for _ in 0..20480 { big.push_byte('x') }
+        input.push_str("*2\r\n$4\r\nAUTH\r\n$6\r\nsecret\r\n")
+        input.push_str("*3\r\n$3\r\nSET\r\n$2\r\nbk\r\n$20480\r\n")
+        input.push_bytes(big)
+        input.push_str("\r\n")
+        let next = reply(mut store, mut session, mut aof, mut pubsub, mut spans, mut input, 0, 0, ServerStats {}, mut ctrl, mut output)
+        assert !(next is .Close)
+        assert session.authenticated
+        assert output.to_str()? == "+OK\r\n+OK\r\n"
+        assert match lookup(mut store, "bk", 0) {
+            .Some(idx) => entry_bytes_val(store, idx).len() == 20480,
+            .None => false,
+        }
+
+        // RESET mid-buffer restores PRE_AUTH_LIMITS for the following oversized frame.
+        input.clear()
+        output.clear()
+        input.push_str("*1\r\n$5\r\nRESET\r\n*1\r\n$17000\r\n")
+        input.push_bytes(big.view_of()[0..17000])
+        input.push_str("\r\n")
+        let next2 = reply(mut store, mut session, mut aof, mut pubsub, mut spans, mut input, 0, 0, ServerStats {}, mut ctrl, mut output)
+        assert next2 is .Close
+        assert !session.authenticated
+        assert output.to_str()? == "+RESET\r\n"
+    }
+}

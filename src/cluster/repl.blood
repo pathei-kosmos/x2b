@@ -1,0 +1,537 @@
+namespace x2b
+
+// Replication state, REPLICAOF, PSYNC, WAIT, and command handlers.
+
+// Master/replica replication engine with dormant-by-default ReplBacklog, partial resync
+// (PSYNC +CONTINUE), sendfile-assisted full resync (+FULLRESYNC), WAIT/WAITAOF waiters,
+// read-only replica enforcement, and pure-Blood non-blocking replica link state machine.
+
+priv const REPL_STATE_SENDING_RDB: u8 = 0u8
+priv const REPL_STATE_ONLINE: u8 = 1u8
+priv const REPL_STREAM_CHUNK: u64 = 65536
+priv const REPL_CLIENT_BUF_LIMIT: u64 = 67108864
+priv const REPL_CHUNKS_PER_TICK: u64 = 2
+priv const REPL_RECONNECT_MS: i64 = 1000
+
+@derive(Copy)
+enum ReplicaLinkState {
+    Idle,
+    Connecting,
+    TlsHandshaking,
+    PingSent,
+    AuthSent,
+    ReplconfSent,
+    PsyncSent,
+    ReceivingRdb,
+    Streaming,
+}
+
+struct ReplicaConn {
+    client_id: u64,
+    state: u8 = REPL_STATE_SENDING_RDB,
+    rdb_path: str = "",
+    rdb_off: u64 = 0,
+    rdb_len: u64 = 0,
+    stream_off: u64 = 0,
+    ack_offset: u64 = 0,
+    acknowledged: bool = false,
+    last_ack_ms: i64 = 0,
+    listening_port: u16 = 0u16,
+    ip: str = "127.0.0.1",
+}
+
+@derive(Copy)
+struct ReplWaiter {
+    client_id: u64,
+    proto: Proto,
+    need_replicas: u64,
+    need_local_fsync: bool,
+    target_offset: u64,
+    local_target_seq: u64,
+    deadline_ms: i64, // 0 means wait forever
+}
+
+struct ReplState {
+    backlog: ReplBacklog = ReplBacklog {},
+    has_replicas: bool = false,
+    replicas: Vec<ReplicaConn> = [],
+    repl_pushes: Vec<RawPush> = [],
+    waiters: Vec<ReplWaiter> = [],
+    last_prop_db: u8 = 0u8,
+    is_replica: bool = false,
+    replica_read_only: bool = true,
+    master_host: str = "",
+    master_port: u16 = 0u16,
+    masterauth: str = "",
+    masteruser: str = "",
+    repl_timeout_s: u64 = 60,
+    replica_announce_port: u16 = 0u16,
+    tls_replication: bool = false,
+    tls_ca_cert_file: str = "",
+    master_replid: str = "0000000000000000000000000000000000000000",
+    master_offset: i64 = -1,
+    link_state: ReplicaLinkState = .Idle,
+    link_fd_raw: i32 = -1,
+    link_rx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    link_tx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    link_tx_off: u64 = 0,
+    link_wire_tx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    link_wire_tx_off: u64 = 0,
+    link_rdb_path: str = "",
+    link_rdb_need: u64 = 0,
+    link_rdb_got: u64 = 0,
+    link_db: u8 = 0u8,
+    link_reconnect_at_ms: i64 = 0,
+    link_last_io_ms: i64 = 0,
+    link_connect_req: bool = false,
+    link_disconnect_req: bool = false,
+    rdb_snapshot_pending: bool = false,
+    rdb_snapshot_path: str = "",
+    rdb_snapshot_len: u64 = 0,
+    rdb_snapshot_off: u64 = 0,
+    next_ping_ms: i64 = 0,
+    last_err: str = "",
+}
+
+priv fn repl_link_state_name(st: ReplicaLinkState) -> str {
+    match st {
+        .Idle => "none",
+        .Connecting | .TlsHandshaking => "connecting",
+        .PingSent | .AuthSent | .ReplconfSent | .PsyncSent => "handshake",
+        .ReceivingRdb => "sync",
+        .Streaming => "connected",
+    }
+}
+
+priv fn repl_find_replica(r: ReplState, client_id: u64) -> Option<u64> {
+    for i in 0..r.replicas.len() {
+        if r.replicas[i].client_id == client_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn repl_remove_replica(mut r: ReplState, client_id: u64) {
+    if repl_find_replica(r, client_id) is .Some(i) {
+        let last = r.replicas.len() - 1
+        if i != last { r.replicas.swap(i, last) }
+        r.replicas.truncate(last)
+        r.has_replicas = !r.replicas.is_empty()
+    }
+    let keep: u64 = 0
+    for wi in 0..r.waiters.len() {
+        if r.waiters[wi].client_id != client_id {
+            if keep != wi { r.waiters[keep] = r.waiters[wi] }
+            keep += 1
+        }
+    }
+    r.waiters.truncate(keep)
+}
+
+priv fn repl_encode_resp_frame(bytes: [u8], spans: [Span], mut out: std.bytes.Bytes) {
+    out.push_str("*${spans.len()}\r\n")
+    for sp in spans {
+        let a = bytes[sp.start..sp.end]
+        out.push_str("$$${a.len()}\r\n")
+        out.push_bytes(a)
+        out.push_str("\r\n")
+    }
+}
+
+priv fn repl_propagate_write(mut r: ReplState, db: u8, bytes: [u8], spans: [Span]) -> u64 {
+    if !r.backlog.active && !r.has_replicas { return 0 }
+    if !r.backlog.active { r.backlog.active = true }
+    let tmp = std.bytes.Bytes.new()
+    if db != r.last_prop_db {
+        tmp.push_str("*2\r\n$6\r\nSELECT\r\n")
+        let ds = "$db"
+        tmp.push_str("$$${ds.len()}\r\n$ds\r\n")
+        r.last_prop_db = db
+    }
+    repl_encode_resp_frame(bytes, spans, mut tmp)
+    backlog_append(mut r.backlog, tmp)
+    r.backlog.tail_offset
+}
+
+priv fn repl_count_acked(r: ReplState, target_offset: u64) -> u64 {
+    let cnt: u64 = 0
+    for rep in r.replicas {
+        if rep.state == REPL_STATE_ONLINE && rep.acknowledged && rep.ack_offset >= target_offset {
+            cnt += 1
+        }
+    }
+    cnt
+}
+
+priv fn repl_wake_waiters(
+    mut r: ReplState,
+    mut reg: BlockRegistry,
+    aof_sync_seq: u64,
+    now_ms: i64,
+) {
+    if r.waiters.is_empty() { return }
+    let keep: u64 = 0
+    for i in 0..r.waiters.len() {
+        let w = r.waiters[i]
+        let acked = repl_count_acked(r, w.target_offset)
+        let local_ok = !w.need_local_fsync || aof_sync_seq >= w.local_target_seq
+        let timed_out = w.deadline_ms > 0 && now_ms >= w.deadline_ms
+        if (acked >= w.need_replicas && local_ok) || timed_out {
+            let reply = std.bytes.Bytes.new()
+            if w.need_local_fsync {
+                let loc: i64 = if local_ok { 1 } else { 0 }
+                reply.push_str("*2\r\n:$loc\r\n:${acked}\r\n")
+            } else {
+                reply.push_str(":${acked}\r\n")
+            }
+            reg.wake_replies.push(RawPush { target: w.client_id, payload: std.bytes.Bytes.into_vec(move reply) })
+            reg.unblocked_ids.push(w.client_id)
+        } else {
+            if keep != i { r.waiters[keep] = w }
+            keep += 1
+        }
+    }
+    r.waiters.truncate(keep)
+}
+
+priv fn repl_set_replica_flag(mut store: Store, mut extra_dbs: Vec<Store>, is_rep: bool) {
+    store.is_replica = is_rep
+    for i in 0..extra_dbs.len() { extra_dbs[i].is_replica = is_rep }
+}
+
+priv fn repl_promote_to_master(mut r: ReplState, mut store: Store, mut extra_dbs: Vec<Store>) needs { std.sys.Random } {
+    r.is_replica = false
+    r.master_host = ""
+    r.master_port = 0u16
+    r.link_state = .Idle
+    r.link_disconnect_req = true
+    r.link_connect_req = false
+    r.link_rx.clear()
+    r.link_tx.clear()
+    r.link_tx_off = 0
+    repl_set_replica_flag(mut store, mut extra_dbs, false)
+    let new_id = REPL_ID_ZERO.clone()
+    let raw: [u8; 20] = [0u8; 20]
+    let ok = try {
+        let got = std.sys.Random.bytes(20)?
+        for i in 0..20 { raw[i] = got[i] }
+        true
+    } catch { std.os.Errno { .. } => false }
+    if ok { new_id = backlog_hex_id(raw) }
+    backlog_rotate_id(mut r.backlog, new_id)
+}
+
+priv fn repl_format_role(r: ReplState, mut out: std.bytes.Bytes) {
+    if r.is_replica {
+        out.push_str("*5\r\n$5\r\nslave\r\n")
+        bulk(mut out, r.master_host)
+        number(mut out, r.master_port.to_i64())
+        bulk(mut out, repl_link_state_name(r.link_state))
+        number(mut out, if r.master_offset < 0 { 0 } else { r.master_offset })
+    } else {
+        out.push_str("*3\r\n$6\r\nmaster\r\n")
+        number(mut out, r.backlog.tail_offset.to_i64())
+        out.push_str("*${r.replicas.len()}\r\n")
+        for rep in r.replicas {
+            out.push_str("*3\r\n")
+            bulk(mut out, rep.ip)
+            number(mut out, rep.listening_port.to_i64())
+            number(mut out, rep.ack_offset.to_i64())
+        }
+    }
+}
+
+priv fn repl_format_info(r: ReplState, mut out: std.bytes.Bytes) {
+    let role_s = if r.is_replica { "slave" } else { "master" }
+    out.push_str("# Replication\r\nrole:$role_s\r\n")
+    if r.is_replica {
+        out.push_str("master_host:${r.master_host}\r\nmaster_port:${r.master_port}\r\nmaster_link_status:${if r.link_state is .Streaming { "up" } else { "down" }}\r\nmaster_repl_offset:${if r.master_offset < 0 { 0 } else { r.master_offset }}\r\nreplica_read_only:${if r.replica_read_only { 1i64 } else { 0i64 }}\r\n")
+    } else {
+        let bl_act: u64 = if r.backlog.active { 1 } else { 0 }
+        let bl_len = if r.backlog.tail_offset > r.backlog.base_offset { r.backlog.tail_offset - r.backlog.base_offset } else { 0 }
+        out.push_str("connected_slaves:${r.replicas.len()}\r\nmaster_replid:${r.backlog.replid}\r\nmaster_replid2:${r.backlog.replid2}\r\nmaster_repl_offset:${r.backlog.tail_offset}\r\nsecond_repl_offset:${r.backlog.second_repl_offset}\r\nrepl_backlog_active:$bl_act\r\nrepl_backlog_size:${r.backlog.max_bytes}\r\nrepl_backlog_first_byte_offset:${r.backlog.base_offset}\r\nrepl_backlog_histlen:$bl_len\r\n")
+    }
+}
+
+priv fn repl_handle_ack(mut r: ReplState, mut reg: BlockRegistry, client_id: u64, ack_off: u64, aof_sync_seq: u64, now_ms: i64) {
+    if repl_find_replica(r, client_id) is .Some(i) {
+        r.replicas[i].acknowledged = true
+        if ack_off > r.replicas[i].ack_offset { r.replicas[i].ack_offset = ack_off }
+        r.replicas[i].last_ack_ms = now_ms
+        repl_wake_waiters(mut r, mut reg, aof_sync_seq, now_ms)
+    }
+}
+
+priv fn repl_apply_master_stream(
+    mut store: Store,
+    mut aof: Aof,
+    mut pubsub: PubSub,
+    mut ctrl: ServerControl,
+    now_ms: i64,
+    wall_offset_ms: i64,
+    stats: ServerStats,
+) -> bool {
+    let at: u64 = 0
+    let spans: Vec<Span> = []
+    let out = std.bytes.Bytes.new()
+    let master_sess = Session { id: 0, db: ctrl.repl.link_db, authenticated: true, plain: true, from_master: true }
+    let lim = Limits { arg_limit: 16384, bulk_limit: MAX_BULK_CAP, req_limit: MAX_BULK_CAP + 4096, reply_limit: MAX_BULK_CAP, pubsub_limit: DEFAULT_PUBSUB_LIMIT }
+    while at < ctrl.repl.link_rx.len() {
+        let start = at
+        spans.clear()
+        let parsed = try {
+            read_frame(ctrl.repl.link_rx, mut at, mut spans, lim)?
+            true
+        } catch {
+            Incomplete {} => {
+                at = start
+                break
+            },
+            Invalid {} => {
+                ctrl.repl.last_err = "malformed RESP frame from master"
+                return false
+            },
+        }
+        if !parsed || spans.is_empty() { continue }
+        let frame_len = at - start
+        let cmd = classify(arg(ctrl.repl.link_rx, spans, 0))
+        if cmd is .Unknown {
+            ctrl.repl.last_err = "unknown command from master"
+            return false
+        }
+        if cmd is .Replconf && spans.len() >= 2 && eq_letters(arg(ctrl.repl.link_rx, spans, 1), "getack") {
+            let off_v = if ctrl.repl.master_offset < 0 { 0 } else { ctrl.repl.master_offset }
+            let os = "$off_v"
+            ctrl.repl.link_tx.push_str("*3\r\n$8\r\nREPLCONF\r\n$3\r\nACK\r\n$$${os.len()}\r\n$os\r\n")
+            if ctrl.repl.master_offset >= 0 { ctrl.repl.master_offset += frame_len.to_i64() }
+            continue
+        }
+        out.clear()
+        execute(mut store, mut master_sess, mut aof, mut pubsub, ctrl.repl.link_rx, spans, now_ms, wall_offset_ms, stats, mut ctrl, mut out)
+        if !out.is_empty() && out.view_of()[0] == '-' {
+            ctrl.repl.last_err = "replicated command failed"
+            return false
+        }
+        ctrl.repl.link_db = master_sess.db
+        if ctrl.repl.master_offset >= 0 { ctrl.repl.master_offset += frame_len.to_i64() }
+    }
+    if at > 0 { ctrl.repl.link_rx.consume(at) }
+    true
+}
+
+@cold
+priv fn exec_repl_cmd(
+    mut store: Store,
+    mut session: Session,
+    aof: Aof,
+    mut ctrl: ServerControl,
+    cmd: Cmd,
+    bytes: [u8],
+    spans: [Span],
+    now_ms: i64,
+    mut out: std.bytes.Bytes,
+) fails { SyntaxError, InvalidInteger } {
+    let count = spans.len()
+    match cmd {
+        .Replconf => {
+            if count < 2 { return wrong_arity(mut out, "replconf") }
+            let p: u64 = 1
+            while p < count {
+                let opt = arg(bytes, spans, p)
+                if eq_letters(opt, "listening-port") {
+                    if p + 1 >= count { fail SyntaxError {} }
+                    let pv = integer(arg(bytes, spans, p + 1))?
+                    if pv < 0 || pv > 65535 { fail InvalidInteger {} }
+                    session.replica_port = pv.to_u16()
+                    if repl_find_replica(ctrl.repl, session.id) is .Some(ri) {
+                        ctrl.repl.replicas[ri].listening_port = pv.to_u16()
+                    }
+                    p += 2
+                } else if eq_letters(opt, "ip-address") {
+                    if p + 1 >= count { fail SyntaxError {} }
+                    if repl_find_replica(ctrl.repl, session.id) is .Some(ri) {
+                        try { ctrl.repl.replicas[ri].ip = std.bytes.to_str(arg(bytes, spans, p + 1))?.clone() } catch { std.Malformed { .. } => fail SyntaxError {} }
+                    }
+                    p += 2
+                } else if eq_letters(opt, "capa") {
+                    if p + 1 >= count { fail SyntaxError {} }
+                    p += 2
+                } else if eq_letters(opt, "ack") {
+                    if p + 1 >= count { fail SyntaxError {} }
+                    let av = integer(arg(bytes, spans, p + 1))?
+                    if av >= 0 {
+                        repl_handle_ack(mut ctrl.repl, mut ctrl.blocked, session.id, av.to_u64(), aof.sync_seq, now_ms)
+                    }
+                    return
+                } else if eq_letters(opt, "getack") {
+                    if p + 1 >= count { fail SyntaxError {} }
+                    let off_v = if ctrl.repl.master_offset < 0 { 0 } else { ctrl.repl.master_offset }
+                    out.push_str("*3\r\n$8\r\nREPLCONF\r\n$3\r\nACK\r\n")
+                    bulk(mut out, "$off_v")
+                    return
+                } else {
+                    fail SyntaxError {}
+                }
+            }
+            out.push_str("+OK\r\n")
+        },
+        .Psync | .Sync => {
+            if ctrl.repl.is_replica {
+                out.push_str("-ERR chained replication is not supported\r\n")
+                return
+            }
+            if !ctrl.repl.backlog.active {
+                ctrl.repl.backlog.active = true
+                ctrl.repl.last_prop_db = 0u8
+            }
+            let req_id: [u8] = if cmd is .Psync && count >= 2 { arg(bytes, spans, 1) } else { "?" }
+            let req_off: i64 = if cmd is .Psync && count >= 3 { integer(arg(bytes, spans, 2))? } else { -1 }
+            if backlog_can_partial(ctrl.repl.backlog, req_id, req_off) {
+                let start_off = req_off.to_u64()
+                if repl_find_replica(ctrl.repl, session.id) is .None {
+                    ctrl.repl.replicas.push(ReplicaConn { client_id: session.id, listening_port: session.replica_port, state: REPL_STATE_ONLINE, stream_off: start_off, ack_offset: start_off, last_ack_ms: now_ms })
+                    ctrl.repl.has_replicas = true
+                } else if repl_find_replica(ctrl.repl, session.id) is .Some(ri) {
+                    ctrl.repl.replicas[ri].state = REPL_STATE_ONLINE
+                    ctrl.repl.replicas[ri].stream_off = start_off
+                    ctrl.repl.replicas[ri].last_ack_ms = now_ms
+                }
+                out.push_str("+CONTINUE ${ctrl.repl.backlog.replid}\r\n")
+            } else {
+                let off = ctrl.repl.backlog.tail_offset
+                ctrl.repl.rdb_snapshot_pending = true
+                if repl_find_replica(ctrl.repl, session.id) is .None {
+                    ctrl.repl.replicas.push(ReplicaConn { client_id: session.id, listening_port: session.replica_port, state: REPL_STATE_SENDING_RDB, stream_off: off, last_ack_ms: now_ms })
+                    ctrl.repl.has_replicas = true
+                } else if repl_find_replica(ctrl.repl, session.id) is .Some(ri) {
+                    ctrl.repl.replicas[ri].state = REPL_STATE_SENDING_RDB
+                    ctrl.repl.replicas[ri].stream_off = off
+                    ctrl.repl.replicas[ri].rdb_off = 0
+                    ctrl.repl.replicas[ri].last_ack_ms = now_ms
+                }
+            }
+        },
+        .ReplicaOf => {
+            if count != 3 { return wrong_arity(mut out, cmd_name(cmd)) }
+            let h = arg(bytes, spans, 1)
+            let p_raw = arg(bytes, spans, 2)
+            if eq_letters(h, "no") && eq_letters(p_raw, "one") {
+                ctrl.repl.is_replica = false
+                ctrl.repl.master_host = ""
+                ctrl.repl.master_port = 0u16
+                ctrl.repl.link_disconnect_req = true
+                ctrl.repl.link_connect_req = false
+                repl_set_replica_flag(mut store, mut ctrl.extra_dbs, false)
+                out.push_str("+OK\r\n")
+                return
+            }
+            let port_i = integer(p_raw)?
+            if port_i <= 0 || port_i > 65535 {
+                out.push_str("-ERR Invalid port\r\n"); return
+            }
+            let host_s = try { std.bytes.to_str(h)?.clone() } catch { std.Malformed { .. } => { out.push_str("-ERR Invalid host\r\n"); return } }
+            ctrl.repl.is_replica = true
+            ctrl.repl.master_host = if host_s == "localhost" { "127.0.0.1" } else { host_s }
+            ctrl.repl.master_port = port_i.to_u16()
+            ctrl.repl.link_disconnect_req = true
+            ctrl.repl.link_connect_req = true
+            repl_set_replica_flag(mut store, mut ctrl.extra_dbs, true)
+            out.push_str("+OK\r\n")
+        },
+        .Role => {
+            if count != 1 { return wrong_arity(mut out, "role") }
+            repl_format_role(ctrl.repl, mut out)
+        },
+        .Wait => {
+            if count != 3 { return wrong_arity(mut out, "wait") }
+            let need_i = integer(arg(bytes, spans, 1))?
+            let tmo_i = integer(arg(bytes, spans, 2))?
+            if need_i < 0 || tmo_i < 0 { fail InvalidInteger {} }
+            let need = need_i.to_u64()
+            let target = session.last_write_offset
+            let acked = repl_count_acked(ctrl.repl, target)
+            if acked >= need || target == 0 || !ctrl.repl.has_replicas {
+                number(mut out, acked.to_i64())
+                return
+            }
+            let dl: i64 = if tmo_i == 0 { 0 } else {
+                try { now_ms.checked_add(tmo_i)? } catch { std.Overflow {} => 0 }
+            }
+            ctrl.repl.waiters.push(ReplWaiter { client_id: session.id, proto: session.proto, need_replicas: need, need_local_fsync: false, target_offset: target, local_target_seq: 0, deadline_ms: dl })
+            session.blocked = true
+            session_refresh_plain(mut session)
+        },
+        .WaitAof => {
+            if count != 4 { return wrong_arity(mut out, "waitaof") }
+            let loc_i = integer(arg(bytes, spans, 1))?
+            let rep_i = integer(arg(bytes, spans, 2))?
+            let tmo_i = integer(arg(bytes, spans, 3))?
+            if loc_i < 0 || rep_i < 0 || tmo_i < 0 { fail InvalidInteger {} }
+            if loc_i > 1 { fail InvalidInteger {} }
+            if loc_i > 0 && !aof_enabled(aof) {
+                out.push_str("-ERR local AOF is disabled\r\n")
+                return
+            }
+            if rep_i > 0 {
+                out.push_str("-ERR replica fsync acknowledgements are not supported\r\n")
+                return
+            }
+            let need_loc = loc_i > 0
+            let need_rep = rep_i.to_u64()
+            let target = session.last_write_offset
+            let loc_seq = aof.write_seq + if journal_has_pending(aof.journal) { 1 } else { 0 }
+            let loc_ok = !need_loc || aof.sync_seq >= loc_seq
+            let acked = repl_count_acked(ctrl.repl, target)
+            if loc_ok && (acked >= need_rep || target == 0 || !ctrl.repl.has_replicas) {
+                let lv: i64 = if need_loc && loc_ok { 1 } else { 0 }
+                out.push_str("*2\r\n:$lv\r\n:${acked}\r\n")
+                return
+            }
+            let dl: i64 = if tmo_i == 0 { 0 } else {
+                try { now_ms.checked_add(tmo_i)? } catch { std.Overflow {} => 0 }
+            }
+            ctrl.repl.waiters.push(ReplWaiter { client_id: session.id, proto: session.proto, need_replicas: need_rep, need_local_fsync: need_loc, target_offset: target, local_target_seq: loc_seq, deadline_ms: dl })
+            session.blocked = true
+            session_refresh_plain(mut session)
+        },
+        .Failover => out.push_str("-ERR coordinated failover is not supported\r\n"),
+        _ => out.push_str("-ERR unknown replication command\r\n"),
+    }
+}
+
+@cold
+priv fn repl_disconnect_link(mut r: ReplState, mut repl_tls: ReplTls) needs { std.os.Libc, std.sys.Fs, std.sys.Net } {
+    repl_tls_reset(mut repl_tls)
+    if r.link_fd_raw >= 0 {
+        std.sys.Net.close_quiet(std.os.from_raw(r.link_fd_raw))
+        r.link_fd_raw = -1
+    }
+    if r.link_state is .ReceivingRdb {
+        r.master_offset = -1
+        r.master_replid = REPL_ID_ZERO.clone()
+    }
+    if !r.link_rdb_path.is_empty() {
+        std.sys.Fs.remove(r.link_rdb_path) ?? ()
+        r.link_rdb_path = ""
+    }
+    r.link_rx.clear()
+    r.link_tx.clear()
+    r.link_tx_off = 0
+    r.link_wire_tx.clear()
+    r.link_wire_tx_off = 0
+    r.link_rdb_need = 0
+    r.link_rdb_got = 0
+    r.link_state = .Idle
+}
+
+@cold
+priv fn repl_maybe_unlink_snapshot(mut r: ReplState) needs { std.sys.Fs } {
+    if r.rdb_snapshot_path.is_empty() { return }
+    let still_used = for rep in r.replicas {
+        if rep.state == REPL_STATE_SENDING_RDB && rep.rdb_path == r.rdb_snapshot_path { break true }
+    } else { false }
+    if !still_used {
+        std.sys.Fs.remove(r.rdb_snapshot_path) ?? ()
+        r.rdb_snapshot_path = ""
+        r.rdb_snapshot_len = 0
+    }
+}

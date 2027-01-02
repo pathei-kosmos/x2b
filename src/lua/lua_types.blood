@@ -1,0 +1,672 @@
+namespace x2b
+
+// Lua VM value types, tables, closures, bytecode opcodes, and heap caps.
+
+// Arena-based Lua 5.1 VM. Strings are interned so equality is an integer ID compare.
+// Tables switch to a lazy hash_idx map once hash.len() exceeds 16 entries.
+
+const LUA_MAX_STEPS: u64 = 1000000
+const LUA_MAX_CALL_DEPTH: u64 = 64
+const LUA_MAX_TABLES: u64 = 16384
+const LUA_MAX_STRINGS: u64 = 65536
+const LUA_MAX_STACK: u64 = 4096
+const LUA_DEFAULT_MEM_LIMIT: u64 = 67108864 // 64 MiB
+priv const LUA_MAX_LOCALS: u64 = 200
+priv const LUA_MAX_PARSE_DEPTH: u64 = 128
+
+// Native IDs reserved across base, stdlibs, and host bridge.
+const LUA_NAT_TYPE: u16 = 1u16
+const LUA_NAT_TOSTRING: u16 = 2u16
+const LUA_NAT_TONUMBER: u16 = 3u16
+const LUA_NAT_PAIRS: u16 = 4u16
+const LUA_NAT_IPAIRS: u16 = 5u16
+const LUA_NAT_NEXT: u16 = 6u16
+const LUA_NAT_SELECT: u16 = 7u16
+const LUA_NAT_UNPACK: u16 = 8u16
+const LUA_NAT_PCALL: u16 = 9u16
+const LUA_NAT_ERROR: u16 = 10u16
+const LUA_NAT_ASSERT: u16 = 11u16
+const LUA_NAT_RAWGET: u16 = 12u16
+const LUA_NAT_RAWSET: u16 = 13u16
+const LUA_NAT_RAWEQUAL: u16 = 14u16
+const LUA_NAT_GETMT: u16 = 15u16
+const LUA_NAT_SETMT: u16 = 16u16
+const LUA_NAT_IPAIRS_ITER: u16 = 17u16
+
+const LUA_NAT_STR_LEN: u16 = 20u16
+const LUA_NAT_STR_SUB: u16 = 21u16
+const LUA_NAT_STR_BYTE: u16 = 22u16
+const LUA_NAT_STR_CHAR: u16 = 23u16
+const LUA_NAT_STR_UPPER: u16 = 24u16
+const LUA_NAT_STR_LOWER: u16 = 25u16
+const LUA_NAT_STR_REP: u16 = 26u16
+const LUA_NAT_STR_REV: u16 = 27u16
+const LUA_NAT_STR_FIND: u16 = 28u16
+const LUA_NAT_STR_MATCH: u16 = 29u16
+const LUA_NAT_STR_GMATCH: u16 = 30u16
+const LUA_NAT_STR_GSUB: u16 = 31u16
+const LUA_NAT_STR_FORMAT: u16 = 32u16
+const LUA_NAT_STR_GMATCH_ITER: u16 = 33u16
+
+const LUA_NAT_TBL_INSERT: u16 = 40u16
+const LUA_NAT_TBL_REMOVE: u16 = 41u16
+const LUA_NAT_TBL_CONCAT: u16 = 42u16
+const LUA_NAT_TBL_SORT: u16 = 43u16
+const LUA_NAT_TBL_MAXN: u16 = 44u16
+
+const LUA_NAT_MATH_ABS: u16 = 50u16
+const LUA_NAT_MATH_FLOOR: u16 = 51u16
+const LUA_NAT_MATH_CEIL: u16 = 52u16
+const LUA_NAT_MATH_MIN: u16 = 53u16
+const LUA_NAT_MATH_MAX: u16 = 54u16
+const LUA_NAT_MATH_SQRT: u16 = 55u16
+const LUA_NAT_MATH_POW: u16 = 56u16
+const LUA_NAT_MATH_LOG: u16 = 57u16
+const LUA_NAT_MATH_LOG10: u16 = 58u16
+const LUA_NAT_MATH_EXP: u16 = 59u16
+const LUA_NAT_MATH_SIN: u16 = 60u16
+const LUA_NAT_MATH_COS: u16 = 61u16
+const LUA_NAT_MATH_TAN: u16 = 62u16
+const LUA_NAT_MATH_FMOD: u16 = 63u16
+const LUA_NAT_MATH_MODF: u16 = 64u16
+const LUA_NAT_MATH_RANDOM: u16 = 65u16
+const LUA_NAT_MATH_RANDOMSEED: u16 = 66u16
+
+const LUA_NAT_BIT_TOBIT: u16 = 70u16
+const LUA_NAT_BIT_BNOT: u16 = 71u16
+const LUA_NAT_BIT_BAND: u16 = 72u16
+const LUA_NAT_BIT_BOR: u16 = 73u16
+const LUA_NAT_BIT_BXOR: u16 = 74u16
+const LUA_NAT_BIT_LSHIFT: u16 = 75u16
+const LUA_NAT_BIT_RSHIFT: u16 = 76u16
+const LUA_NAT_BIT_ARSHIFT: u16 = 77u16
+const LUA_NAT_BIT_ROL: u16 = 78u16
+const LUA_NAT_BIT_ROR: u16 = 79u16
+const LUA_NAT_BIT_BSWAP: u16 = 80u16
+const LUA_NAT_BIT_TOHEX: u16 = 81u16
+
+const LUA_NAT_CJSON_ENCODE: u16 = 90u16
+const LUA_NAT_CJSON_DECODE: u16 = 91u16
+
+const LUA_NAT_MSGPACK_PACK: u16 = 92u16
+const LUA_NAT_MSGPACK_UNPACK: u16 = 93u16
+const LUA_NAT_STRUCT_PACK: u16 = 94u16
+const LUA_NAT_STRUCT_UNPACK: u16 = 95u16
+const LUA_NAT_STRUCT_SIZE: u16 = 96u16
+
+struct LuaError {
+    message: str,
+}
+
+@derive(Copy)
+enum LuaVal {
+    Nil,
+    Bool(bool),
+    Num(f64),
+    Str(u32),
+    Table(u32),
+    Closure(u32),
+    Native(u16),
+    GmatchIter(u32),
+    NullMarker,
+}
+
+@derive(Copy)
+struct LuaKV {
+    key: LuaVal,
+    val: LuaVal,
+}
+
+struct LuaTable {
+    arr: Vec<LuaVal> = [],
+    hash: Vec<LuaKV> = [],
+    hash_idx: Map<u64, Vec<u32>> = Map.new(),
+    hash_indexed: bool = false,
+    metatable: Option<u32> = .None,
+    json_is_object: bool = false,
+}
+
+@derive(Copy)
+struct LuaUpval {
+    val: LuaVal = .Nil,
+}
+
+struct LuaClosure {
+    proto_id: u32,
+    upvals: Vec<u32> = [],
+}
+
+@derive(Copy)
+struct LuaGmatchState {
+    str_id: u32,
+    pat_id: u32,
+    pos: u64,
+    done: bool,
+}
+
+@derive(Copy)
+struct LuaUpvalDesc {
+    is_local: bool,
+    idx: u16,
+}
+
+@derive(Copy)
+enum LuaOp {
+    PushNil,
+    PushBool(bool),
+    PushNum(u32),
+    PushStr(u32),
+    Pop,
+    LoadLocal(u16),
+    StoreLocal(u16),
+    LoadUpval(u16),
+    StoreUpval(u16),
+    LoadGlobal(u32),
+    StoreGlobal(u32),
+    NewTable,
+    GetTable,
+    SetTable,
+    SetTableKeep,
+    SetArray(u32),
+    SetArrayLast(u32),
+    NewClosure(u32),
+    LoadVararg(i16),
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Pow,
+    Neg,
+    Not,
+    Len,
+    Concat(u16),
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Jump(i32),
+    JumpIfFalse(i32),
+    JumpIfTrue(i32),
+    JumpIfFalseKeep(i32),
+    JumpIfTrueKeep(i32),
+    ForPrep(u16),
+    ForLoop(u16, i32),
+    Call(u16, i16),
+    CallLast(u16, i16),
+    Return(u16),
+    ReturnLast(u16),
+    SetLastNret(u16),
+    PushLastNret,
+}
+
+struct LuaProto {
+    code: Vec<LuaOp> = [],
+    nums: Vec<f64> = [],
+    strs: Vec<Vec<u8>> = [],
+    nparams: u16 = 0u16,
+    is_vararg: bool = false,
+    nlocals: u16 = 0u16,
+    captured: Vec<bool> = [],
+    upval_descs: Vec<LuaUpvalDesc> = [],
+}
+
+struct LuaChunk {
+    protos: Vec<LuaProto> = [],
+    root: u32 = 0u32,
+}
+
+struct LuaFrame {
+    closure_id: u32,
+    proto_id: u32,
+    pc: u64,
+    base: u64,
+    want_ret: i16,
+    is_pcall: bool,
+    locals: Vec<LuaVal> = [],
+    slot_uv: Vec<i32> = [],
+    varargs: Vec<LuaVal> = [],
+}
+
+enum LuaRunState {
+    Done { results: Vec<LuaVal> },
+    Error { message: str },
+    HostCall { native_id: u16, args: Vec<LuaVal> },
+}
+
+struct LuaVm {
+    protos: Vec<LuaProto> = [],
+    strings: Vec<Vec<u8>> = [],
+    str_map: Map<u64, Vec<u32>> = Map.new(),
+    tables: Vec<LuaTable> = [],
+    upvals: Vec<LuaUpval> = [],
+    closures: Vec<LuaClosure> = [],
+    stack: Vec<LuaVal> = [],
+    frames: Vec<LuaFrame> = [],
+    globals_tid: u32 = 0u32,
+    str_mt_tid: u32 = 0u32,
+    last_nret: u64 = 0,
+    steps: u64 = 0,
+    max_steps: u64 = LUA_MAX_STEPS,
+    mem_used: u64 = 0,
+    mem_limit: u64 = LUA_DEFAULT_MEM_LIMIT,
+    rng_state: u64 = 0x517cc1b727220a95u64,
+    gmatches: Vec<LuaGmatchState> = [],
+    sip_key: std.crypto.SipKey = std.crypto.SipKey.from_bytes([0u8; 16]),
+    // Saved call metadata for pending host call.
+    host_base: u64 = 0,
+    host_want: i16 = 0,
+}
+
+priv fn lua_val_truthy(v: LuaVal) -> bool {
+    match v {
+        .Nil => false,
+        .Bool(b) => b,
+        _ => true,
+    }
+}
+
+priv fn lua_val_eq(vm: LuaVm, a: LuaVal, b: LuaVal) -> bool {
+    match a {
+        .Nil => b is .Nil,
+        .Bool(x) => match b { .Bool(y) => x == y, _ => false },
+        .Num(x) => match b { .Num(y) => x == y, _ => false },
+        .Str(x) => match b {
+            .Str(y) => x == y,
+            _ => false,
+        },
+        .Table(x) => match b { .Table(y) => x == y, _ => false },
+        .Closure(x) => match b { .Closure(y) => x == y, _ => false },
+        .Native(x) => match b { .Native(y) => x == y, _ => false },
+        .GmatchIter(x) => match b { .GmatchIter(y) => x == y, _ => false },
+        .NullMarker => b is .NullMarker,
+    }
+}
+
+priv fn lua_mem_charge(mut vm: LuaVm, bytes: u64) fails { LuaError } {
+    if bytes > vm.mem_limit || vm.mem_used > vm.mem_limit - bytes {
+        fail LuaError { message: "not enough memory" }
+    }
+    vm.mem_used += bytes
+}
+
+priv fn lua_intern_str(mut vm: LuaVm, s: [u8]) -> u32 fails { LuaError } {
+    let kh = hash_key(vm.sip_key, s)
+    let idx_opt: Option<u64> = try { .Some(vm.str_map.index_of(kh)?) } catch { std.NotFound {} => .None }
+    if idx_opt is .Some(bi) {
+        for sid in vm.str_map.values_view()[bi] {
+            if std.bytes.eq(vm.strings[sid.to_u64()], s) { return sid }
+        }
+    }
+    if vm.strings.len() >= LUA_MAX_STRINGS {
+        fail LuaError { message: "string limit exceeded" }
+    }
+    lua_mem_charge(mut vm, 32 + s.len())?
+    let sid = vm.strings.len().to_u32()
+    vm.strings.push(s.to_vec())
+    match idx_opt {
+        .Some(bi) => {
+            let vals = vm.str_map.values_view_mut()
+            vals[bi].push(sid)
+        },
+        .None => {
+            vm.str_map.insert(kh, [sid])
+        },
+    }
+    sid
+}
+
+priv fn lua_str_val(mut vm: LuaVm, s: [u8]) -> LuaVal fails { LuaError } {
+    LuaVal.Str(lua_intern_str(mut vm, s)?)
+}
+
+priv fn lua_new_table(mut vm: LuaVm) -> u32 fails { LuaError } {
+    if vm.tables.len() >= LUA_MAX_TABLES {
+        fail LuaError { message: "table limit exceeded" }
+    }
+    lua_mem_charge(mut vm, 128)?
+    let tid = vm.tables.len().to_u32()
+    vm.tables.push(LuaTable {})
+    tid
+}
+
+priv fn lua_array_idx(k: LuaVal) -> Option<u64> {
+    match k {
+        .Num(n) => {
+            if !std.f64.is_finite(n) || n < 1.0 || n > 1073741824.0 { return .None }
+            let i = n.to_i64()
+            if i.to_f64() == n { .Some(i.to_u64()) } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+@overflow(wrap)
+priv fn lua_val_hash(k: LuaVal) -> u64 {
+    match k {
+        .Nil => 0x9e3779b97f4a7c15u64,
+        .Bool(false) => 0x100000001b3u64,
+        .Bool(true) => 0x20000000367u64,
+        .Num(n) => {
+            let norm = if n == 0.0 { 0.0 } else { n }
+            let bits = std.f64.to_bits(norm)
+            (bits ^ (bits >> 30)) * 0xbf58476d1ce4e5b9u64
+        },
+        .Str(id) => (id.to_u64() + 0x517cc1b727220a95u64) * 0x9e3779b97f4a7c15u64,
+        .Table(id) => (id.to_u64() + 0x2545f4914f6cdd1du64) * 0xbf58476d1ce4e5b9u64,
+        .Closure(id) => (id.to_u64() + 0x94d049bb133111ebu64) * 0x9e3779b97f4a7c15u64,
+        .Native(id) => (id.to_u64() + 0xd1b54a32d192ed03u64) * 0xbf58476d1ce4e5b9u64,
+        .GmatchIter(id) => (id.to_u64() + 0x3c6ef372fe94f82bu64) * 0x9e3779b97f4a7c15u64,
+        .NullMarker => 0x7f4a7c159e3779b9u64,
+    }
+}
+
+priv fn lua_tbl_idx_add(mut idx_map: Map<u64, Vec<u32>>, k: LuaVal, pos: u32) {
+    let h = lua_val_hash(k)
+    let bi_opt: Option<u64> = try { .Some(idx_map.index_of(h)?) } catch { std.NotFound {} => .None }
+    match bi_opt {
+        .Some(bi) => {
+            let vals = idx_map.values_view_mut()
+            vals[bi].push(pos)
+        },
+        .None => {
+            idx_map.insert(h, [pos])
+        },
+    }
+}
+
+priv fn lua_tbl_idx_remove(mut idx_map: Map<u64, Vec<u32>>, k: LuaVal, pos: u32) {
+    let h = lua_val_hash(k)
+    let bi_opt: Option<u64> = try { .Some(idx_map.index_of(h)?) } catch { std.NotFound {} => .None }
+    let .Some(bi) = bi_opt else { return }
+    let empty = false
+    {
+        let vals = idx_map.values_view_mut()
+        let keep: u64 = 0
+        for i in 0..vals[bi].len() {
+            if vals[bi][i] != pos {
+                if keep != i { vals[bi][keep] = vals[bi][i] }
+                keep += 1
+            }
+        }
+        vals[bi].truncate(keep)
+        empty = vals[bi].is_empty()
+    }
+    if empty {
+        let _ = idx_map.remove(h)
+    }
+}
+
+priv fn lua_tbl_idx_replace(mut idx_map: Map<u64, Vec<u32>>, k: LuaVal, old_pos: u32, new_pos: u32) {
+    let h = lua_val_hash(k)
+    let bi_opt: Option<u64> = try { .Some(idx_map.index_of(h)?) } catch { std.NotFound {} => .None }
+    let .Some(bi) = bi_opt else { return }
+    let vals = idx_map.values_view_mut()
+    for i in 0..vals[bi].len() {
+        if vals[bi][i] == old_pos {
+            vals[bi][i] = new_pos
+            return
+        }
+    }
+}
+
+priv fn lua_tbl_find_hash(vm: LuaVm, t: LuaTable, key: LuaVal) -> i64 {
+    if t.hash_indexed {
+        let h = lua_val_hash(key)
+        let bi_opt: Option<u64> = try { .Some(t.hash_idx.index_of(h)?) } catch { std.NotFound {} => .None }
+        let .Some(bi) = bi_opt else { return -1 }
+        for pos in t.hash_idx.values_view()[bi] {
+            let pu = pos.to_u64()
+            if pu < t.hash.len() && lua_val_eq(vm, t.hash[pu].key, key) {
+                return pu.to_i64()
+            }
+        }
+        return -1
+    }
+    for hi in 0..t.hash.len() {
+        if lua_val_eq(vm, t.hash[hi].key, key) { return hi.to_i64() }
+    }
+    -1
+}
+
+priv fn lua_tbl_hash_swap_remove(mut t: LuaTable, hi: u64) {
+    let last = t.hash.len() - 1
+    let rem_key = t.hash[hi].key
+    if t.hash_indexed {
+        lua_tbl_idx_remove(mut t.hash_idx, rem_key, hi.to_u32())
+    }
+    if hi != last {
+        let moved_key = t.hash[last].key
+        t.hash.swap(hi, last)
+        if t.hash_indexed {
+            lua_tbl_idx_replace(mut t.hash_idx, moved_key, last.to_u32(), hi.to_u32())
+        }
+    }
+    t.hash.truncate(last)
+}
+
+priv fn lua_table_get(vm: LuaVm, tid: u32, key: LuaVal) -> LuaVal {
+    if tid.to_u64() >= vm.tables.len() || key is .Nil { return .Nil }
+    let t = vm.tables[tid.to_u64()]
+    if lua_array_idx(key) is .Some(ai) {
+        if ai >= 1 && ai <= t.arr.len() {
+            return t.arr[ai - 1]
+        }
+    }
+    let hi = lua_tbl_find_hash(vm, t, key)
+    if hi >= 0 { t.hash[hi.to_u64()].val } else { .Nil }
+}
+
+priv fn lua_table_set(mut vm: LuaVm, tid: u32, key: LuaVal, val: LuaVal) fails { LuaError } {
+    if key is .Nil { fail LuaError { message: "table index is nil" } }
+    if key is .Num(n) && std.f64.is_nan(n) { fail LuaError { message: "table index is NaN" } }
+    let tu = tid.to_u64()
+    if lua_array_idx(key) is .Some(ai) {
+        if ai >= 1 && ai <= vm.tables[tu].arr.len() {
+            vm.tables[tu].arr[ai - 1] = val
+            return
+        }
+        if ai == vm.tables[tu].arr.len() + 1 && !(val is .Nil) {
+            vm.tables[tu].arr.push(val)
+            // Absorb contiguous hash keys.
+            while true {
+                let next_k = LuaVal.Num((vm.tables[tu].arr.len() + 1).to_f64())
+                let hit = lua_tbl_find_hash(vm, vm.tables[tu], next_k)
+                if hit < 0 { break }
+                let hu = hit.to_u64()
+                let absorbed = vm.tables[tu].hash[hu].val
+                lua_tbl_hash_swap_remove(mut vm.tables[tu], hu)
+                if absorbed is .Nil { break }
+                vm.tables[tu].arr.push(absorbed)
+            }
+            return
+        }
+    }
+    let hi = lua_tbl_find_hash(vm, vm.tables[tu], key)
+    if hi >= 0 {
+        let hu = hi.to_u64()
+        if val is .Nil {
+            lua_tbl_hash_swap_remove(mut vm.tables[tu], hu)
+        } else {
+            vm.tables[tu].hash[hu].val = val
+        }
+        return
+    }
+    if !(val is .Nil) {
+        let new_pos = vm.tables[tu].hash.len().to_u32()
+        vm.tables[tu].hash.push(LuaKV { key, val })
+        if vm.tables[tu].hash_indexed {
+            lua_tbl_idx_add(mut vm.tables[tu].hash_idx, key, new_pos)
+        } else if vm.tables[tu].hash.len() > 16 {
+            vm.tables[tu].hash_indexed = true
+            for i in 0..vm.tables[tu].hash.len() {
+                let ek = vm.tables[tu].hash[i].key
+                lua_tbl_idx_add(mut vm.tables[tu].hash_idx, ek, i.to_u32())
+            }
+        }
+    }
+}
+
+priv fn lua_table_len(vm: LuaVm, tid: u32) -> u64 {
+    let arr = vm.tables[tid.to_u64()].arr
+    let n = arr.len()
+    while n > 0 && arr[n - 1] is .Nil {
+        n -= 1
+    }
+    n
+}
+
+priv fn lua_table_next(vm: LuaVm, tid: u32, key: LuaVal) -> Option<(LuaVal, LuaVal)> {
+    let t = vm.tables[tid.to_u64()]
+    let start_arr: u64 = 0
+    let in_hash = false
+    let start_hash: u64 = 0
+    if !(key is .Nil) {
+        if lua_array_idx(key) is .Some(ai) && ai >= 1 && ai <= t.arr.len() {
+            start_arr = ai
+        } else {
+            in_hash = true
+            let found = lua_tbl_find_hash(vm, t, key)
+            if found < 0 { return .None }
+            start_hash = found.to_u64() + 1
+        }
+    }
+    if !in_hash {
+        for i in start_arr..t.arr.len() {
+            if !(t.arr[i] is .Nil) {
+                return .Some((LuaVal.Num((i + 1).to_f64()), t.arr[i]))
+            }
+        }
+    }
+    for hi in start_hash..t.hash.len() {
+        if !(t.hash[hi].val is .Nil) {
+            return .Some((t.hash[hi].key, t.hash[hi].val))
+        }
+    }
+    .None
+}
+
+priv fn lua_num_to_str(n: f64) -> str {
+    if std.f64.is_nan(n) { return "nan" }
+    if !std.f64.is_finite(n) { return if n < 0.0 { "-inf" } else { "inf" } }
+    if n == 0.0 { return "0" }
+    if n >= -9007199254740992.0 && n <= 9007199254740992.0 {
+        let i = n.to_i64()
+        if i.to_f64() == n { return "$i" }
+    }
+    format_zscore(n)
+}
+
+priv fn lua_to_number(vm: LuaVm, v: LuaVal) -> Option<f64> {
+    match v {
+        .Num(n) => .Some(n),
+        .Str(sid) => {
+            let s = vm.strings[sid.to_u64()]
+            let a: u64 = 0
+            let b = s.len()
+            while a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\n' || s[a] == '\r') { a += 1 }
+            while b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\n' || s[b - 1] == '\r') { b -= 1 }
+            if a == b { return .None }
+            let trimmed = s[a..b]
+            if trimmed.len() >= 2 && trimmed[0] == '0' && (trimmed[1] == 'x' || trimmed[1] == 'X') {
+                return lua_parse_hex(trimmed[2..trimmed.len()])
+            }
+            try { .Some(parse_redis_f64(trimmed)?) } catch { InvalidFloat {} => .None }
+        },
+        _ => .None,
+    }
+}
+
+priv fn lua_parse_hex(s: [u8]) -> Option<f64> {
+    if s.is_empty() { return .None }
+    let acc: u64 = 0u64
+    for ch in s {
+        let d: u64 = if ch >= '0' && ch <= '9' { (ch - '0').to_u64() }
+            else if ch >= 'a' && ch <= 'f' { (ch - 'a').to_u64() + 10 }
+            else if ch >= 'A' && ch <= 'F' { (ch - 'A').to_u64() + 10 }
+            else { return .None }
+        acc = (acc << 4) | d
+    }
+    .Some(acc.to_f64())
+}
+
+priv fn lua_to_string_bytes(vm: LuaVm, v: LuaVal) -> Vec<u8> {
+    match v {
+        .Nil | .NullMarker => { let b: [u8] = "nil"; b.to_vec() },
+        .Bool(true) => { let b: [u8] = "true"; b.to_vec() },
+        .Bool(false) => { let b: [u8] = "false"; b.to_vec() },
+        .Num(n) => { let s = lua_num_to_str(n); let b: [u8] = s; b.to_vec() },
+        .Str(sid) => vm.strings[sid.to_u64()].clone(),
+        .Table(tid) => { let s = "table:$tid"; let b: [u8] = s; b.to_vec() },
+        .Closure(cid) => { let s = "function:$cid"; let b: [u8] = s; b.to_vec() },
+        .Native(nid) => { let s = "function:n$nid"; let b: [u8] = s; b.to_vec() },
+        .GmatchIter(gid) => { let s = "function:g$gid"; let b: [u8] = s; b.to_vec() },
+    }
+}
+
+priv fn lua_type_name(v: LuaVal) -> str {
+    match v {
+        .Nil | .NullMarker => "nil",
+        .Bool(_) => "boolean",
+        .Num(_) => "number",
+        .Str(_) => "string",
+        .Table(_) => "table",
+        .Closure(_) | .Native(_) | .GmatchIter(_) => "function",
+    }
+}
+
+
+fn lua_vm_new(sip_key: std.crypto.SipKey) -> LuaVm fails { LuaError } {
+    let vm = LuaVm { sip_key }
+    vm.globals_tid = lua_new_table(mut vm)?
+    let g_val = LuaVal.Table(vm.globals_tid)
+    let g_key = lua_str_val(mut vm, "_G")?
+    lua_table_set(mut vm, vm.globals_tid, g_key, g_val)?
+    lua_register_stdlib(mut vm)?
+    vm
+}
+
+priv fn lua_push(mut vm: LuaVm, v: LuaVal) fails { LuaError } {
+    if vm.stack.len() >= LUA_MAX_STACK {
+        fail LuaError { message: "stack overflow" }
+    }
+    vm.stack.push(v)
+}
+
+priv fn lua_pop(mut vm: LuaVm) -> LuaVal fails { LuaError } {
+    if vm.stack.is_empty() { fail LuaError { message: "stack underflow" } }
+    let last = vm.stack.len() - 1
+    let v = vm.stack[last]
+    vm.stack.truncate(last)
+    v
+}
+
+priv fn lua_make_closure(mut vm: LuaVm, proto_id: u32) -> u32 {
+    let uvs: Vec<u32> = []
+    let descs = vm.protos[proto_id.to_u64()].upval_descs.clone()
+    for d in descs {
+        if d.is_local {
+            let fi = vm.frames.len() - 1
+            let sidx = d.idx.to_u64()
+            let existing = vm.frames[fi].slot_uv[sidx]
+            if existing >= 0 {
+                uvs.push(existing.to_u32())
+            } else {
+                let uid = vm.upvals.len().to_u32()
+                let cur_v = vm.frames[fi].locals[sidx]
+                vm.upvals.push(LuaUpval { val: cur_v })
+                vm.frames[fi].slot_uv[sidx] = uid.to_i32()
+                uvs.push(uid)
+            }
+        } else {
+            let fi = vm.frames.len() - 1
+            let cid = vm.frames[fi].closure_id.to_u64()
+            uvs.push(vm.closures[cid].upvals[d.idx.to_u64()])
+        }
+    }
+    let cid = vm.closures.len().to_u32()
+    vm.closures.push(LuaClosure { proto_id, upvals: move uvs })
+    cid
+}

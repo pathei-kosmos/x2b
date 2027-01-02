@@ -1,0 +1,420 @@
+namespace x2b
+
+// Outgoing MIGRATE command with bounded socket pooling (64 sockets, 10 s idle TTL).
+// Command validation runs in execute() without Net access, socket I/O executes in migrate_tick.
+
+priv const MIGRATE_POOL_MAX: u64 = 64
+priv const MIGRATE_IDLE_MS: i64 = 10000
+
+struct MigratePoolEntry {
+    host: str,
+    port: u16,
+    db: u8,
+    raw_fd: i32,
+    last_used_ms: i64,
+}
+
+struct PendingMigrate {
+    client_id: u64,
+    source_seq: u64 = 0,
+    db: u8,
+    host: str,
+    port: u16,
+    dst_db: u8,
+    timeout_ms: i64,
+    copy_mode: bool,
+    replace_mode: bool,
+    auth_user: str,
+    auth_pass: str,
+    keys: Vec<Vec<u8>>,
+    payloads: Vec<Vec<u8>>,
+    ttls: Vec<i64>,
+}
+
+struct MigrateState {
+    pool: Vec<MigratePoolEntry> = [],
+    pending: Vec<PendingMigrate> = [],
+}
+
+priv fn migrate_pool_evict(mut st: MigrateState, now_ms: i64) needs { std.os.Libc, std.sys.Net } {
+    let keep: u64 = 0
+    for i in 0..st.pool.len() {
+        let expired = now_ms - st.pool[i].last_used_ms >= MIGRATE_IDLE_MS
+        if expired {
+            if st.pool[i].raw_fd >= 0 {
+                std.sys.Net.close_quiet(std.os.from_raw(st.pool[i].raw_fd))
+            }
+        } else {
+            if keep != i {
+                let moved = std.mem.replace(mut st.pool[i], MigratePoolEntry { host: "", port: 0u16, db: 0u8, raw_fd: -1, last_used_ms: 0 })
+                st.pool[keep] = move moved
+            }
+            keep += 1
+        }
+    }
+    st.pool.truncate(keep)
+    while st.pool.len() > MIGRATE_POOL_MAX {
+        let oldest: u64 = 0
+        for i in 1..st.pool.len() {
+            if st.pool[i].last_used_ms < st.pool[oldest].last_used_ms { oldest = i }
+        }
+        if st.pool[oldest].raw_fd >= 0 {
+            std.sys.Net.close_quiet(std.os.from_raw(st.pool[oldest].raw_fd))
+        }
+        let last = st.pool.len() - 1
+        if oldest != last {
+            let moved = std.mem.replace(mut st.pool[last], MigratePoolEntry { host: "", port: 0u16, db: 0u8, raw_fd: -1, last_used_ms: 0 })
+            st.pool[oldest] = move moved
+        }
+        st.pool.truncate(last)
+    }
+}
+
+priv fn migrate_pool_take(mut st: MigrateState, host: str, port: u16, db: u8) -> i32 {
+    for i in 0..st.pool.len() {
+        if st.pool[i].host == host && st.pool[i].port == port && st.pool[i].db == db {
+            let fd_raw = st.pool[i].raw_fd
+            let last = st.pool.len() - 1
+            if i != last {
+                let moved = std.mem.replace(mut st.pool[last], MigratePoolEntry { host: "", port: 0u16, db: 0u8, raw_fd: -1, last_used_ms: 0 })
+                st.pool[i] = move moved
+            }
+            st.pool.truncate(last)
+            return fd_raw
+        }
+    }
+    -1
+}
+
+priv fn str_bytes_vec(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    b.to_vec()
+}
+
+priv fn migrate_pool_put(mut st: MigrateState, host: str, port: u16, db: u8, raw_fd: i32, now_ms: i64) needs { std.os.Libc, std.sys.Net } {
+    st.pool.push(MigratePoolEntry { host: host.clone(), port, db, raw_fd, last_used_ms: now_ms })
+    migrate_pool_evict(mut st, now_ms)
+}
+
+@cold
+priv fn exec_migrate_cmd(
+    mut store: Store,
+    mut session: Session,
+    mut ctrl: ServerControl,
+    bytes: [u8],
+    spans: [Span],
+    now_ms: i64,
+    wall_offset_ms: i64,
+    mut out: std.bytes.Bytes,
+) fails { SyntaxError, InvalidInteger } {
+    let count = spans.len()
+    if count < 6 { return wrong_arity(mut out, "migrate") }
+    let host_s = try { std.bytes.to_str(arg(bytes, spans, 1))?.clone() } catch { std.Malformed { .. } => { out.push_str("-ERR Invalid host\r\n"); return } }
+    let port_i = integer(arg(bytes, spans, 2))?
+    if port_i <= 0 || port_i > 65535 {
+        out.push_str("-ERR Invalid port number\r\n")
+        return
+    }
+    let key_arg = arg(bytes, spans, 3)
+    let dst_db_i = integer(arg(bytes, spans, 4))?
+    if dst_db_i < 0 || dst_db_i > 15 {
+        out.push_str("-ERR DB index is out of range\r\n")
+        return
+    }
+    let tmo_i = integer(arg(bytes, spans, 5))?
+    if tmo_i < 0 {
+        out.push_str("-ERR timeout must be >= 0\r\n")
+        return
+    }
+    let copy_mode = false
+    let replace_mode = false
+    let auth_user = ""
+    let auth_pass = ""
+    let keys: Vec<Vec<u8>> = []
+    if !key_arg.is_empty() { keys.push(key_arg.to_vec()) }
+    let p: u64 = 6
+    while p < count {
+        let opt = arg(bytes, spans, p)
+        if eq_letters(opt, "copy") { copy_mode = true; p += 1 }
+        else if eq_letters(opt, "replace") { replace_mode = true; p += 1 }
+        else if eq_letters(opt, "auth") {
+            if p + 1 >= count { fail SyntaxError {} }
+            auth_pass = try { std.bytes.to_str(arg(bytes, spans, p + 1))?.clone() } catch { std.Malformed { .. } => fail SyntaxError {} }
+            p += 2
+        } else if eq_letters(opt, "auth2") {
+            if p + 2 >= count { fail SyntaxError {} }
+            auth_user = try { std.bytes.to_str(arg(bytes, spans, p + 1))?.clone() } catch { std.Malformed { .. } => fail SyntaxError {} }
+            auth_pass = try { std.bytes.to_str(arg(bytes, spans, p + 2))?.clone() } catch { std.Malformed { .. } => fail SyntaxError {} }
+            p += 3
+        } else if eq_letters(opt, "keys") {
+            p += 1
+            while p < count {
+                keys.push(arg(bytes, spans, p).to_vec())
+                p += 1
+            }
+            break
+        } else { fail SyntaxError {} }
+    }
+    if keys.is_empty() {
+        out.push_str("+NOKEY\r\n")
+        return
+    }
+    if ctrl.rdb_crc_table.is_empty() { ctrl.rdb_crc_table = rdb_crc64_table() }
+    let wall_now_ms = now_ms + wall_offset_ms
+    let live_keys: Vec<Vec<u8>> = []
+    let payloads: Vec<Vec<u8>> = []
+    let ttls: Vec<i64> = []
+    let payload_bytes: u64 = 0
+    for k in keys {
+        if lookup(mut store, k, now_ms) is .Some(idx) {
+            let exp_mono = entry_expiry(store, idx)
+            let pttl: i64 = if exp_mono == NO_EXPIRY { 0 } else if exp_mono <= now_ms { continue } else { exp_mono - now_ms }
+            let .Some(dump) = rdb_dump_key_with_limit(store, idx, now_ms, wall_now_ms, ctrl.rdb_crc_table, MAX_BULK_CAP) else {
+                out.push_str("-ERR payload exceeds limit\r\n"); return
+            }
+            payload_bytes += dump.len()
+            if payload_bytes > MAX_BULK_CAP {
+                out.push_str("-ERR migration batch exceeds limit\r\n")
+                return
+            }
+            live_keys.push(k.clone())
+            payloads.push(move dump)
+            ttls.push(if pttl == 0 { 0 } else { wall_now_ms + pttl })
+        }
+    }
+    if live_keys.is_empty() {
+        out.push_str("+NOKEY\r\n")
+        return
+    }
+    ctrl.migrate.pending.push(PendingMigrate {
+        client_id: session.id,
+        source_seq: store.write_seq,
+        db: session.db,
+        host: if host_s == "localhost" { "127.0.0.1" } else { host_s },
+        port: port_i.to_u16(),
+        dst_db: dst_db_i.to_u8(),
+        timeout_ms: tmo_i,
+        copy_mode,
+        replace_mode,
+        auth_user,
+        auth_pass,
+        keys: move live_keys,
+        payloads: move payloads,
+        ttls: move ttls,
+    })
+    session.blocked = true
+    session_refresh_plain(mut session)
+}
+
+priv fn migrate_apply_success(mut store: Store, mut extra_dbs: Vec<Store>, mut aof: Aof, pm: PendingMigrate) {
+    if pm.copy_mode { return }
+    let prev_db = aof.current_db
+    aof_select(mut aof, pm.db)
+    for k in pm.keys {
+        let removed = if pm.db == 0u8 {
+            remove_key(mut store, k)
+        } else {
+            let slot = (pm.db - 1u8).to_u64()
+            if slot < extra_dbs.len() { remove_key(mut extra_dbs[slot], k) } else { false }
+        }
+        if removed { aof_del(mut aof, k) }
+    }
+    aof_select(mut aof, prev_db)
+}
+
+priv fn migrate_state_close(mut st: MigrateState) needs { std.os.Libc, std.sys.Net } {
+    for e in st.pool {
+        if e.raw_fd >= 0 {
+            std.sys.Net.close_quiet(std.os.from_raw(e.raw_fd))
+        }
+    }
+    st.pool.clear()
+    st.pending.clear()
+}
+
+priv fn migrate_timeout_spec(timeout_ms: i64) -> Option<std.os.Timespec> {
+    if timeout_ms <= 0 { return .None }
+    let clamped = if timeout_ms > 3600000 { 3600000 } else { timeout_ms }
+    .Some(std.os.Timespec { sec: clamped / 1000, nsec: (clamped % 1000) * 1000000 })
+}
+
+priv fn migrate_extract_error(rx: [u8]) -> str {
+    if rx.is_empty() { return "target closed connection without reply" }
+    let start: u64 = if rx[0] == '-' { 1 } else { 0 }
+    let end = for i in start..rx.len() {
+        if rx[i] == '\r' || rx[i] == '\n' { break i }
+    } else { rx.len() }
+    let limit = if end - start > 160 { start + 160 } else { end }
+    try { std.bytes.to_str(rx[start..limit])?.clone() } catch { std.Malformed { .. } => "target rejected command" }
+}
+
+@cold
+priv fn migrate_send_and_expect_ok(fd: std.os.Fd, req: [u8]) -> Result<(), str> needs { std.sys.Net } {
+    try {
+        std.sys.Net.send(fd, req)?
+        let rx = std.bytes.Bytes.new()
+        while rx.len() < 4096 {
+            if std.sys.Net.recv_upto(fd, mut rx, 4096 - rx.len())? == 0 { break }
+            if rx.len() >= 2 && std.bytes.eq(rx.view_range(rx.len() - 2, rx.len()), "\r\n") { break }
+        }
+        if std.bytes.eq(rx, "+OK\r\n") {
+            .Ok(())
+        } else {
+            .Err(migrate_extract_error(rx))
+        }
+    } catch {
+        err => .Err(err.kind.message()),
+    }
+}
+
+@cold
+priv fn migrate_tick(
+    mut ctrl: ServerControl,
+    mut store: Store,
+    mut aof: Aof,
+    now_ms: i64,
+) needs { std.os.Libc, std.sys.Net } {
+    if !ctrl.migrate.pool.is_empty() {
+        migrate_pool_evict(mut ctrl.migrate, now_ms)
+    }
+    if ctrl.migrate.pending.is_empty() { return }
+    let batch = std.mem.replace(mut ctrl.migrate.pending, [])
+    let req = std.bytes.Bytes.new()
+    for pm in batch {
+        // No other commands run during the transfer. Reject stale queued batches before sending.
+        let seq = if pm.db == 0u8 { store.write_seq } else { ctrl.extra_dbs[(pm.db - 1u8).to_u64()].write_seq }
+        if !pm.copy_mode && seq != pm.source_seq {
+            ctrl.blocked.wake_replies.push(RawPush { target: pm.client_id, payload: str_bytes_vec("-TRYAGAIN source database changed\r\n") })
+            ctrl.blocked.unblocked_ids.push(pm.client_id)
+            continue
+        }
+        let raw_fd = migrate_pool_take(mut ctrl.migrate, pm.host, pm.port, pm.dst_db)
+        let pooled = raw_fd >= 0
+        if !pooled {
+            let addr_res: Result<std.sys.SocketAddr, std.Malformed> = try { .Ok(std.sys.SocketAddr.parse("${pm.host}:${pm.port}")?) } catch { e => .Err(e) }
+            let .Ok(addr) = addr_res else {
+                ctrl.blocked.wake_replies.push(RawPush { target: pm.client_id, payload: str_bytes_vec("-IOERR invalid target address\r\n") })
+                ctrl.blocked.unblocked_ids.push(pm.client_id)
+                continue
+            }
+            let tmo = migrate_timeout_spec(pm.timeout_ms)
+            let conn_res: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.connect(addr, tmo)?) } catch { e => .Err(e) }
+            match move conn_res {
+                .Ok(f) => { raw_fd = std.os.into_raw(move f) },
+                .Err(err) => {
+                    ctrl.blocked.wake_replies.push(RawPush { target: pm.client_id, payload: str_bytes_vec("-IOERR ${err.kind.message()}\r\n") })
+                    ctrl.blocked.unblocked_ids.push(pm.client_id)
+                    continue
+                },
+            }
+        }
+        let fd = std.os.from_raw(raw_fd)
+        let err_msg: Option<str> = .None
+        if !pooled && !pm.auth_pass.is_empty() {
+            req.clear()
+            if !pm.auth_user.is_empty() {
+                let ub: [u8] = pm.auth_user
+                let pb: [u8] = pm.auth_pass
+                req.push_str("*3\r\n$4\r\nAUTH\r\n$$${ub.len()}\r\n")
+                req.push_bytes(ub)
+                req.push_str("\r\n$$${pb.len()}\r\n")
+                req.push_bytes(pb)
+                req.push_str("\r\n")
+            } else {
+                let pb: [u8] = pm.auth_pass
+                req.push_str("*2\r\n$4\r\nAUTH\r\n$$${pb.len()}\r\n")
+                req.push_bytes(pb)
+                req.push_str("\r\n")
+            }
+            if migrate_send_and_expect_ok(fd, req) is .Err(m) { err_msg = .Some(m) }
+        }
+        if err_msg is .None && !pooled && pm.dst_db != 0u8 {
+            req.clear()
+            let ds = "${pm.dst_db}"
+            req.push_str("*2\r\n$6\r\nSELECT\r\n$$${ds.len()}\r\n$ds\r\n")
+            if migrate_send_and_expect_ok(fd, req) is .Err(m) { err_msg = .Some(m) }
+        }
+        if err_msg is .None {
+            for ki in 0..pm.keys.len() {
+                req.clear()
+                let nargs: u64 = if pm.replace_mode { 6 } else { 5 }
+                let use_ra = ctrl.cluster.enabled && {
+                    let sl = cluster_key_slot(pm.keys[ki]).to_u64()
+                    ctrl.cluster.migrating[sl] != CLUSTER_NO_NODE || ctrl.cluster.importing[sl] != CLUSTER_NO_NODE
+                }
+                if use_ra {
+                    req.push_str("*$nargs\r\n$14\r\nRESTORE-ASKING\r\n")
+                } else {
+                    req.push_str("*$nargs\r\n$7\r\nRESTORE\r\n")
+                }
+                bulk(mut req, pm.keys[ki])
+                bulk(mut req, "${pm.ttls[ki]}")
+                bulk(mut req, pm.payloads[ki])
+                bulk(mut req, "ABSTTL")
+                if pm.replace_mode { req.push_str("$7\r\nREPLACE\r\n") }
+                if migrate_send_and_expect_ok(fd, req) is .Err(m) { err_msg = .Some(m); break }
+            }
+        }
+        match err_msg {
+            .Some(m) => {
+                std.sys.Net.close_quiet(move fd)
+                ctrl.blocked.wake_replies.push(RawPush { target: pm.client_id, payload: str_bytes_vec("-IOERR $m\r\n") })
+                ctrl.blocked.unblocked_ids.push(pm.client_id)
+            },
+            .None => {
+                migrate_pool_put(mut ctrl.migrate, pm.host, pm.port, pm.dst_db, std.os.into_raw(move fd), now_ms)
+                migrate_apply_success(mut store, mut ctrl.extra_dbs, mut aof, pm)
+                ctrl.blocked.wake_replies.push(RawPush { target: pm.client_id, payload: str_bytes_vec("+OK\r\n") })
+                ctrl.blocked.unblocked_ids.push(pm.client_id)
+            },
+        }
+    }
+}
+
+test "MIGRATE validation, NOKEY, COPY/REPLACE/AUTH2 queueing, and delete-only-after-OK" {
+    provide { std.sys.MemFs() } {
+        let store = Store {}
+        let ctrl = ServerControl {}
+        let pubsub = PubSub {}
+        let aof = aof_disabled()
+        defer aof_close(move aof)
+        let s = Session { id: 1 }
+        let out = std.bytes.Bytes.new()
+        let b = std.bytes.Bytes.new()
+        let sp: Vec<Span> = []
+
+        // Bad port rejected.
+        b.clear(); sp.clear(); out.clear()
+        for p in ["MIGRATE", "127.0.0.1", "70000", "mk", "0", "1000"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 1000, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()?.starts_with("-ERR")
+
+        // Missing key returns +NOKEY.
+        b.clear(); sp.clear(); out.clear()
+        for p in ["MIGRATE", "127.0.0.1", "6399", "missing", "0", "1000"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 1000, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == "+NOKEY\r\n"
+
+        // Existing key with COPY, REPLACE, AUTH2 queues pending migrate without deleting source.
+        set(mut store, "mk", "mv", NO_EXPIRY, 10)
+        b.clear(); sp.clear(); out.clear()
+        for p in ["MIGRATE", "127.0.0.1", "6399", "mk", "2", "5000", "COPY", "REPLACE", "AUTH2", "u", "pw"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 1000, ServerStats {}, mut ctrl, mut out)
+        assert s.blocked && ctrl.migrate.pending.len() == 1
+        assert lookup(mut store, "mk", 10) is .Some(_)
+        assert ctrl.migrate.pending[0].copy_mode && ctrl.migrate.pending[0].replace_mode && ctrl.migrate.pending[0].auth_user == "u"
+
+        // migrate_apply_success preserves key on COPY and deletes when not COPY.
+        let pm_copy = std.mem.replace(mut ctrl.migrate.pending[0], PendingMigrate { client_id: 1, db: 0u8, host: "", port: 0u16, dst_db: 0u8, timeout_ms: 0, copy_mode: false, replace_mode: false, auth_user: "", auth_pass: "", keys: [str_bytes_vec("mk")], payloads: [], ttls: [] })
+        migrate_apply_success(mut store, mut ctrl.extra_dbs, mut aof, pm_copy)
+        assert lookup(mut store, "mk", 10) is .Some(_)
+        let pm_move = std.mem.replace(mut ctrl.migrate.pending[0], PendingMigrate { client_id: 1, db: 0u8, host: "", port: 0u16, dst_db: 0u8, timeout_ms: 0, copy_mode: true, replace_mode: false, auth_user: "", auth_pass: "", keys: [], payloads: [], ttls: [] })
+        migrate_apply_success(mut store, mut ctrl.extra_dbs, mut aof, pm_move)
+        assert lookup(mut store, "mk", 10) is .None
+
+        // Timeout spec and target error forwarding.
+        assert migrate_timeout_spec(0) is .None
+        assert migrate_timeout_spec(2500) is .Some(std.os.Timespec { sec: 2, nsec: 500000000 })
+        assert migrate_extract_error("-BUSYKEY Target key name already exists.\r\n") == "BUSYKEY Target key name already exists."
+    }
+}

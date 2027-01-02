@@ -1,0 +1,779 @@
+namespace x2b
+
+// Sorted set command handlers.
+
+@cold
+priv fn exec_zset_cmd(
+    mut store: Store,
+    session: Session,
+    mut aof: Aof,
+    cmd: Cmd,
+    bytes: [u8],
+    spans: [Span],
+    now_ms: i64,
+    limits: Limits,
+    mut out: std.bytes.Bytes,
+) fails { SyntaxError, InvalidInteger, OutOfMemory, WrongType } {
+    let count = spans.len()
+    let reply_limit = limits.reply_limit
+    let zset_max_range = reply_limit / 4 + 1
+    match cmd {
+        .Zadd => {
+            if count < 4 { return wrong_arity(mut out, "zadd") }
+            let key = arg(bytes, spans, 1)
+            let flags = ZAddFlags {}
+            let p: u64 = 2
+            while p < count {
+                let opt = arg(bytes, spans, p)
+                if eq_letters(opt, "nx") { flags.nx = true; p += 1 }
+                else if eq_letters(opt, "xx") { flags.xx = true; p += 1 }
+                else if eq_letters(opt, "gt") { flags.gt = true; p += 1 }
+                else if eq_letters(opt, "lt") { flags.lt = true; p += 1 }
+                else if eq_letters(opt, "ch") { flags.ch = true; p += 1 }
+                else { break }
+            }
+            if flags.nx && flags.xx {
+                out.push_str("-ERR XX and NX options at the same time are not compatible\r\n")
+                return
+            }
+            if ((flags.gt || flags.lt) && flags.nx) || (flags.gt && flags.lt) {
+                out.push_str("-ERR GT, LT, and/or NX options at the same time are not compatible\r\n")
+                return
+            }
+            if p >= count || (count - p) % 2 != 0 { fail SyntaxError {} }
+            let h32 = hash_key(store.sip_key, key)
+            let existing: Option<u64> = match lookup_slot_with_hash(mut store, key, now_ms, h32) { .Some(f) => .Some(f.entry), .None => .None }
+            if existing is .Some(idx) && !(entry_kind(store, idx) is .ZSet) { fail WrongType {} }
+            let scores: Vec<f64> = Vec.with_capacity((count - p) / 2)
+            let sp = p
+            while sp < count {
+                let sc = try { parse_zscore(arg(bytes, spans, sp))? } catch {
+                    InvalidFloat {} => { out.push_str("-ERR value is not a valid float\r\n"); return },
+                }
+                scores.push(sc)
+                sp += 2
+            }
+            if flags.xx && existing is .None {
+                number(mut out, 0)
+                return
+            }
+            if !flags.xx {
+                reserve_zset_members(mut store, mut aof, existing, key, bytes, spans[p..count], 2, now_ms)?
+            }
+            let is_new = existing is .None
+            let wrap_tx = !aof.in_tx && aof_enabled(aof) && (scores.len() > 1 || is_new)
+            if wrap_tx { aof_tx_begin(mut aof) }
+            defer if wrap_tx { aof_tx_commit(mut aof) }
+            let emitted_del = false
+            let reported: i64 = 0
+            let si: u64 = 0
+            while p < count {
+                let sc = scores[si]
+                let m = arg(bytes, spans, p + 1)
+                let res = zset_add_member_with_hash(mut store, key, h32, m, sc, flags, now_ms)?
+                if res.changed {
+                    if is_new && !emitted_del {
+                        aof_del(mut aof, key)
+                        emitted_del = true
+                    }
+                    aof_zadd(mut aof, key, m, sc)
+                }
+                if (flags.ch && res.changed) || (!flags.ch && res.added) { reported += 1 }
+                p += 2
+                si += 1
+            }
+            number(mut out, reported)
+        },
+        .Zrem => {
+            if count < 3 { return wrong_arity(mut out, "zrem") }
+            let key = arg(bytes, spans, 1)
+            let h32 = hash_key(store.sip_key, key)
+            let .Some(found) = lookup_slot_with_hash(mut store, key, now_ms, h32) else {
+                number(mut out, 0)
+                return
+            }
+            if !(entry_kind(store, found.entry) is .ZSet) { fail WrongType {} }
+            let wrap_tx = !aof.in_tx && aof_enabled(aof) && count > 3
+            if wrap_tx { aof_tx_begin(mut aof) }
+            defer if wrap_tx { aof_tx_commit(mut aof) }
+            let removed: i64 = 0
+            for i in 2..count {
+                let m = arg(bytes, spans, i)
+                if zset_rem_member_with_hash(mut store, key, h32, m, now_ms)? {
+                    aof_zrem(mut aof, key, m)
+                    removed += 1
+                }
+            }
+            number(mut out, removed)
+        },
+        .Zscore => {
+            if count != 3 { return wrong_arity(mut out, "zscore") }
+            let key = arg(bytes, spans, 1)
+            let h32 = hash_key(store.sip_key, key)
+            let .Some(found) = lookup_slot_with_hash(mut store, key, now_ms, h32) else {
+                store.keyspace_misses += 1
+                write_null(mut out, session.proto)
+                return
+            }
+            let e = store.entries[found.entry]
+            if !(e.meta.kind() is .ZSet) { fail WrongType {} }
+            if zset_val_score(store.zsets[e.val_word], store.sip_key, arg(bytes, spans, 2)) is .Some(sc) {
+                store.keyspace_hits += 1
+                write_resp3_double(mut out, format_zscore(sc), session.proto)
+            } else {
+                store.keyspace_misses += 1
+                write_null(mut out, session.proto)
+            }
+        },
+        .Zcard => {
+            if count != 2 { return wrong_arity(mut out, "zcard") }
+            let .Some(idx) = lookup(mut store, arg(bytes, spans, 1), now_ms) else {
+                number(mut out, 0)
+                return
+            }
+            let e = store.entries[idx]
+            if !(e.meta.kind() is .ZSet) { fail WrongType {} }
+            number(mut out, zset_val_len(store.zsets[e.val_word]).to_i64())
+        },
+        .Zcount => {
+            if count != 4 { return wrong_arity(mut out, "zcount") }
+            let .Some(lo) = parse_score_bound(arg(bytes, spans, 2)) else {
+                out.push_str("-ERR min or max is not a float\r\n")
+                return
+            }
+            let .Some(hi) = parse_score_bound(arg(bytes, spans, 3)) else {
+                out.push_str("-ERR min or max is not a float\r\n")
+                return
+            }
+            let .Some(idx) = lookup(mut store, arg(bytes, spans, 1), now_ms) else {
+                number(mut out, 0)
+                return
+            }
+            let e = store.entries[idx]
+            if !(e.meta.kind() is .ZSet) { fail WrongType {} }
+            number(mut out, zset_val_count(store.zsets[e.val_word], lo, hi).to_i64())
+        },
+        .Zrank | .Zrevrank => {
+            if count != 3 { return wrong_arity(mut out, cmd_name(cmd)) }
+            let .Some(idx) = lookup(mut store, arg(bytes, spans, 1), now_ms) else {
+                write_null(mut out, session.proto)
+                return
+            }
+            let e = store.entries[idx]
+            if !(e.meta.kind() is .ZSet) { fail WrongType {} }
+            let z = store.zsets[e.val_word]
+            if zset_val_rank(z, store.sip_key, arg(bytes, spans, 2)) is .Some(r) {
+                number(mut out, (if cmd is .Zrevrank { zset_val_len(z) - 1 - r } else { r }).to_i64())
+            } else {
+                write_null(mut out, session.proto)
+            }
+        },
+        .Zrange | .Zrevrange | .ZrangeByScore => {
+            if count < 4 { return wrong_arity(mut out, cmd_name(cmd)) }
+            let key = arg(bytes, spans, 1)
+            let byscore = cmd is .ZrangeByScore
+            let bylex = false
+            let rev = cmd is .Zrevrange
+            let withscores = false
+            let has_limit = false
+            let offset: i64 = 0
+            let limit_count: i64 = -1
+            let p: u64 = 4
+            while p < count {
+                let opt = arg(bytes, spans, p)
+                if eq_letters(opt, "byscore") { byscore = true; p += 1 }
+                else if eq_letters(opt, "bylex") { bylex = true; p += 1 }
+                else if eq_letters(opt, "rev") { rev = true; p += 1 }
+                else if eq_letters(opt, "withscores") { withscores = true; p += 1 }
+                else if eq_letters(opt, "limit") {
+                    if p + 2 >= count { fail SyntaxError {} }
+                    has_limit = true
+                    offset = integer(arg(bytes, spans, p + 1))?
+                    limit_count = integer(arg(bytes, spans, p + 2))?
+                    p += 3
+                } else { fail SyntaxError {} }
+            }
+            if (byscore && bylex) || (has_limit && !byscore && !bylex) { fail SyntaxError {} }
+            let lo_sc = ScoreBound { val: 0.0, exclusive: false }
+            let hi_sc = ScoreBound { val: 0.0, exclusive: false }
+            let lo_lx = LexBound { kind: 0u8, start: 0, end: 0 }
+            let hi_lx = LexBound { kind: 0u8, start: 0, end: 0 }
+            let start_raw: i64 = 0
+            let stop_raw: i64 = 0
+            if byscore {
+                let lo_idx: u64 = if rev && !(cmd is .ZrangeByScore) { 3 } else { 2 }
+                let hi_idx: u64 = if rev && !(cmd is .ZrangeByScore) { 2 } else { 3 }
+                let .Some(lo) = parse_score_bound(arg(bytes, spans, lo_idx)) else {
+                    out.push_str("-ERR min or max is not a float\r\n")
+                    return
+                }
+                let .Some(hi) = parse_score_bound(arg(bytes, spans, hi_idx)) else {
+                    out.push_str("-ERR min or max is not a float\r\n")
+                    return
+                }
+                lo_sc = lo
+                hi_sc = hi
+            } else if bylex {
+                let lo_sp = if rev { spans[3] } else { spans[2] }
+                let hi_sp = if rev { spans[2] } else { spans[3] }
+                let .Some(lo) = parse_lex_bound(bytes, lo_sp) else {
+                    out.push_str("-ERR min or max not valid string range item\r\n")
+                    return
+                }
+                let .Some(hi) = parse_lex_bound(bytes, hi_sp) else {
+                    out.push_str("-ERR min or max not valid string range item\r\n")
+                    return
+                }
+                lo_lx = lo
+                hi_lx = hi
+            } else {
+                start_raw = integer(arg(bytes, spans, 2))?
+                stop_raw = integer(arg(bytes, spans, 3))?
+            }
+            let .Some(idx) = lookup(mut store, key, now_ms) else {
+                out.push_str("*0\r\n")
+                return
+            }
+            let e = store.entries[idx]
+            if !(e.meta.kind() is .ZSet) { fail WrongType {} }
+            let z = store.zsets[e.val_word]
+            let ids: Vec<u32> = []
+            if byscore {
+                zset_val_range_by_score(z, lo_sc, hi_sc, rev, offset, limit_count, zset_max_range, mut ids)
+            } else if bylex {
+                zset_val_range_by_lex(z, bytes, lo_lx, hi_lx, rev, offset, limit_count, zset_max_range, mut ids)
+            } else {
+                let n = zset_val_len(z).to_i64()
+                let s = if start_raw < 0 { n + start_raw } else { start_raw }
+                let t = if stop_raw < 0 { n + stop_raw } else { stop_raw }
+                if s < 0 { s = 0 }
+                if t >= n { t = n - 1 }
+                if s <= t && s < n {
+                    zset_val_range_by_rank(z, s.to_u64(), (t - s + 1).to_u64(), rev, zset_max_range, mut ids)
+                }
+            }
+            if ids.len() >= zset_max_range {
+                out.push_str("-ERR reply exceeds limit\r\n")
+                return
+            }
+            let out_start = out.len()
+            if withscores && session.proto is .Resp3 {
+                out.push_str("*${ids.len()}\r\n")
+                for mid in ids {
+                    let m = z.members[mid.to_u64()]
+                    out.push_str("*2\r\n")
+                    bulk(mut out, zmember_bytes(z, mid.to_u64()))
+                    write_resp3_double(mut out, format_zscore(m.score), session.proto)
+                    if check_reply_limit(mut out, out_start, reply_limit) { return }
+                }
+            } else {
+                out.push_str("*${if withscores { ids.len() * 2 } else { ids.len() }}\r\n")
+                for mid in ids {
+                    let m = z.members[mid.to_u64()]
+                    bulk(mut out, zmember_bytes(z, mid.to_u64()))
+                    if withscores { write_resp3_double(mut out, format_zscore(m.score), session.proto) }
+                    if check_reply_limit(mut out, out_start, reply_limit) { return }
+                }
+            }
+        },
+        .ZincrBy => {
+            if count != 4 { return wrong_arity(mut out, "zincrby") }
+            let key = arg(bytes, spans, 1)
+            let inc = try { parse_zscore(arg(bytes, spans, 2))? } catch {
+                InvalidFloat {} => { out.push_str("-ERR value is not a valid float\r\n"); return },
+            }
+            let member = arg(bytes, spans, 3)
+            let h32 = hash_key(store.sip_key, key)
+            let existing: Option<u64> = match lookup_slot_with_hash(mut store, key, now_ms, h32) { .Some(f) => .Some(f.entry), .None => .None }
+            let cur_opt: Option<f64> = match existing {
+                .Some(idx) => {
+                    let e = store.entries[idx]
+                    if !(e.meta.kind() is .ZSet) { fail WrongType {} }
+                    zset_val_score(store.zsets[e.val_word], store.sip_key, member)
+                },
+                .None => .None,
+            }
+            let next = (cur_opt ?? 0.0) + inc
+            if std.f64.is_nan(next) {
+                out.push_str("-ERR resulting score is not a number (NaN)\r\n")
+                return
+            }
+            let is_new_member = cur_opt is .None
+            match existing {
+                .Some(idx) => {
+                    if is_new_member && !zset_val_can_fit_arena(store.zsets[store.entries[idx].val_word], member.len()) {
+                        fail OutOfMemory {}
+                    }
+                },
+                .None => {
+                    if member.len() > ARENA_MAX_BYTES { fail OutOfMemory {} }
+                },
+            }
+            if store.max_memory > 0 && is_new_member {
+                let est = zset_add_mem_delta(store, existing, key.len(), 1, member.len())
+                if est > 0 { ensure_memory(mut store, mut aof, est, now_ms, existing is .Some(_), key)? }
+            }
+            let is_new = existing is .None
+            let wrap_tx = !aof.in_tx && aof_enabled(aof) && is_new
+            if wrap_tx { aof_tx_begin(mut aof) }
+            defer if wrap_tx { aof_tx_commit(mut aof) }
+            let _ = zset_add_member(mut store, key, member, next, ZAddFlags {}, now_ms)?
+            if is_new { aof_del(mut aof, key) }
+            aof_zadd(mut aof, key, member, next)
+            write_resp3_double(mut out, format_zscore(next), session.proto)
+        },
+        .ZpopMin | .ZpopMax => {
+            if count != 2 && count != 3 { return wrong_arity(mut out, cmd_name(cmd)) }
+            let key = arg(bytes, spans, 1)
+            let pop_n: u64 = if count == 3 {
+                let .Some(v) = parse_pop_count(bytes, spans, 2, mut out)? else { return }
+                v
+            } else { 1 }
+            let pop_max = cmd is .ZpopMax
+            let .Some(idx) = lookup(mut store, key, now_ms) else {
+                out.push_str("*0\r\n")
+                return
+            }
+            let e = store.entries[idx]
+            if !(e.meta.kind() is .ZSet) { fail WrongType {} }
+            let z = store.zsets[e.val_word]
+            let n = zset_val_len(z)
+            let take = if pop_n < n { pop_n } else { n }
+            if take == 0 {
+                out.push_str("*0\r\n")
+                return
+            }
+            if take > zset_max_range {
+                out.push_str("-ERR reply exceeds limit\r\n")
+                return
+            }
+            let preview: Vec<u32> = []
+            zset_val_range_by_rank(z, 0, take, pop_max, take, mut preview)
+            let is_r3 = session.proto is .Resp3
+            let total: u64 = if is_r3 { 1 + u64_digits(take) + 2 } else { 1 + u64_digits(take * 2) + 2 }
+            for mid in preview {
+                let m = z.members[mid.to_u64()]
+                let sc_s = format_zscore(m.score)
+                let entry_len = if is_r3 {
+                    4 + bulk_resp_len(m.len.to_u64()) + 1 + sc_s.len() + 2
+                } else {
+                    bulk_resp_len(m.len.to_u64()) + bulk_resp_len(sc_s.len())
+                }
+                total += entry_len
+                if total > reply_limit {
+                    out.push_str("-ERR reply exceeds limit\r\n")
+                    return
+                }
+            }
+            let wrap_tx = !aof.in_tx && aof_enabled(aof) && take > 1
+            if wrap_tx { aof_tx_begin(mut aof) }
+            defer if wrap_tx { aof_tx_commit(mut aof) }
+            if is_r3 {
+                out.push_str("*$take\r\n")
+            } else {
+                out.push_str("*${take * 2}\r\n")
+            }
+            for _ in 0..take {
+                let .Some(cur_idx) = lookup(mut store, key, now_ms) else { break }
+                let cz = store.zsets[store.entries[cur_idx].val_word]
+                let opt_mid = if pop_max { zset_val_last_id(cz) } else { zset_val_first_id(cz) }
+                let .Some(mid_u32) = opt_mid else { break }
+                let mid = mid_u32.to_u64()
+                let mbytes = zmember_bytes(cz, mid).to_vec()
+                let sc = cz.members[mid].score
+                let _ = zset_rem_member(mut store, key, mbytes, now_ms)?
+                aof_zrem(mut aof, key, mbytes)
+                if is_r3 { out.push_str("*2\r\n") }
+                bulk(mut out, mbytes)
+                write_resp3_double(mut out, format_zscore(sc), session.proto)
+            }
+        },
+        .Zscan => {
+            if count < 3 { return wrong_arity(mut out, "zscan") }
+            let .Some(cur) = parse_cursor(bytes, spans, mut out) else { return }
+            let (has_match, pat_idx, scan_count) = parse_scan_opts(bytes, spans, 3)?
+            let pat: [u8] = if has_match { arg(bytes, spans, pat_idx) } else { "" }
+            let .Some(idx) = lookup(mut store, arg(bytes, spans, 1), now_ms) else {
+                out.push_str("*2\r\n$1\r\n0\r\n*0\r\n")
+                return
+            }
+            let e = store.entries[idx]
+            if !(e.meta.kind() is .ZSet) { fail WrongType {} }
+            let z = store.zsets[e.val_word]
+            let n = zset_val_len(z)
+            let items = std.bytes.Bytes.new()
+            let emitted: u64 = 0
+            let checked: u64 = 0
+            while cur < n && checked < scan_count {
+                let mbytes = zmember_bytes(z, cur)
+                if !has_match || glob_match(pat, mbytes) {
+                    let sc_s = format_zscore(z.members[cur].score)
+                    let elen = bulk_resp_len(mbytes.len()) + bulk_resp_len(sc_s.len())
+                    if emitted > 0 && items.len() + elen + 48 > reply_limit { break }
+                    if emitted == 0 && elen + 48 > reply_limit {
+                        out.push_str("-ERR reply exceeds limit\r\n")
+                        return
+                    }
+                    bulk(mut items, mbytes)
+                    bulk(mut items, sc_s)
+                    emitted += 2
+                }
+                cur += 1
+                checked += 1
+            }
+            write_scan_reply(if cur >= n { 0 } else { cur }, emitted, items, mut out)
+        },
+        .Zmscore => {
+            if count < 3 { return wrong_arity(mut out, "zmscore") }
+            let existing = lookup(mut store, arg(bytes, spans, 1), now_ms)
+            if existing is .Some(idx) && !(entry_kind(store, idx) is .ZSet) { fail WrongType {} }
+            let out_start = out.len()
+            out.push_str("*${count - 2}\r\n")
+            for i in 2..count {
+                match existing {
+                    .Some(idx) => {
+                        let z = store.zsets[store.entries[idx].val_word]
+                        if zset_val_score(z, store.sip_key, arg(bytes, spans, i)) is .Some(sc) {
+                            write_resp3_double(mut out, format_zscore(sc), session.proto)
+                        } else {
+                            write_null(mut out, session.proto)
+                        }
+                    },
+                    .None => write_null(mut out, session.proto),
+                }
+                if check_reply_limit(mut out, out_start, reply_limit) { return }
+            }
+        },
+        .ZrandMember => {
+            if count < 2 || count > 4 { return wrong_arity(mut out, "zrandmember") }
+            let with_count = count >= 3
+            let req: i64 = if with_count { integer(arg(bytes, spans, 2))? } else { 1 }
+            let withscores = false
+            if count == 4 {
+                if eq_letters(arg(bytes, spans, 3), "withscores") { withscores = true }
+                else { fail SyntaxError {} }
+            }
+            let .Some(idx) = lookup(mut store, arg(bytes, spans, 1), now_ms) else {
+                if with_count { out.push_str("*0\r\n") } else { write_null(mut out, session.proto) }
+                return
+            }
+            if !(entry_kind(store, idx) is .ZSet) { fail WrongType {} }
+            let z = store.zsets[store.entries[idx].val_word]
+            let n = zset_val_len(z)
+            if n == 0 || (with_count && req == 0) {
+                if with_count { out.push_str("*0\r\n") } else { write_null(mut out, session.proto) }
+                return
+            }
+            let .Some(take) = sample_size(n, req, reply_limit) else {
+                out.push_str("-ERR reply exceeds limit\r\n")
+                return
+            }
+            let chosen: Set<u64> = Set.new()
+            let out_start = out.len()
+            let pairs = withscores && session.proto is .Resp3
+            if with_count {
+                let items = if withscores && !pairs { take * 2 } else { take }
+                out.push_str("*$items\r\n")
+            }
+            for i in 0..take {
+                let pi = sample_index(mut store.evict_rng, mut chosen, n, take, req < 0, i)
+                if pairs { out.push_str("*2\r\n") }
+                bulk(mut out, zmember_bytes(z, pi))
+                if withscores { write_resp3_double(mut out, format_zscore(z.members[pi].score), session.proto) }
+                if check_reply_limit(mut out, out_start, reply_limit) { return }
+            }
+        },
+        .ZremRangeByRank | .ZremRangeByScore | .ZremRangeByLex => {
+            if count != 4 { return wrong_arity(mut out, cmd_name(cmd)) }
+            let key = arg(bytes, spans, 1)
+            let .Some(idx) = lookup(mut store, key, now_ms) else {
+                number(mut out, 0)
+                return
+            }
+            if !(entry_kind(store, idx) is .ZSet) { fail WrongType {} }
+            let z = store.zsets[store.entries[idx].val_word]
+            let ids: Vec<u32> = []
+            if cmd is .ZremRangeByRank {
+                let start_raw = integer(arg(bytes, spans, 2))?
+                let stop_raw = integer(arg(bytes, spans, 3))?
+                let n = zset_val_len(z).to_i64()
+                let s = if start_raw < 0 { n + start_raw } else { start_raw }
+                let t = if stop_raw < 0 { n + stop_raw } else { stop_raw }
+                if s < 0 { s = 0 }
+                if t >= n { t = n - 1 }
+                if s <= t && s < n {
+                    zset_val_range_by_rank(z, s.to_u64(), (t - s + 1).to_u64(), false, zset_val_len(z), mut ids)
+                }
+            } else if cmd is .ZremRangeByScore {
+                let .Some(lo) = parse_score_bound(arg(bytes, spans, 2)) else {
+                    out.push_str("-ERR min or max is not a float\r\n"); return
+                }
+                let .Some(hi) = parse_score_bound(arg(bytes, spans, 3)) else {
+                    out.push_str("-ERR min or max is not a float\r\n"); return
+                }
+                zset_val_range_by_score(z, lo, hi, false, 0, -1, zset_val_len(z), mut ids)
+            } else {
+                let .Some(lo) = parse_lex_bound(bytes, spans[2]) else {
+                    out.push_str("-ERR min or max not valid string range item\r\n"); return
+                }
+                let .Some(hi) = parse_lex_bound(bytes, spans[3]) else {
+                    out.push_str("-ERR min or max not valid string range item\r\n"); return
+                }
+                zset_val_range_by_lex(z, bytes, lo, hi, false, 0, -1, zset_val_len(z), mut ids)
+            }
+            if ids.is_empty() {
+                number(mut out, 0)
+                return
+            }
+            let members: Vec<Vec<u8>> = Vec.with_capacity(ids.len())
+            for mid in ids {
+                members.push(zmember_bytes(z, mid.to_u64()).to_vec())
+            }
+            let wrap_tx = !aof.in_tx && aof_enabled(aof) && members.len() > 1
+            if wrap_tx { aof_tx_begin(mut aof) }
+            defer if wrap_tx { aof_tx_commit(mut aof) }
+            let removed: i64 = 0
+            for m in members {
+                if zset_rem_member(mut store, key, m, now_ms)? {
+                    aof_zrem(mut aof, key, m)
+                    removed += 1
+                }
+            }
+            number(mut out, removed)
+        },
+        .ZlexCount => {
+            if count != 4 { return wrong_arity(mut out, "zlexcount") }
+            let .Some(lo) = parse_lex_bound(bytes, spans[2]) else {
+                out.push_str("-ERR min or max not valid string range item\r\n"); return
+            }
+            let .Some(hi) = parse_lex_bound(bytes, spans[3]) else {
+                out.push_str("-ERR min or max not valid string range item\r\n"); return
+            }
+            let .Some(idx) = lookup(mut store, arg(bytes, spans, 1), now_ms) else {
+                number(mut out, 0)
+                return
+            }
+            if !(entry_kind(store, idx) is .ZSet) { fail WrongType {} }
+            number(mut out, zset_val_lex_count(store.zsets[store.entries[idx].val_word], bytes, lo, hi).to_i64())
+        },
+        .ZrangeByLex | .ZrevRangeByLex => {
+            if count != 4 && count != 7 { return wrong_arity(mut out, cmd_name(cmd)) }
+            let rev = cmd is .ZrevRangeByLex
+            let lo_sp = if rev { spans[3] } else { spans[2] }
+            let hi_sp = if rev { spans[2] } else { spans[3] }
+            let .Some(lo) = parse_lex_bound(bytes, lo_sp) else {
+                out.push_str("-ERR min or max not valid string range item\r\n"); return
+            }
+            let .Some(hi) = parse_lex_bound(bytes, hi_sp) else {
+                out.push_str("-ERR min or max not valid string range item\r\n"); return
+            }
+            let offset: i64 = 0
+            let limit_count: i64 = -1
+            if count == 7 {
+                if !eq_letters(arg(bytes, spans, 4), "limit") { fail SyntaxError {} }
+                offset = integer(arg(bytes, spans, 5))?
+                limit_count = integer(arg(bytes, spans, 6))?
+            }
+            let .Some(idx) = lookup(mut store, arg(bytes, spans, 1), now_ms) else {
+                out.push_str("*0\r\n")
+                return
+            }
+            if !(entry_kind(store, idx) is .ZSet) { fail WrongType {} }
+            let z = store.zsets[store.entries[idx].val_word]
+            let ids: Vec<u32> = []
+            zset_val_range_by_lex(z, bytes, lo, hi, rev, offset, limit_count, zset_max_range, mut ids)
+            if ids.len() >= zset_max_range {
+                out.push_str("-ERR reply exceeds limit\r\n"); return
+            }
+            let out_start = out.len()
+            out.push_str("*${ids.len()}\r\n")
+            for mid in ids {
+                bulk(mut out, zmember_bytes(z, mid.to_u64()))
+                if check_reply_limit(mut out, out_start, reply_limit) { return }
+            }
+        },
+        .Zmpop => {
+            if count < 4 { return wrong_arity(mut out, "zmpop") }
+            let nk_i = integer(arg(bytes, spans, 1))?
+            if nk_i <= 0 || 2 + nk_i.to_u64() >= count { fail SyntaxError {} }
+            let nk = nk_i.to_u64()
+            let dir_pos = 2 + nk
+            let dir_b = arg(bytes, spans, dir_pos)
+            let pop_max = if eq_letters(dir_b, "min") { false }
+                else if eq_letters(dir_b, "max") { true }
+                else { fail SyntaxError {} }
+            let pop_n: u64 = 1
+            if dir_pos + 1 < count {
+                if dir_pos + 2 >= count || !eq_letters(arg(bytes, spans, dir_pos + 1), "count") || dir_pos + 3 != count {
+                    fail SyntaxError {}
+                }
+                let c = integer(arg(bytes, spans, dir_pos + 2))?
+                if c <= 0 {
+                    out.push_str("-ERR count should be greater than 0\r\n"); return
+                }
+                pop_n = c.to_u64()
+            }
+            for i in 0..nk {
+                let key = arg(bytes, spans, 2 + i)
+                if lookup(mut store, key, now_ms) is .Some(idx) {
+                    if !(entry_kind(store, idx) is .ZSet) { fail WrongType {} }
+                    if zset_pop_range(mut store, mut aof, key, idx, pop_max, pop_n, now_ms, session.proto, reply_limit, mut out) { return }
+                }
+            }
+            write_null(mut out, session.proto)
+        },
+        .ZinterCard => {
+            if count < 3 { return wrong_arity(mut out, "zintercard") }
+            let nk_i = integer(arg(bytes, spans, 1))?
+            if nk_i <= 0 || 2 + nk_i.to_u64() > count { fail SyntaxError {} }
+            let nk = nk_i.to_u64()
+            let limit: u64 = 0
+            let opt_pos = 2 + nk
+            if opt_pos < count {
+                if opt_pos + 2 != count || !eq_letters(arg(bytes, spans, opt_pos), "limit") { fail SyntaxError {} }
+                let l = integer(arg(bytes, spans, opt_pos + 1))?
+                if l < 0 { out.push_str("-ERR LIMIT can't be negative\r\n"); return }
+                limit = l.to_u64()
+            }
+            let zids: Vec<Option<ZSetInput>> = Vec.with_capacity(nk)
+            let min_k: u64 = 0
+            let min_len: u64 = std.u64.MAX
+            let any_missing = false
+            for i in 0..nk {
+                match lookup(mut store, arg(bytes, spans, 2 + i), now_ms) {
+                    .Some(idx) => {
+                        let k = entry_kind(store, idx)
+                        let inp = if k is .ZSet { ZSetInput { is_set: false, id: store.entries[idx].val_word } }
+                            else if k is .Set { ZSetInput { is_set: true, id: store.entries[idx].val_word } }
+                            else { fail WrongType {} }
+                        let zl = zset_input_len(store, inp)
+                        if zl < min_len { min_len = zl; min_k = i }
+                        zids.push(.Some(inp))
+                    },
+                    .None => { any_missing = true; zids.push(.None) },
+                }
+            }
+            if any_missing || min_len == 0 {
+                number(mut out, 0); return
+            }
+            let .Some(first_inp) = zids[min_k] else { number(mut out, 0); return }
+            let tmp = std.bytes.Bytes.with_capacity(24)
+            let matched: u64 = 0
+            let stride: u64 = if limit > 0 && min_len > 16 { 16 } else { 1 }
+            let phase: u64 = 0
+            while phase < stride {
+                let j = phase
+                while j < min_len {
+                    let m = if first_inp.is_set { set_val_member_at(store.sets[first_inp.id], j, mut tmp) } else { zmember_bytes(store.zsets[first_inp.id], j) }
+                    let in_all = for k in 0..nk {
+                        if k == min_k { continue }
+                        match zids[k] {
+                            .Some(ok_inp) => {
+                                if zset_input_score(store, ok_inp, m) is .None {
+                                    break false
+                                }
+                            },
+                            .None => { break false },
+                        }
+                    } else { true }
+                    if in_all {
+                        matched += 1
+                        if limit > 0 && matched >= limit {
+                            number(mut out, matched.to_i64()); return
+                        }
+                    }
+                    j += stride
+                }
+                phase += 1
+            }
+            number(mut out, matched.to_i64())
+        },
+        .Zunion | .Zinter | .Zdiff | .ZunionStore | .ZinterStore | .ZdiffStore | .Zmove | .ZmoveMember => exec_zset_extra_cmd(mut store, session, mut aof, cmd, bytes, spans, now_ms, limits, mut out)?,
+        .ZrangeStore => {
+            if count < 5 { return wrong_arity(mut out, "zrangestore") }
+            let dst = arg(bytes, spans, 1)
+            let src = arg(bytes, spans, 2)
+            let byscore = false
+            let bylex = false
+            let rev = false
+            let has_limit = false
+            let offset: i64 = 0
+            let limit_count: i64 = -1
+            let p: u64 = 5
+            while p < count {
+                let opt = arg(bytes, spans, p)
+                if eq_letters(opt, "byscore") { byscore = true; p += 1 }
+                else if eq_letters(opt, "bylex") { bylex = true; p += 1 }
+                else if eq_letters(opt, "rev") { rev = true; p += 1 }
+                else if eq_letters(opt, "limit") {
+                    if p + 2 >= count { fail SyntaxError {} }
+                    has_limit = true
+                    offset = integer(arg(bytes, spans, p + 1))?
+                    limit_count = integer(arg(bytes, spans, p + 2))?
+                    p += 3
+                } else { fail SyntaxError {} }
+            }
+            if (byscore && bylex) || (has_limit && !byscore && !bylex) { fail SyntaxError {} }
+            // Validate range bounds before lookup(src) so invalid bounds never delete dst.
+            let score_lo = ScoreBound { val: 0.0, exclusive: false }
+            let score_hi = ScoreBound { val: 0.0, exclusive: false }
+            let lex_lo = LexBound { kind: 0u8, start: 0, end: 0 }
+            let lex_hi = LexBound { kind: 1u8, start: 0, end: 0 }
+            let rank_start_raw: i64 = 0
+            let rank_stop_raw: i64 = 0
+            if byscore {
+                let lo_i: u64 = if rev { 4 } else { 3 }
+                let hi_i: u64 = if rev { 3 } else { 4 }
+                let .Some(lo) = parse_score_bound(arg(bytes, spans, lo_i)) else {
+                    out.push_str("-ERR min or max is not a float\r\n"); return
+                }
+                let .Some(hi) = parse_score_bound(arg(bytes, spans, hi_i)) else {
+                    out.push_str("-ERR min or max is not a float\r\n"); return
+                }
+                score_lo = lo
+                score_hi = hi
+            } else if bylex {
+                let lo_sp = if rev { spans[4] } else { spans[3] }
+                let hi_sp = if rev { spans[3] } else { spans[4] }
+                let .Some(lo) = parse_lex_bound(bytes, lo_sp) else {
+                    out.push_str("-ERR min or max not valid string range item\r\n"); return
+                }
+                let .Some(hi) = parse_lex_bound(bytes, hi_sp) else {
+                    out.push_str("-ERR min or max not valid string range item\r\n"); return
+                }
+                lex_lo = lo
+                lex_hi = hi
+            } else {
+                rank_start_raw = integer(arg(bytes, spans, 3))?
+                rank_stop_raw = integer(arg(bytes, spans, 4))?
+            }
+            let result = ZSetVal {}
+            if lookup(mut store, src, now_ms) is .Some(sidx) {
+                if !(entry_kind(store, sidx) is .ZSet) { fail WrongType {} }
+                let z = store.zsets[store.entries[sidx].val_word]
+                let ids: Vec<u32> = []
+                if byscore {
+                    zset_val_range_by_score(z, score_lo, score_hi, rev, offset, limit_count, zset_val_len(z), mut ids)
+                } else if bylex {
+                    zset_val_range_by_lex(z, bytes, lex_lo, lex_hi, rev, offset, limit_count, zset_val_len(z), mut ids)
+                } else {
+                    let n = zset_val_len(z).to_i64()
+                    let s = if rank_start_raw < 0 { n + rank_start_raw } else { rank_start_raw }
+                    let t = if rank_stop_raw < 0 { n + rank_stop_raw } else { rank_stop_raw }
+                    if s < 0 { s = 0 }
+                    if t >= n { t = n - 1 }
+                    if s <= t && s < n {
+                        zset_val_range_by_rank(z, s.to_u64(), (t - s + 1).to_u64(), rev, zset_val_len(z), mut ids)
+                    }
+                }
+                for mid in ids {
+                    let _ = zset_val_add(mut result, store.sip_key, zmember_bytes(z, mid.to_u64()), z.members[mid.to_u64()].score, ZAddFlags {})?
+                }
+            }
+            let rlen = zset_val_len(result)
+            zset_store_result(mut store, mut aof, dst, move result, now_ms)?
+            number(mut out, rlen.to_i64())
+        },
+        _ => out.push_str("-ERR unknown command\r\n"),
+    }
+}

@@ -1,0 +1,796 @@
+namespace x2b
+
+// Streaming RDB writer and file loader.
+
+struct RdbStreamWriter {
+    buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(RDB_CHUNK_BYTES),
+    crc_table: Vec<u64>,
+    crc: u64 = 0u64,
+    written: u64 = 0,
+}
+
+priv fn rdb_sw_new() -> RdbStreamWriter {
+    RdbStreamWriter { crc_table: rdb_crc64_table() }
+}
+
+priv fn rdb_sw_write_header(mut w: RdbStreamWriter, libs: [FunctionLib]) {
+    w.buf.push_str("REDIS0011")
+    w.buf.push_byte(RDB_OP_AUX)
+    rdb_write_str(mut w.buf, "redis-ver")
+    rdb_write_str(mut w.buf, "0.10.0")
+    for lib in libs {
+        w.buf.push_byte(RDB_OP_AUX)
+        rdb_write_str(mut w.buf, "x2b-func")
+        rdb_write_str(mut w.buf, lib.code)
+    }
+}
+
+priv fn rdb_sw_flush_to_fd(mut w: RdbStreamWriter, fd: std.os.Fd) needs { std.sys.Fs } fails { RdbError } {
+    if w.buf.is_empty() { return }
+    w.crc = rdb_crc64_update(w.crc_table, w.crc, w.buf)
+    try { std.sys.Fs.write_all(fd, w.buf)? } catch {
+        err => fail RdbError { message: "Failed saving RDB: ${err.kind.message()}" },
+    }
+    w.written += w.buf.len()
+    w.buf.clear()
+}
+
+priv fn rdb_sw_write_eof(mut w: RdbStreamWriter) {
+    w.buf.push_byte(RDB_OP_EOF)
+    w.crc = rdb_crc64_update(w.crc_table, w.crc, w.buf)
+    w.buf.push_u64_le(w.crc)
+}
+
+priv fn rdb_sw_write_db_streaming(
+    mut w: RdbStreamWriter,
+    fd: std.os.Fd,
+    store: Store,
+    db_num: u8,
+    mono_now_ms: i64,
+    wall_now_ms: i64,
+) needs { std.sys.Fs } fails { RdbError } {
+    let total = store.entries.len()
+    if total == 0 { return }
+    let live: u64 = 0
+    let exp_n: u64 = 0
+    for i in 0..total {
+        if entry_is_expired(store, i, mono_now_ms) { continue }
+        if hash_all_fields_expired(store, i, mono_now_ms) { continue }
+        if set_all_members_expired(store, i, mono_now_ms) { continue }
+        live += 1
+        if entry_expiry(store, i) != NO_EXPIRY { exp_n += 1 }
+    }
+    if live == 0 { return }
+    w.buf.push_byte(RDB_OP_SELECTDB)
+    rdb_write_len(mut w.buf, db_num.to_u64())
+    w.buf.push_byte(RDB_OP_RESIZEDB)
+    rdb_write_len(mut w.buf, live)
+    rdb_write_len(mut w.buf, exp_n)
+    if w.buf.len() >= RDB_CHUNK_BYTES { rdb_sw_flush_to_fd(mut w, fd)? }
+    let item = std.bytes.Bytes.new()
+    for i in 0..total {
+        if entry_is_expired(store, i, mono_now_ms) { continue }
+        item.clear()
+        if !rdb_write_value(mut item, store, i, mono_now_ms, wall_now_ms) { continue }
+        let exp_mono = entry_expiry(store, i)
+        if exp_mono != NO_EXPIRY {
+            w.buf.push_byte(RDB_OP_EXPIRETIME_MS)
+            w.buf.push_u64_le(abs_from_mono(mono_now_ms, wall_now_ms, exp_mono).to_u64())
+        }
+        w.buf.push_byte(item.view_of()[0])
+        rdb_write_str(mut w.buf, entry_key(store, i))
+        w.buf.push_bytes(item.view_of()[1..item.len()])
+        if w.buf.len() >= RDB_CHUNK_BYTES { rdb_sw_flush_to_fd(mut w, fd)? }
+    }
+}
+
+fn rdb_save_file_stream(
+    path: str,
+    store: Store,
+    extra_dbs: [Store],
+    libs: [FunctionLib],
+    mono_now_ms: i64,
+    wall_now_ms: i64,
+    seq: u64,
+) needs { std.sys.Fs } fails { RdbError } {
+    let tmp = "${path}.tmp.${seq}"
+    let fd = try {
+        std.sys.Fs.open(tmp, .ReadWriteCreateTrunc)?
+    } catch {
+        err => fail RdbError { message: "Cannot open RDB temp file: ${err.kind.message()}" },
+    }
+    let write_err: Option<str> = try {
+        errdefer std.sys.Fs.close_quiet(move fd)
+        let w = rdb_sw_new()
+        rdb_sw_write_header(mut w, libs)
+        rdb_sw_write_db_streaming(mut w, fd, store, 0u8, mono_now_ms, wall_now_ms)?
+        for di in 0..extra_dbs.len() {
+            rdb_sw_write_db_streaming(mut w, fd, extra_dbs[di], (di + 1).to_u8(), mono_now_ms, wall_now_ms)?
+        }
+        // Flush body before computing EOF CRC so w.crc covers everything up to RDB_OP_EOF.
+        if !w.buf.is_empty() { rdb_sw_flush_to_fd(mut w, fd)? }
+        rdb_sw_write_eof(mut w)
+        try { std.sys.Fs.write_all(fd, w.buf)? } catch {
+            err => fail RdbError { message: "Failed saving RDB: ${err.kind.message()}" },
+        }
+        try { std.sys.Fs.sync(fd, .Ordered)? } catch {
+            err => fail RdbError { message: "Failed saving RDB: ${err.kind.message()}" },
+        }
+        std.sys.Fs.close_quiet(move fd)
+        .None
+    } catch {
+        RdbError { message } => .Some(message),
+    }
+    if write_err is .Some(msg) {
+        std.sys.Fs.remove(tmp) ?? ()
+        fail RdbError { message: msg }
+    }
+    try {
+        std.sys.Fs.rename(tmp, path)?
+    } catch {
+        err => {
+            std.sys.Fs.remove(tmp) ?? ()
+            fail RdbError { message: "Failed saving RDB: ${err.kind.message()}" }
+        },
+    }
+}
+
+struct RdbStreamReader {
+    file_size: u64,
+    file_off: u64 = 0,
+    crc_limit: u64,
+    buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(RDB_CHUNK_BYTES),
+    pos: u64 = 0,
+    crc_table: Vec<u64>,
+    crc: u64 = 0u64,
+}
+
+priv fn rdb_sr_new(file_size: u64) -> RdbStreamReader {
+    let lim = if file_size >= 8 { file_size - 8 } else { 0 }
+    RdbStreamReader { file_size, crc_limit: lim, crc_table: rdb_crc64_table() }
+}
+
+priv fn rdb_sr_compact(mut r: RdbStreamReader) {
+    if r.pos == 0 { return }
+    let rem = r.buf.len() - r.pos
+    if rem == 0 {
+        r.buf.clear()
+        r.pos = 0
+        return
+    }
+    let next = std.bytes.Bytes.with_capacity(if rem > RDB_CHUNK_BYTES { rem } else { RDB_CHUNK_BYTES })
+    next.push_bytes(r.buf.view_range(r.pos, r.buf.len()))
+    r.buf = move next
+    r.pos = 0
+}
+
+priv fn rdb_sr_ensure(mut r: RdbStreamReader, fd: std.os.Fd, need: u64) needs { std.sys.Fs } fails { RdbError } {
+    if r.buf.len() - r.pos >= need { return }
+    rdb_sr_compact(mut r)
+    while r.buf.len() < need {
+        if r.file_off >= r.file_size { fail RdbError { message: "unexpected EOF in RDB" } }
+        let rem_file = r.file_size - r.file_off
+        let missing = need - r.buf.len()
+        let want = if missing > RDB_CHUNK_BYTES { missing } else { RDB_CHUNK_BYTES }
+        let req = if want > rem_file { rem_file } else { want }
+        let before = r.buf.len()
+        let got = try {
+            std.sys.Fs.read_at(fd, r.file_off, req, mut r.buf)?
+        } catch {
+            err => fail RdbError { message: "Cannot read RDB file: ${err.kind.message()}" },
+        }
+        if got == 0 { fail RdbError { message: "unexpected EOF in RDB" } }
+        // Feed only bytes before the 8-byte trailer into the running CRC64.
+        let body_n: u64 = if r.file_off >= r.crc_limit { 0 }
+            else if r.file_off + got > r.crc_limit { r.crc_limit - r.file_off }
+            else { got }
+        if body_n > 0 {
+            r.crc = rdb_crc64_update(r.crc_table, r.crc, r.buf.view_range(before, before + body_n))
+        }
+        r.file_off += got
+    }
+}
+
+priv fn rdb_sr_read_u8(mut r: RdbStreamReader, fd: std.os.Fd) -> u8 needs { std.sys.Fs } fails { RdbError } {
+    rdb_sr_ensure(mut r, fd, 1)?
+    let b = r.buf.view_of()[r.pos]
+    r.pos += 1
+    b
+}
+
+priv fn rdb_sr_read_vec(mut r: RdbStreamReader, fd: std.os.Fd, n: u64) -> Vec<u8> needs { std.sys.Fs } fails { RdbError } {
+    if n == 0 { return [] }
+    if n > r.file_size { fail RdbError { message: "truncated RDB payload" } }
+    let out: Vec<u8> = Vec.with_capacity_u8(n)
+    let avail = r.buf.len() - r.pos
+    if avail >= n {
+        out.push_bytes(r.buf.view_range(r.pos, r.pos + n))
+        r.pos += n
+        return out
+    }
+    if avail > 0 {
+        out.push_bytes(r.buf.view_range(r.pos, r.buf.len()))
+        r.pos = r.buf.len()
+    }
+    r.buf.clear()
+    r.pos = 0
+    while out.len() < n {
+        if r.file_off >= r.file_size { fail RdbError { message: "truncated RDB payload" } }
+        let need = n - out.len()
+        let rem_file = r.file_size - r.file_off
+        let want = if need > RDB_CHUNK_BYTES { RDB_CHUNK_BYTES } else { need }
+        let req = if want > rem_file { rem_file } else { want }
+        let got = try {
+            std.sys.Fs.read_at(fd, r.file_off, req, mut r.buf)?
+        } catch {
+            err => fail RdbError { message: "Cannot read RDB file: ${err.kind.message()}" },
+        }
+        if got == 0 { fail RdbError { message: "truncated RDB payload" } }
+        let body_n: u64 = if r.file_off >= r.crc_limit { 0 }
+            else if r.file_off + got > r.crc_limit { r.crc_limit - r.file_off }
+            else { got }
+        if body_n > 0 {
+            r.crc = rdb_crc64_update(r.crc_table, r.crc, r.buf.view_range(0, body_n))
+        }
+        r.file_off += got
+        out.push_bytes(r.buf.view_range(0, got))
+        r.buf.clear()
+    }
+    out
+}
+
+priv fn rdb_sr_read_u16_le(mut r: RdbStreamReader, fd: std.os.Fd) -> u16 needs { std.sys.Fs } fails { RdbError } {
+    rdb_sr_ensure(mut r, fd, 2)?
+    let v = std.bytes.load_u16_le(r.buf.view_of(), r.pos)
+    r.pos += 2
+    v
+}
+
+priv fn rdb_sr_read_u32_le(mut r: RdbStreamReader, fd: std.os.Fd) -> u32 needs { std.sys.Fs } fails { RdbError } {
+    rdb_sr_ensure(mut r, fd, 4)?
+    let v = std.bytes.load_u32_le(r.buf.view_of(), r.pos)
+    r.pos += 4
+    v
+}
+
+priv fn rdb_sr_read_u64_le(mut r: RdbStreamReader, fd: std.os.Fd) -> u64 needs { std.sys.Fs } fails { RdbError } {
+    rdb_sr_ensure(mut r, fd, 8)?
+    let v = std.bytes.load_u64_le(r.buf.view_of(), r.pos)
+    r.pos += 8
+    v
+}
+
+priv fn rdb_sr_read_len_raw(mut r: RdbStreamReader, fd: std.os.Fd) -> (bool, u64) needs { std.sys.Fs } fails { RdbError } {
+    let b = rdb_sr_read_u8(mut r, fd)?
+    let mode = b >> 6
+    if mode == 0u8 {
+        (false, (b & 0x3fu8).to_u64())
+    } else if mode == 1u8 {
+        let b2 = rdb_sr_read_u8(mut r, fd)?
+        (false, (((b & 0x3fu8).to_u64()) << 8) | b2.to_u64())
+    } else if mode == 3u8 {
+        (true, (b & 0x3fu8).to_u64())
+    } else if b == 0x80u8 {
+        rdb_sr_ensure(mut r, fd, 4)?
+        let s = r.buf.view_range(r.pos, r.pos + 4)
+        let v = (s[0].to_u64() << 24) | (s[1].to_u64() << 16) | (s[2].to_u64() << 8) | s[3].to_u64()
+        r.pos += 4
+        (false, v)
+    } else if b == 0x81u8 {
+        rdb_sr_ensure(mut r, fd, 8)?
+        let s = r.buf.view_range(r.pos, r.pos + 8)
+        let v: u64 = 0u64
+        for i in 0..8 { v = (v << 8) | s[i].to_u64() }
+        r.pos += 8
+        (false, v)
+    } else {
+        fail RdbError { message: "invalid RDB length encoding" }
+    }
+}
+
+priv fn rdb_sr_read_len(mut r: RdbStreamReader, fd: std.os.Fd) -> u64 needs { std.sys.Fs } fails { RdbError } {
+    let (is_enc, v) = rdb_sr_read_len_raw(mut r, fd)?
+    if is_enc { fail RdbError { message: "unexpected encoded length in RDB" } }
+    v
+}
+
+priv fn rdb_sr_read_str(mut r: RdbStreamReader, fd: std.os.Fd) -> Vec<u8> needs { std.sys.Fs } fails { RdbError } {
+    let (is_enc, v) = rdb_sr_read_len_raw(mut r, fd)?
+    if !is_enc {
+        return rdb_sr_read_vec(mut r, fd, v)?
+    }
+    let enc = v.to_u8()
+    if enc == RDB_ENC_INT8 {
+        let i = rdb_sr_read_u8(mut r, fd)?.to_i8().to_i64()
+        let out: [u8] = "$i"
+        out.to_vec()
+    } else if enc == RDB_ENC_INT16 {
+        let i = rdb_sr_read_u16_le(mut r, fd)?.to_i16().to_i64()
+        let out: [u8] = "$i"
+        out.to_vec()
+    } else if enc == RDB_ENC_INT32 {
+        let i = rdb_sr_read_u32_le(mut r, fd)?.to_i32().to_i64()
+        let out: [u8] = "$i"
+        out.to_vec()
+    } else if enc == RDB_ENC_LZF {
+        let clen = rdb_sr_read_len(mut r, fd)?
+        let ulen = rdb_sr_read_len(mut r, fd)?
+        let comp = rdb_sr_read_vec(mut r, fd, clen)?
+        match rdb_lzf_decompress_limit(comp, ulen, RDB_FILE_MAX_LZF_OUT) {
+            .Some(d) => move d,
+            .None => fail RdbError { message: "corrupt LZF string in RDB" },
+        }
+    } else {
+        fail RdbError { message: "unsupported RDB string encoding" }
+    }
+}
+
+priv fn rdb_sr_decode_entry(
+    mut store: Store,
+    key: [u8],
+    vtype: u8,
+    mut r: RdbStreamReader,
+    fd: std.os.Fd,
+    exp_mono: i64,
+    mono_now_ms: i64,
+    wall_now_ms: i64,
+    skip: bool,
+) needs { std.sys.Fs } fails { RdbError, OutOfMemory } {
+    if vtype == RDB_TYPE_STRING {
+        let val = rdb_sr_read_str(mut r, fd)?
+        if !skip { set(mut store, key, val, exp_mono, mono_now_ms) }
+    } else if vtype == RDB_TYPE_LIST {
+        let n = rdb_sr_read_len(mut r, fd)?
+        let nl = ListVal {}
+        for _ in 0..n {
+            let elem = rdb_sr_read_str(mut r, fd)?
+            if !skip { list_val_push_back(mut nl, elem)? }
+        }
+        if !skip && n > 0 {
+            let cost = nl.byte_cost
+            let lid = alloc_list_slot(mut store, move nl)
+            let _ = remove_key(mut store, key)
+            let _ = insert_raw_entry(mut store, key, .List, lid.to_u64(), cost, exp_mono, mono_now_ms)
+        }
+    } else if vtype == RDB_TYPE_LIST_QUICKLIST_2 {
+        let nodes = rdb_sr_read_len(mut r, fd)?
+        let nl = ListVal {}
+        for _ in 0..nodes {
+            let cont = rdb_sr_read_len(mut r, fd)?
+            let data = rdb_sr_read_str(mut r, fd)?
+            if cont == 1 {
+                if !skip { list_val_push_back(mut nl, data)? }
+            } else if cont == 2 {
+                let elems = rdb_decode_listpack(data)?
+                if !skip {
+                    for el in elems { list_val_push_back(mut nl, el)? }
+                }
+            } else {
+                fail RdbError { message: "invalid quicklist2 container" }
+            }
+        }
+        if !skip && list_val_len(nl) > 0 {
+            let cost = nl.byte_cost
+            let lid = alloc_list_slot(mut store, move nl)
+            let _ = remove_key(mut store, key)
+            let _ = insert_raw_entry(mut store, key, .List, lid.to_u64(), cost, exp_mono, mono_now_ms)
+        }
+    } else if vtype == RDB_TYPE_SET {
+        let n = rdb_sr_read_len(mut r, fd)?
+        let ns = SetVal {}
+        for _ in 0..n {
+            let m = rdb_sr_read_str(mut r, fd)?
+            if !skip { let _ = set_val_add(mut ns, store.sip_key, m)? }
+        }
+        if !skip && set_val_len(ns) > 0 {
+            let cost = ns.byte_cost
+            let sid = alloc_set_slot(mut store, move ns)
+            let _ = remove_key(mut store, key)
+            let _ = insert_raw_entry(mut store, key, .Set, sid.to_u64(), cost, exp_mono, mono_now_ms)
+        }
+    } else if vtype == RDB_TYPE_SET_INTSET || vtype == RDB_TYPE_SET_LISTPACK || vtype == RDB_TYPE_HASH_LISTPACK || vtype == RDB_TYPE_ZSET_LISTPACK {
+        let raw = rdb_sr_read_str(mut r, fd)?
+        if !skip {
+            let tmp_aof = aof_disabled()
+            defer aof_close(move tmp_aof)
+            let buf = std.bytes.Bytes.new()
+            rdb_write_str(mut buf, raw)
+            let pos: u64 = 0
+            rdb_decode_and_insert(mut store, mut tmp_aof, key, vtype, buf, mut pos, exp_mono, mono_now_ms, wall_now_ms, wall_now_ms - mono_now_ms, true)?
+        }
+    } else if vtype == RDB_TYPE_HASH {
+        let n = rdb_sr_read_len(mut r, fd)?
+        let nh = HashVal {}
+        for _ in 0..n {
+            let f = rdb_sr_read_str(mut r, fd)?
+            let v = rdb_sr_read_str(mut r, fd)?
+            if !skip { let _ = hash_val_set(mut nh, store.sip_key, f, v)? }
+        }
+        if !skip && !nh.fields.is_empty() {
+            let cost = nh.byte_cost
+            let hid = alloc_hash_slot(mut store, move nh)
+            let _ = remove_key(mut store, key)
+            let _ = insert_raw_entry(mut store, key, .Hash, hid.to_u64(), cost, exp_mono, mono_now_ms)
+        }
+    } else if vtype == RDB_TYPE_HASH_METADATA {
+        let min_abs = rdb_sr_read_u64_le(mut r, fd)?.to_i64()
+        let n = rdb_sr_read_len(mut r, fd)?
+        let nh = HashVal {}
+        for _ in 0..n {
+            let ttl_enc = rdb_sr_read_len(mut r, fd)?
+            let f = rdb_sr_read_str(mut r, fd)?
+            let v = rdb_sr_read_str(mut r, fd)?
+            if skip { continue }
+            let fexp_mono = NO_EXPIRY
+            if ttl_enc > 0 {
+                let delta_u = ttl_enc - 1
+                if delta_u > std.i64.MAX.to_u64() { fail RdbError { message: "hash metadata TTL overflow" } }
+                let delta_i = delta_u.to_i64()
+                if min_abs > 0 && delta_i > std.i64.MAX - min_abs { fail RdbError { message: "hash metadata TTL overflow" } }
+                let abs_ms = min_abs + delta_i
+                fexp_mono = mono_from_abs(mono_now_ms, wall_now_ms, abs_ms) ?? (mono_now_ms - 1)
+                if mono_now_ms != NO_EXPIRY && fexp_mono <= mono_now_ms { continue }
+            }
+            let _ = hash_val_set(mut nh, store.sip_key, f, v)?
+            if hash_val_find(nh, f, hash_key(store.sip_key, f)) is .Some((fidx, _)) {
+                hash_val_set_field_expiry(mut nh, fidx, fexp_mono)
+            }
+        }
+        if !skip && !nh.fields.is_empty() {
+            let cost = nh.byte_cost
+            let fexp_cnt = nh.field_exp_count
+            let hid = alloc_hash_slot(mut store, move nh)
+            note_hash_exp_transition(mut store, 0, fexp_cnt)
+            let _ = remove_key(mut store, key)
+            let _ = insert_raw_entry(mut store, key, .Hash, hid.to_u64(), cost, exp_mono, mono_now_ms)
+        }
+    } else if vtype == RDB_TYPE_ZSET_2 {
+        let n = rdb_sr_read_len(mut r, fd)?
+        let nz = ZSetVal {}
+        for _ in 0..n {
+            let m = rdb_sr_read_str(mut r, fd)?
+            let sc = std.f64.from_bits(rdb_sr_read_u64_le(mut r, fd)?)
+            if !skip { let _ = zset_val_add(mut nz, store.sip_key, m, sc, ZAddFlags {})? }
+        }
+        if !skip && zset_val_len(nz) > 0 {
+            let cost = nz.byte_cost
+            let zid = alloc_zset_slot(mut store, move nz)
+            let _ = remove_key(mut store, key)
+            let _ = insert_raw_entry(mut store, key, .ZSet, zid.to_u64(), cost, exp_mono, mono_now_ms)
+        }
+    } else if vtype == RDB_TYPE_X2B_HLL {
+        let is_dense = rdb_sr_read_u8(mut r, fd)? != 0u8
+        let raw = rdb_sr_read_str(mut r, fd)?
+        if !skip {
+            let .Some(nh) = hll_decode_payload(is_dense, raw) else { fail RdbError { message: "corrupt HLL in RDB" } }
+            let cost = nh.byte_cost
+            let hid = alloc_hll_slot(mut store, move nh)
+            let _ = remove_key(mut store, key)
+            let _ = insert_raw_entry(mut store, key, .Hll, hid.to_u64(), cost, exp_mono, mono_now_ms)
+        }
+    } else if vtype == RDB_TYPE_X2B_STREAM || vtype == RDB_TYPE_X2B_STREAM_IDMP {
+        let last_id = StreamId { ms: rdb_sr_read_u64_le(mut r, fd)?, seq: rdb_sr_read_u64_le(mut r, fd)? }
+        let ea = rdb_sr_read_u64_le(mut r, fd)?
+        let max_del = StreamId { ms: rdb_sr_read_u64_le(mut r, fd)?, seq: rdb_sr_read_u64_le(mut r, fd)? }
+        let nentries = rdb_sr_read_len(mut r, fd)?
+        let ns = StreamVal {}
+        for _ in 0..nentries {
+            let eid = StreamId { ms: rdb_sr_read_u64_le(mut r, fd)?, seq: rdb_sr_read_u64_le(mut r, fd)? }
+            let nf = rdb_sr_read_len(mut r, fd)?
+            let fields: Vec<Vec<u8>> = []
+            let vals: Vec<Vec<u8>> = []
+            for _ in 0..nf {
+                fields.push(rdb_sr_read_str(mut r, fd)?)
+                vals.push(rdb_sr_read_str(mut r, fd)?)
+            }
+            if !skip { stream_append_kv(mut ns, eid, fields, vals)? }
+        }
+        ns.last_id = last_id
+        ns.entries_added = ea
+        ns.max_deleted_id = max_del
+        let ngroups = rdb_sr_read_len(mut r, fd)?
+        for _ in 0..ngroups {
+            let gname = rdb_sr_read_str(mut r, fd)?
+            let glast = StreamId { ms: rdb_sr_read_u64_le(mut r, fd)?, seq: rdb_sr_read_u64_le(mut r, fd)? }
+            let ger = rdb_sr_read_u64_le(mut r, fd)?
+            let consumers: Vec<StreamConsumer> = []
+            let nc = rdb_sr_read_len(mut r, fd)?
+            for _ in 0..nc {
+                let cname = rdb_sr_read_str(mut r, fd)?
+                let seen = mono_time_from_abs(mono_now_ms, wall_now_ms, rdb_sr_read_u64_le(mut r, fd)?.to_i64())
+                let active = mono_time_from_abs(mono_now_ms, wall_now_ms, rdb_sr_read_u64_le(mut r, fd)?.to_i64())
+                consumers.push(StreamConsumer { name: move cname, seen_ms: seen, active_ms: active, pel_count: 0 })
+            }
+            let pel: Vec<PendingEntry> = []
+            let np = rdb_sr_read_len(mut r, fd)?
+            for _ in 0..np {
+                let pid = StreamId { ms: rdb_sr_read_u64_le(mut r, fd)?, seq: rdb_sr_read_u64_le(mut r, fd)? }
+                let cidx = rdb_sr_read_u32_le(mut r, fd)?
+                let dms = mono_time_from_abs(mono_now_ms, wall_now_ms, rdb_sr_read_u64_le(mut r, fd)?.to_i64())
+                let dcnt = rdb_sr_read_u32_le(mut r, fd)?
+                if cidx.to_u64() < consumers.len() { consumers[cidx.to_u64()].pel_count += 1 }
+                pel.push(PendingEntry { id: pid, consumer_idx: cidx, delivery_ms: dms, delivery_count: dcnt })
+            }
+            if !skip {
+                ns.groups.push(StreamGroup { name: move gname, last_id: glast, entries_read: ger, consumers: move consumers, pel: move pel })
+            }
+        }
+        if vtype == RDB_TYPE_X2B_STREAM_IDMP {
+            let n = rdb_sr_read_len(mut r, fd)?
+            if n > STREAM_IDMP_MAX { fail RdbError { message: "invalid stream IDMP count" } }
+            for _ in 0..n {
+                let pid = rdb_sr_read_str(mut r, fd)?
+                let iid = rdb_sr_read_str(mut r, fd)?
+                let id = StreamId { ms: rdb_sr_read_u64_le(mut r, fd)?, seq: rdb_sr_read_u64_le(mut r, fd)? }
+                if !skip { ns.idmp.push(StreamIdmpEntry { pid: move pid, iid: move iid, id }) }
+            }
+        }
+        if !skip {
+            stream_recompute_cost(mut ns)
+            let cost = ns.byte_cost
+            let sid = alloc_stream_slot(mut store, move ns)
+            let _ = remove_key(mut store, key)
+            let _ = insert_raw_entry(mut store, key, .Stream, sid.to_u64(), cost, exp_mono, mono_now_ms)
+        }
+    } else if vtype == RDB_TYPE_STREAM_LISTPACKS_2 || vtype == RDB_TYPE_STREAM_LISTPACKS_3 {
+        let ns = StreamVal {}
+        let n_lp = rdb_sr_read_len(mut r, fd)?
+        for _ in 0..n_lp {
+            let kid = rdb_sr_read_str(mut r, fd)?
+            let master_id = rdb_parse_id_be16(kid)?
+            let lp = rdb_sr_read_str(mut r, fd)?
+            if !skip { rdb_decode_stream_listpack_node(mut ns, master_id, lp)? }
+        }
+        let _ = rdb_sr_read_len(mut r, fd)?
+        let last_id = StreamId { ms: rdb_sr_read_len(mut r, fd)?, seq: rdb_sr_read_len(mut r, fd)? }
+        let _ = rdb_sr_read_len(mut r, fd)?
+        let _ = rdb_sr_read_len(mut r, fd)?
+        let max_del = StreamId { ms: rdb_sr_read_len(mut r, fd)?, seq: rdb_sr_read_len(mut r, fd)? }
+        let ea = rdb_sr_read_len(mut r, fd)?
+        ns.last_id = last_id
+        ns.max_deleted_id = max_del
+        ns.entries_added = ea
+        let ngroups = rdb_sr_read_len(mut r, fd)?
+        for _ in 0..ngroups {
+            let gname = rdb_sr_read_str(mut r, fd)?
+            let glast = StreamId { ms: rdb_sr_read_len(mut r, fd)?, seq: rdb_sr_read_len(mut r, fd)? }
+            let ger = rdb_sr_read_len(mut r, fd)?
+            let npel = rdb_sr_read_len(mut r, fd)?
+            let gp_ids: Vec<StreamId> = []
+            let gp_dms: Vec<i64> = []
+            let gp_dcnt: Vec<u32> = []
+            for _ in 0..npel {
+                let pid = rdb_parse_id_be16(rdb_sr_read_vec(mut r, fd, 16)?)?
+                let dms = rdb_sr_read_u64_le(mut r, fd)?.to_i64()
+                let dcnt = rdb_sr_read_len(mut r, fd)?.to_u32()
+                gp_ids.push(pid)
+                gp_dms.push(dms)
+                gp_dcnt.push(dcnt)
+            }
+            let ncons = rdb_sr_read_len(mut r, fd)?
+            let consumers: Vec<StreamConsumer> = []
+            let pel: Vec<PendingEntry> = []
+            for ci in 0..ncons {
+                let cname = rdb_sr_read_str(mut r, fd)?
+                let seen = mono_time_from_abs(mono_now_ms, wall_now_ms, rdb_sr_read_u64_le(mut r, fd)?.to_i64())
+                let active = if vtype == RDB_TYPE_STREAM_LISTPACKS_3 { mono_time_from_abs(mono_now_ms, wall_now_ms, rdb_sr_read_u64_le(mut r, fd)?.to_i64()) } else { seen }
+                let cpel_n = rdb_sr_read_len(mut r, fd)?
+                let cnt: u64 = 0
+                for _ in 0..cpel_n {
+                    let cpid = rdb_parse_id_be16(rdb_sr_read_vec(mut r, fd, 16)?)?
+                    if rdb_find_global_pel(gp_ids, cpid) is .Some(gi) {
+                        pel.push(PendingEntry { id: cpid, consumer_idx: ci.to_u32(), delivery_ms: mono_time_from_abs(mono_now_ms, wall_now_ms, gp_dms[gi]), delivery_count: gp_dcnt[gi] })
+                        cnt += 1
+                    }
+                }
+                consumers.push(StreamConsumer { name: move cname, seen_ms: seen, active_ms: active, pel_count: cnt })
+            }
+            if !skip {
+                rdb_sort_pel(mut pel)
+                ns.groups.push(StreamGroup { name: move gname, last_id: glast, entries_read: ger, consumers: move consumers, pel: move pel })
+            }
+        }
+        if !skip {
+            stream_recompute_cost(mut ns)
+            let cost = ns.byte_cost
+            let sid = alloc_stream_slot(mut store, move ns)
+            let _ = remove_key(mut store, key)
+            let _ = insert_raw_entry(mut store, key, .Stream, sid.to_u64(), cost, exp_mono, mono_now_ms)
+        }
+    } else if vtype == RDB_TYPE_X2B_VSET || vtype == RDB_TYPE_X2B_VSET_HNSW {
+        let with_links = vtype == RDB_TYPE_X2B_VSET_HNSW
+        let dim = rdb_sr_read_u32_le(mut r, fd)?
+        let quant = rdb_sr_read_u8(mut r, fd)?
+        let m_links = rdb_sr_read_u16_le(mut r, fd)?
+        let ef_build = rdb_sr_read_u16_le(mut r, fd)?
+        if dim == 0u32 || dim > VSET_MAX_DIM || quant > 2u8 {
+            fail RdbError { message: "invalid vectorset header in RDB" }
+        }
+        let ep: i32 = if with_links { rdb_sr_read_u32_le(mut r, fd)?.to_i32() } else { -1 }
+        let max_lv: u8 = if with_links { rdb_sr_read_u8(mut r, fd)? } else { 0u8 }
+        let n = rdb_sr_read_len(mut r, fd)?
+        let vs = VSetVal { dim, quant, m: m_links, ef_construction: ef_build }
+        for _ in 0..n {
+            let name = rdb_sr_read_str(mut r, fd)?
+            let attr = rdb_sr_read_str(mut r, fd)?
+            let lv: u8 = if with_links { rdb_sr_read_u8(mut r, fd)? } else { 0u8 }
+            let raw = rdb_sr_read_vec(mut r, fd, dim.to_u64() * 4)?
+            let links: Vec<Vec<u32>> = []
+            if with_links {
+                if lv > VSET_MAX_LEVEL { fail RdbError { message: "invalid vectorset level in RDB" } }
+                for _ in 0..(lv.to_u64() + 1) {
+                    let nb_n = rdb_sr_read_len(mut r, fd)?
+                    let lvl: Vec<u32> = Vec.with_capacity(nb_n)
+                    for _ in 0..nb_n {
+                        let nb = rdb_sr_read_u32_le(mut r, fd)?
+                        if nb.to_u64() >= n { fail RdbError { message: "invalid vectorset link in RDB" } }
+                        lvl.push(nb)
+                    }
+                    links.push(move lvl)
+                }
+            }
+            if !skip {
+                let fv: Vec<f32> = Vec.with_capacity(dim.to_u64())
+                for vi in 0..dim.to_u64() {
+                    fv.push(std.f32.from_bits(std.bytes.load_u32_le(raw, vi * 4)))
+                }
+                if with_links {
+                    v_append_node_raw(mut vs, store.sip_key, name, attr, fv, lv, move links)
+                } else {
+                    let _ = v_insert_elem(mut vs, store.sip_key, name, fv, attr)?
+                }
+            }
+        }
+        if !skip {
+            if with_links {
+                vs.entry_point = if ep >= 0 && ep.to_u64() < vs.nodes.len() { ep } else { -1 }
+                vs.max_level = max_lv
+                vset_recompute_cost(mut vs)
+            }
+            let cost = vs.byte_cost
+            let vid = alloc_vset_slot(mut store, move vs)
+            let _ = remove_key(mut store, key)
+            let _ = insert_raw_entry(mut store, key, .VectorSet, vid.to_u64(), cost, exp_mono, mono_now_ms)
+        }
+    } else if vtype == RDB_TYPE_X2B_ARRAY {
+        let cursor = rdb_sr_read_u64_le(mut r, fd)?.to_i64()
+        let n = rdb_sr_read_len(mut r, fd)?
+        let na = ArrayVal { cursor }
+        for _ in 0..n {
+            let idx = rdb_sr_read_u64_le(mut r, fd)?
+            let val = rdb_sr_read_str(mut r, fd)?
+            if !skip { let _ = array_set(mut na, idx, val) }
+        }
+        if !skip && na.count > 0 {
+            let cost = na.byte_cost
+            let aid = alloc_array_slot(mut store, move na)
+            let _ = remove_key(mut store, key)
+            let _ = insert_raw_entry(mut store, key, .Array, aid.to_u64(), cost, exp_mono, mono_now_ms)
+        }
+    } else if vtype == RDB_TYPE_X2B_SET_META {
+        let n = rdb_sr_read_len(mut r, fd)?
+        let ns = SetVal {}
+        for _ in 0..n {
+            let abs_m = rdb_sr_read_u64_le(mut r, fd)?.to_i64()
+            let m = rdb_sr_read_str(mut r, fd)?
+            if skip { continue }
+            let mexp_mono = if abs_m == 0 { NO_EXPIRY } else { mono_from_abs(mono_now_ms, wall_now_ms, abs_m) ?? (mono_now_ms - 1) }
+            if mono_now_ms != NO_EXPIRY && mexp_mono != NO_EXPIRY && mexp_mono <= mono_now_ms { continue }
+            if mexp_mono != NO_EXPIRY && ns.is_intset { set_val_promote(mut ns, store.sip_key)? }
+            let _ = set_val_add(mut ns, store.sip_key, m)?
+            if mexp_mono != NO_EXPIRY {
+                if ns.is_intset { set_val_promote(mut ns, store.sip_key)? }
+                if set_val_find_bytes(ns, m, hash_key(store.sip_key, m)) is .Some((mi, _)) {
+                    set_val_set_member_expiry(mut ns, mi, mexp_mono)
+                }
+            }
+        }
+        if !skip && set_val_len(ns) > 0 {
+            let cost = ns.byte_cost
+            let mexp_cnt = ns.member_exp_count
+            let sid = alloc_set_slot(mut store, move ns)
+            note_set_exp_transition(mut store, 0, mexp_cnt)
+            let _ = remove_key(mut store, key)
+            let _ = insert_raw_entry(mut store, key, .Set, sid.to_u64(), cost, exp_mono, mono_now_ms)
+        }
+    } else {
+        fail RdbError { message: "unsupported RDB value type $vtype" }
+    }
+}
+
+fn rdb_load_file(
+    path: str,
+    mut store: Store,
+    mut extra_dbs: Vec<Store>,
+    mut loaded_funcs: Vec<FuncAofEntry>,
+    mono_now_ms: i64,
+    wall_now_ms: i64,
+) needs { std.sys.Fs } fails { RdbError } {
+    let fd = try { std.sys.Fs.open(path, .Read)? } catch {
+        err => fail RdbError { message: "Cannot read RDB file: ${err.kind.message()}" },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let fsize = try { std.sys.Fs.size(fd)? } catch {
+        err => fail RdbError { message: "Cannot stat RDB file: ${err.kind.message()}" },
+    }
+    if fsize < 17 { fail RdbError { message: "Invalid RDB header" } }
+    let r = rdb_sr_new(fsize)
+    let hdr = rdb_sr_read_vec(mut r, fd, 9)?
+    if !std.bytes.eq(hdr[0..5], "REDIS") { fail RdbError { message: "Invalid RDB header" } }
+    let ver_s = try { std.bytes.to_str(hdr[5..9])? } catch { std.Malformed { .. } => fail RdbError { message: "Invalid RDB version" } }
+    let ver = try { std.num.parse_u16(ver_s)? } catch {
+        std.Malformed { .. } => fail RdbError { message: "Invalid RDB version" },
+        std.Overflow {} => fail RdbError { message: "Invalid RDB version" },
+    }
+    if ver == 0u16 || ver > RDB_MAX_VERSION {
+        fail RdbError { message: "Unsupported RDB version $ver" }
+    }
+    let cur_db: u8 = 0u8
+    let pending_exp_abs: i64 = NO_EXPIRY
+    let saw_eof = false
+    while true {
+        let op = rdb_sr_read_u8(mut r, fd)?
+        if op == RDB_OP_EOF {
+            saw_eof = true
+            break
+        } else if op == RDB_OP_AUX {
+            let k = rdb_sr_read_str(mut r, fd)?
+            let v = rdb_sr_read_str(mut r, fd)?
+            if std.bytes.eq(k, "x2b-func") {
+                loaded_funcs.push(FuncAofEntry { name: [], code: move v })
+            }
+        } else if op == RDB_OP_RESIZEDB {
+            let _ = rdb_sr_read_len(mut r, fd)?
+            let _ = rdb_sr_read_len(mut r, fd)?
+        } else if op == RDB_OP_SELECTDB {
+            let db_n = rdb_sr_read_len(mut r, fd)?
+            if db_n > 15 { fail RdbError { message: "RDB DB index out of range" } }
+            cur_db = db_n.to_u8()
+            if cur_db > 0u8 {
+                while extra_dbs.len() < cur_db.to_u64() {
+                    extra_dbs.push(Store { sip_key: store.sip_key, max_memory: store.max_memory, eviction: store.eviction })
+                }
+            }
+        } else if op == RDB_OP_EXPIRETIME_MS {
+            pending_exp_abs = rdb_sr_read_u64_le(mut r, fd)?.to_i64()
+        } else if op == RDB_OP_EXPIRETIME {
+            pending_exp_abs = rdb_sr_read_u32_le(mut r, fd)?.to_i64() * 1000
+        } else {
+            let key = rdb_sr_read_str(mut r, fd)?
+            let exp_mono = if pending_exp_abs == NO_EXPIRY {
+                NO_EXPIRY
+            } else {
+                mono_from_abs(mono_now_ms, wall_now_ms, pending_exp_abs) ?? (mono_now_ms - 1)
+            }
+            pending_exp_abs = NO_EXPIRY
+            let skip = mono_now_ms != NO_EXPIRY && exp_mono != NO_EXPIRY && exp_mono <= mono_now_ms
+            if cur_db == 0u8 {
+                try { rdb_sr_decode_entry(mut store, key, op, mut r, fd, exp_mono, mono_now_ms, wall_now_ms, skip)? } catch {
+                    OutOfMemory {} => fail RdbError { message: "out of memory loading RDB" },
+                    RdbError { message } => fail RdbError { message },
+                }
+            } else {
+                let dslot = (cur_db - 1u8).to_u64()
+                try { rdb_sr_decode_entry(mut extra_dbs[dslot], key, op, mut r, fd, exp_mono, mono_now_ms, wall_now_ms, skip)? } catch {
+                    OutOfMemory {} => fail RdbError { message: "out of memory loading RDB" },
+                    RdbError { message } => fail RdbError { message },
+                }
+            }
+        }
+    }
+    if !saw_eof { fail RdbError { message: "missing EOF marker in RDB" } }
+    let stored_crc = rdb_sr_read_u64_le(mut r, fd)?
+    if stored_crc != 0u64 && r.crc != stored_crc {
+        fail RdbError { message: "RDB CRC64 checksum mismatch" }
+    }
+}
+
+priv fn rdb_dump_key_with_limit(store: Store, idx: u64, mono_now_ms: i64, wall_now_ms: i64, table: [u64], max_bytes: u64) -> Option<Vec<u8>> {
+    let buf = std.bytes.Bytes.new()
+    let _ = rdb_write_value(mut buf, store, idx, mono_now_ms, wall_now_ms)
+    if buf.len() + 10 > max_bytes { return .None }
+    buf.push_u16_le(RDB_VERSION)
+    let crc = rdb_crc64_with_table(table, buf)
+    buf.push_u64_le(crc)
+    .Some(std.bytes.Bytes.into_vec(move buf))
+}

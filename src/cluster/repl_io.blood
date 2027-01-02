@@ -1,0 +1,621 @@
+namespace x2b
+
+// Replication master/replica streaming I/O, TLS link handling, and tests.
+
+@cold
+priv fn repl_tick_master_streams(mut ctrl: ServerControl, store: Store, aof: Aof, now_ms: i64, wall_offset_ms: i64) needs { std.sys.Fs } {
+    if ctrl.repl.rdb_snapshot_pending && ctrl.repl.rdb_snapshot_path.is_empty() {
+        ctrl.repl.rdb_snapshot_pending = false
+        ctrl.file_op_seq += 1
+        let spath = rdb_join_path(ctrl.rdb_dir, "repl_sync_${ctrl.file_op_seq}.rdb")
+        let ok = try {
+            rdb_save_file_stream(spath, store, ctrl.extra_dbs, ctrl.scripts.libs, now_ms, now_ms + wall_offset_ms, ctrl.file_op_seq)?
+            true
+        } catch {
+            RdbError { message } => {
+                ctrl.repl.last_err = message
+                false
+            },
+        }
+        if ok {
+            let sz = try { std.sys.Fs.stat(spath)?.len } catch { std.sys.IoError { .. } => 0 }
+            ctrl.repl.rdb_snapshot_path = spath.clone()
+            ctrl.repl.rdb_snapshot_len = sz
+            for i in 0..ctrl.repl.replicas.len() {
+                if ctrl.repl.replicas[i].state == REPL_STATE_SENDING_RDB && ctrl.repl.replicas[i].rdb_len == 0 {
+                    ctrl.repl.replicas[i].rdb_path = spath.clone()
+                    ctrl.repl.replicas[i].rdb_len = sz
+                    ctrl.repl.replicas[i].rdb_off = 0
+                    let off = ctrl.repl.backlog.tail_offset
+                    ctrl.repl.replicas[i].stream_off = off
+                    ctrl.repl.replicas[i].acknowledged = false
+                    ctrl.repl.last_prop_db = 255u8
+                    let hdr = "+FULLRESYNC ${ctrl.repl.backlog.replid} $off\r\n$$${sz}\r\n"
+                    ctrl.repl.repl_pushes.push(RawPush { target: ctrl.repl.replicas[i].client_id, payload: str_bytes_vec(hdr) })
+                    if sz == 0 {
+                        ctrl.repl.replicas[i].state = REPL_STATE_ONLINE
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..ctrl.repl.replicas.len() {
+        let cid = ctrl.repl.replicas[i].client_id
+        if ctrl.repl.replicas[i].state == REPL_STATE_SENDING_RDB && ctrl.repl.replicas[i].rdb_len > 0 {
+            let fd = try { std.sys.Fs.open(ctrl.repl.replicas[i].rdb_path, .Read)? } catch {
+                std.sys.IoError { .. } => {
+                    ctrl.kill_ids.push(cid)
+                    continue
+                }
+            }
+            defer std.sys.Fs.close_quiet(move fd)
+            for _ in 0..REPL_CHUNKS_PER_TICK {
+                if ctrl.repl.replicas[i].rdb_off >= ctrl.repl.replicas[i].rdb_len { break }
+                let off = ctrl.repl.replicas[i].rdb_off
+                let rem = ctrl.repl.replicas[i].rdb_len - off
+                let want = if rem < REPL_STREAM_CHUNK { rem } else { REPL_STREAM_CHUNK }
+                let chunk_buf = std.bytes.Bytes.with_capacity(want)
+                let read_ok = try {
+                    let _ = std.sys.Fs.read_at(fd, off, want, mut chunk_buf)?
+                    true
+                } catch { std.sys.IoError { .. } => false }
+                if read_ok && !chunk_buf.is_empty() {
+                    ctrl.repl.replicas[i].rdb_off += chunk_buf.len()
+                    ctrl.repl.repl_pushes.push(RawPush { target: cid, payload: std.bytes.Bytes.into_vec(move chunk_buf) })
+                    if ctrl.repl.replicas[i].rdb_off >= ctrl.repl.replicas[i].rdb_len {
+                        ctrl.repl.replicas[i].rdb_path = ""
+                        ctrl.repl.replicas[i].state = REPL_STATE_ONLINE
+                        break
+                    }
+                } else {
+                    // A truncated snapshot cannot satisfy the advertised bulk length.
+                    ctrl.kill_ids.push(cid)
+                    break
+                }
+            }
+        } else if ctrl.repl.replicas[i].state == REPL_STATE_ONLINE {
+            let off = ctrl.repl.replicas[i].stream_off
+            if off < ctrl.repl.backlog.base_offset {
+                // Replica fell off the backlog, disconnect so it reconnects with full resync.
+                ctrl.kill_ids.push(cid)
+            } else if off < ctrl.repl.backlog.tail_offset {
+                let chunk_buf = std.bytes.Bytes.new()
+                let got = backlog_read_from(ctrl.repl.backlog, off, REPL_STREAM_CHUNK * REPL_CHUNKS_PER_TICK, mut chunk_buf)
+                if got > 0 {
+                    ctrl.repl.repl_pushes.push(RawPush { target: cid, payload: std.bytes.Bytes.into_vec(move chunk_buf) })
+                    ctrl.repl.replicas[i].stream_off += got
+                }
+            }
+        }
+    }
+    repl_maybe_unlink_snapshot(mut ctrl.repl)
+    if !ctrl.repl.waiters.is_empty() {
+        repl_wake_waiters(mut ctrl.repl, mut ctrl.blocked, aof.sync_seq, now_ms)
+    }
+}
+
+priv fn repl_link_is_timed_out(r: ReplState, now_ms: i64) -> bool {
+    let tmo_ms = (r.repl_timeout_s * 1000).to_i64()
+    tmo_ms > 0 && r.link_last_io_ms > 0 && now_ms > r.link_last_io_ms && now_ms - r.link_last_io_ms >= tmo_ms
+}
+
+priv fn repl_queue_ping(mut r: ReplState, now_ms: i64) {
+    r.link_tx.clear()
+    r.link_tx_off = 0
+    r.link_tx.push_str("*1\r\n$4\r\nPING\r\n")
+    r.link_state = .PingSent
+    r.link_last_io_ms = now_ms
+}
+
+@cold
+priv fn repl_tick(
+    mut ctrl: ServerControl,
+    mut store: Store,
+    mut aof: Aof,
+    mut pubsub: PubSub,
+    mut repl_tls: ReplTls,
+    now_ms: i64,
+    wall_offset_ms: i64,
+    stats: ServerStats,
+) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random } {
+    if ctrl.repl.has_replicas || !ctrl.repl.waiters.is_empty() || ctrl.repl.rdb_snapshot_pending {
+        repl_tick_master_streams(mut ctrl, store, aof, now_ms, wall_offset_ms)
+    }
+    if ctrl.repl.has_replicas && now_ms >= ctrl.repl.next_ping_ms {
+        backlog_append(mut ctrl.repl.backlog, "*1\r\n$4\r\nPING\r\n")
+        ctrl.repl.next_ping_ms = now_ms + 1000
+    }
+    if ctrl.repl.link_disconnect_req {
+        ctrl.repl.link_disconnect_req = false
+        repl_disconnect_link(mut ctrl.repl, mut repl_tls)
+        if !ctrl.repl.is_replica {
+            repl_promote_to_master(mut ctrl.repl, mut store, mut ctrl.extra_dbs)
+            ctrl.repl.link_disconnect_req = false
+        }
+    }
+    if !ctrl.repl.is_replica { return }
+    if ctrl.repl.link_state is .Idle {
+        if !ctrl.repl.link_connect_req && now_ms < ctrl.repl.link_reconnect_at_ms { return }
+        ctrl.repl.link_connect_req = false
+        if ctrl.repl.tls_replication && ctrl.repl.tls_ca_cert_file.is_empty() {
+            // Never silently downgrade TLS replication to plaintext.
+            ctrl.repl.last_err = "tls-replication enabled without tls-ca-cert-file"
+            ctrl.repl.link_reconnect_at_ms = now_ms + REPL_RECONNECT_MS
+            return
+        }
+        let addr_res: Result<std.sys.SocketAddr, std.Malformed> = try {
+            .Ok(std.sys.SocketAddr.parse("${ctrl.repl.master_host}:${ctrl.repl.master_port}")?)
+        } catch { e => .Err(e) }
+        let .Ok(addr) = addr_res else {
+            ctrl.repl.last_err = "invalid master address"
+            ctrl.repl.link_reconnect_at_ms = now_ms + REPL_RECONNECT_MS
+            return
+        }
+        let start_res: Result<std.os.TcpConnectStart, std.sys.IoError> = try {
+            .Ok(std.sys.Net.connect_start(addr)?)
+        } catch { e => .Err(e) }
+        match move start_res {
+            .Ok(std.os.TcpConnectStart.Connected(fd)) => {
+                ctrl.repl.link_fd_raw = std.os.into_raw(move fd)
+                if ctrl.repl.tls_replication {
+                    let tls_res: Result<ReplTls, ConfigError> = try { .Ok(repl_tls_start(ctrl.repl.master_host, ctrl.repl.tls_ca_cert_file)?) } catch { e => .Err(e) }
+                    match move tls_res {
+                        .Ok(rt) => {
+                            let prev = std.mem.replace(mut repl_tls, move rt)
+                            repl_tls_close(move prev)
+                            ctrl.repl.link_state = .TlsHandshaking
+                            ctrl.repl.link_last_io_ms = now_ms
+                        },
+                        .Err(ConfigError { message }) => {
+                            ctrl.repl.last_err = message
+                            repl_disconnect_link(mut ctrl.repl, mut repl_tls)
+                            ctrl.repl.link_reconnect_at_ms = now_ms + REPL_RECONNECT_MS
+                        },
+                    }
+                } else {
+                    repl_queue_ping(mut ctrl.repl, now_ms)
+                }
+            },
+            .Ok(std.os.TcpConnectStart.InProgress(fd)) => {
+                ctrl.repl.link_fd_raw = std.os.into_raw(move fd)
+                ctrl.repl.link_state = .Connecting
+                ctrl.repl.link_last_io_ms = now_ms
+            },
+            .Err(err) => {
+                ctrl.repl.last_err = err.kind.message()
+                ctrl.repl.link_reconnect_at_ms = now_ms + REPL_RECONNECT_MS
+            },
+        }
+        return
+    }
+    if ctrl.repl.link_fd_raw < 0 {
+        ctrl.repl.link_state = .Idle
+        ctrl.repl.link_reconnect_at_ms = now_ms + REPL_RECONNECT_MS
+        return
+    }
+    if repl_link_is_timed_out(ctrl.repl, now_ms) {
+        ctrl.repl.last_err = "replication link timed out"
+        repl_disconnect_link(mut ctrl.repl, mut repl_tls)
+        ctrl.repl.link_reconnect_at_ms = now_ms + REPL_RECONNECT_MS
+        return
+    }
+    let fd = std.os.from_raw(ctrl.repl.link_fd_raw)
+    let drop_link = false
+    if ctrl.repl.link_state is .Connecting {
+        let done = try { std.sys.Net.connect_finish(fd)?; true } catch {
+            err => {
+                if !(err.kind is .WouldBlock || err.is_interrupted()) { drop_link = true; ctrl.repl.last_err = err.kind.message() }
+                false
+            },
+        }
+        if done {
+            if ctrl.repl.tls_replication {
+                let tls_res: Result<ReplTls, ConfigError> = try { .Ok(repl_tls_start(ctrl.repl.master_host, ctrl.repl.tls_ca_cert_file)?) } catch { e => .Err(e) }
+                match move tls_res {
+                    .Ok(rt) => {
+                        let prev = std.mem.replace(mut repl_tls, move rt)
+                        repl_tls_close(move prev)
+                        ctrl.repl.link_state = .TlsHandshaking
+                        ctrl.repl.link_last_io_ms = now_ms
+                    },
+                    .Err(ConfigError { message }) => {
+                        ctrl.repl.last_err = message
+                        drop_link = true
+                    },
+                }
+            } else {
+                repl_queue_ping(mut ctrl.repl, now_ms)
+            }
+        }
+    } else if ctrl.repl.tls_replication {
+        if !(ctrl.repl.link_state is .TlsHandshaking) && !ctrl.repl.link_tx.is_empty() {
+            if !repl_tls_seal(mut repl_tls, mut ctrl.repl.link_tx, mut ctrl.repl.link_wire_tx) {
+                drop_link = true
+            }
+        }
+        if !drop_link && ctrl.repl.link_state is .TlsHandshaking {
+            let wire_in = std.bytes.Bytes.new()
+            let got = try { std.sys.Net.recv_upto(fd, mut wire_in, REPL_STREAM_CHUNK)? } catch {
+                err => {
+                    if !(err.kind is .WouldBlock || err.is_interrupted()) { drop_link = true }
+                    0
+                },
+            }
+            if !drop_link {
+                if got > 0 { ctrl.repl.link_last_io_ms = now_ms }
+                let st = repl_tls_step(mut repl_tls, wire_in, mut ctrl.repl.link_rx, mut ctrl.repl.link_wire_tx)
+                if st is .Error || st is .PeerClosed {
+                    ctrl.repl.last_err = "TLS handshake with master failed"
+                    drop_link = true
+                } else if st is .Established {
+                    repl_queue_ping(mut ctrl.repl, now_ms)
+                    let _ = repl_tls_seal(mut repl_tls, mut ctrl.repl.link_tx, mut ctrl.repl.link_wire_tx)
+                }
+            }
+        } else if !drop_link {
+            let wire_in = std.bytes.Bytes.new()
+            let eof = false
+            let got = try {
+                let n = std.sys.Net.recv_upto(fd, mut wire_in, REPL_STREAM_CHUNK)?
+                if n == 0 { eof = true }
+                n
+            } catch {
+                err => {
+                    if !(err.kind is .WouldBlock || err.is_interrupted()) { drop_link = true }
+                    0
+                },
+            }
+            if eof { drop_link = true }
+            else if !drop_link && got > 0 {
+                ctrl.repl.link_last_io_ms = now_ms
+                let st = repl_tls_step(mut repl_tls, wire_in, mut ctrl.repl.link_rx, mut ctrl.repl.link_wire_tx)
+                if st is .Error || st is .PeerClosed { drop_link = true }
+            }
+        }
+        if !drop_link && ctrl.repl.link_wire_tx_off < ctrl.repl.link_wire_tx.len() {
+            let sent = try { std.sys.Net.send_from(fd, ctrl.repl.link_wire_tx, ctrl.repl.link_wire_tx_off)? } catch {
+                err => {
+                    if !(err.kind is .WouldBlock || err.is_interrupted()) { drop_link = true }
+                    0
+                },
+            }
+            if sent > 0 { ctrl.repl.link_last_io_ms = now_ms }
+            ctrl.repl.link_wire_tx_off += sent
+            if ctrl.repl.link_wire_tx_off >= ctrl.repl.link_wire_tx.len() {
+                ctrl.repl.link_wire_tx.clear()
+                ctrl.repl.link_wire_tx_off = 0
+            }
+        }
+    } else {
+        if ctrl.repl.link_tx_off < ctrl.repl.link_tx.len() {
+            let sent = try { std.sys.Net.send_from(fd, ctrl.repl.link_tx, ctrl.repl.link_tx_off)? } catch {
+                err => {
+                    if !(err.kind is .WouldBlock || err.is_interrupted()) { drop_link = true }
+                    0
+                },
+            }
+            if sent > 0 { ctrl.repl.link_last_io_ms = now_ms }
+            ctrl.repl.link_tx_off += sent
+            if ctrl.repl.link_tx_off >= ctrl.repl.link_tx.len() {
+                ctrl.repl.link_tx.clear()
+                ctrl.repl.link_tx_off = 0
+            }
+        }
+        if !drop_link {
+            let eof = false
+            let got = try {
+                let n = std.sys.Net.recv_upto(fd, mut ctrl.repl.link_rx, REPL_STREAM_CHUNK)?
+                if n == 0 { eof = true }
+                n
+            } catch {
+                err => {
+                    if !(err.kind is .WouldBlock || err.is_interrupted()) { drop_link = true }
+                    0
+                },
+            }
+            if eof { drop_link = true }
+            else if got > 0 { ctrl.repl.link_last_io_ms = now_ms }
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    if drop_link {
+        repl_disconnect_link(mut ctrl.repl, mut repl_tls)
+        ctrl.repl.link_reconnect_at_ms = now_ms + REPL_RECONNECT_MS
+        return
+    }
+    if ctrl.repl.link_state is .PingSent || ctrl.repl.link_state is .AuthSent || ctrl.repl.link_state is .ReplconfSent || ctrl.repl.link_state is .PsyncSent {
+        let nl = for i in 0..ctrl.repl.link_rx.len() { if ctrl.repl.link_rx.view_of()[i] == '\n' { break i } } else { std.u64.MAX }
+        if nl == std.u64.MAX { return }
+        let line = ctrl.repl.link_rx.view_range(0, nl).to_vec()
+        ctrl.repl.link_rx.consume(nl + 1)
+        if ctrl.repl.link_state is .PingSent {
+            if !ctrl.repl.masterauth.is_empty() {
+                if !ctrl.repl.masteruser.is_empty() {
+                    ctrl.repl.link_tx.push_str("*3\r\n$4\r\nAUTH\r\n")
+                    let u: [u8] = ctrl.repl.masteruser
+                    let pw: [u8] = ctrl.repl.masterauth
+                    ctrl.repl.link_tx.push_str("$$${u.len()}\r\n")
+                    ctrl.repl.link_tx.push_bytes(u)
+                    ctrl.repl.link_tx.push_str("\r\n$$${pw.len()}\r\n")
+                    ctrl.repl.link_tx.push_bytes(pw)
+                    ctrl.repl.link_tx.push_str("\r\n")
+                } else {
+                    ctrl.repl.link_tx.push_str("*2\r\n$4\r\nAUTH\r\n")
+                    let pw: [u8] = ctrl.repl.masterauth
+                    ctrl.repl.link_tx.push_str("$$${pw.len()}\r\n")
+                    ctrl.repl.link_tx.push_bytes(pw)
+                    ctrl.repl.link_tx.push_str("\r\n")
+                }
+                ctrl.repl.link_state = .AuthSent
+            } else {
+                let lp = if ctrl.repl.replica_announce_port > 0u16 { ctrl.repl.replica_announce_port } else { ctrl.listen_port }
+                let ps = "$lp"
+                ctrl.repl.link_tx.push_str("*3\r\n$8\r\nREPLCONF\r\n$14\r\nlistening-port\r\n$$${ps.len()}\r\n$ps\r\n")
+                ctrl.repl.link_state = .ReplconfSent
+            }
+        } else if ctrl.repl.link_state is .AuthSent {
+            if line.is_empty() || line[0] != '+' {
+                ctrl.repl.last_err = "AUTH rejected by master"
+                repl_disconnect_link(mut ctrl.repl, mut repl_tls)
+                ctrl.repl.link_reconnect_at_ms = now_ms + REPL_RECONNECT_MS
+                return
+            }
+            let lp = if ctrl.repl.replica_announce_port > 0u16 { ctrl.repl.replica_announce_port } else { ctrl.listen_port }
+            let ps = "$lp"
+            ctrl.repl.link_tx.push_str("*3\r\n$8\r\nREPLCONF\r\n$14\r\nlistening-port\r\n$$${ps.len()}\r\n$ps\r\n")
+            ctrl.repl.link_state = .ReplconfSent
+        } else if ctrl.repl.link_state is .ReplconfSent {
+            let rid = if ctrl.repl.master_replid == REPL_ID_ZERO { "?" } else { ctrl.repl.master_replid }
+            let off_s = "${ctrl.repl.master_offset}"
+            ctrl.repl.link_tx.push_str("*3\r\n$5\r\nPSYNC\r\n$$${rid.len()}\r\n$rid\r\n$$${off_s.len()}\r\n$off_s\r\n")
+            ctrl.repl.link_state = .PsyncSent
+        } else if ctrl.repl.link_state is .PsyncSent {
+            if line.len() >= 12 && std.bytes.eq(line[0..12], "+FULLRESYNC ") {
+                let sp = for i in 12..line.len() { if line[i] == ' ' { break i } } else { line.len() }
+                let id_str = try { std.bytes.to_str(line[12..sp])?.clone() } catch { std.Malformed { .. } => REPL_ID_ZERO.clone() }
+                let off_end = if line.len() > 0 && line[line.len() - 1] == '\r' { line.len() - 1 } else { line.len() }
+                let off_val = if sp + 1 < off_end {
+                    try { integer(line[sp + 1..off_end])? } catch { InvalidInteger {} => 0 }
+                } else { 0 }
+                ctrl.repl.master_replid = id_str
+                ctrl.repl.master_offset = off_val
+                ctrl.repl.link_rdb_path = ""
+                ctrl.repl.link_rdb_need = 0
+                ctrl.repl.link_rdb_got = 0
+                ctrl.repl.link_state = .ReceivingRdb
+            } else if line.len() >= 10 && std.bytes.eq(line[0..10], "+CONTINUE ") {
+                ctrl.repl.link_state = .Streaming
+            } else {
+                repl_disconnect_link(mut ctrl.repl, mut repl_tls)
+                ctrl.repl.link_reconnect_at_ms = now_ms + REPL_RECONNECT_MS
+            }
+        }
+    } else if ctrl.repl.link_state is .ReceivingRdb {
+        if ctrl.repl.link_rdb_path.is_empty() && ctrl.repl.link_rdb_need == 0 {
+            let nl = for i in 0..ctrl.repl.link_rx.len() { if ctrl.repl.link_rx.view_of()[i] == '\n' { break i } } else { std.u64.MAX }
+            if nl == std.u64.MAX { return }
+            let end = if nl > 0 && ctrl.repl.link_rx.view_of()[nl - 1] == '\r' { nl - 1 } else { nl }
+            if end < 2 || ctrl.repl.link_rx.view_of()[0] != '$' {
+                repl_disconnect_link(mut ctrl.repl, mut repl_tls)
+                ctrl.repl.link_reconnect_at_ms = now_ms + REPL_RECONNECT_MS
+                return
+            }
+            let sz_i = try { integer(ctrl.repl.link_rx.view_range(1, end))? } catch { InvalidInteger {} => -1 }
+            if sz_i < 0 {
+                repl_disconnect_link(mut ctrl.repl, mut repl_tls)
+                ctrl.repl.link_reconnect_at_ms = now_ms + REPL_RECONNECT_MS
+                return
+            }
+            ctrl.repl.link_rdb_need = sz_i.to_u64()
+            ctrl.repl.link_rx.consume(nl + 1)
+            if ctrl.repl.link_rdb_need == 0 {
+                // Empty RDB payload transitions straight to streaming without opening a temp file.
+                ctrl.repl.link_db = 0u8
+                ctrl.repl.link_state = .Streaming
+                return
+            }
+            ctrl.file_op_seq += 1
+            ctrl.repl.link_rdb_path = rdb_join_path(ctrl.rdb_dir, "repl_recv_${ctrl.file_op_seq}.rdb")
+        }
+        let rem = ctrl.repl.link_rdb_need - ctrl.repl.link_rdb_got
+        if rem > 0 && !ctrl.repl.link_rx.is_empty() {
+            let take = if ctrl.repl.link_rx.len() < rem { ctrl.repl.link_rx.len() } else { rem }
+            let wr_ok = try {
+                let rfd = std.sys.Fs.open(ctrl.repl.link_rdb_path, .Append)?
+                defer std.sys.Fs.close_quiet(move rfd)
+                std.sys.Fs.write_all(rfd, ctrl.repl.link_rx.view_range(0, take))?
+                true
+            } catch { std.sys.IoError { .. } => false }
+            if !wr_ok {
+                repl_disconnect_link(mut ctrl.repl, mut repl_tls)
+                ctrl.repl.link_reconnect_at_ms = now_ms + REPL_RECONNECT_MS
+                return
+            }
+            ctrl.repl.link_rx.consume(take)
+            ctrl.repl.link_rdb_got += take
+        }
+        if ctrl.repl.link_rdb_got >= ctrl.repl.link_rdb_need {
+            // Load into a fresh Store atomically so old data survives any RDB error.
+            let fresh = Store { sip_key: store.sip_key, max_memory: store.max_memory, eviction: store.eviction, is_replica: true }
+            let fresh_extra: Vec<Store> = []
+            let fresh_funcs: Vec<FuncAofEntry> = []
+            let load_ok = try {
+                rdb_load_file(ctrl.repl.link_rdb_path, mut fresh, mut fresh_extra, mut fresh_funcs, now_ms, now_ms + wall_offset_ms)?
+                true
+            } catch {
+                RdbError { message } => { ctrl.repl.last_err = message; false },
+            }
+            std.sys.Fs.remove(ctrl.repl.link_rdb_path) ?? ()
+            ctrl.repl.link_rdb_path = ""
+            let registry = ScriptRegistry {}
+            if load_ok {
+                let errs = scripts_restore_from_aof(mut registry, fresh.sip_key, fresh_funcs)
+                if !errs.is_empty() {
+                    ctrl.repl.last_err = errs[0].clone()
+                    load_ok = false
+                }
+            }
+            if load_ok && aof_enabled(aof) {
+                let old_funcs = std.mem.replace(mut aof.funcs, move fresh_funcs)
+                try {
+                    install_aof_snapshot(mut aof, fresh, fresh_extra, now_ms, now_ms + wall_offset_ms)?
+                } catch {
+                    AofError { message } => {
+                        aof.funcs = move old_funcs
+                        ctrl.repl.last_err = message
+                        load_ok = false
+                    },
+                }
+            }
+            if !load_ok {
+                repl_disconnect_link(mut ctrl.repl, mut repl_tls)
+                ctrl.repl.link_reconnect_at_ms = now_ms + REPL_RECONNECT_MS
+                return
+            }
+            ctrl.scripts = move registry
+            repl_set_replica_flag(mut fresh, mut fresh_extra, true)
+            store = move fresh
+            ctrl.extra_dbs = move fresh_extra
+            ctrl.repl.link_db = 0u8
+            ctrl.repl.link_state = .Streaming
+        }
+    } else if ctrl.repl.link_state is .Streaming && !ctrl.repl.link_rx.is_empty() {
+        let before = ctrl.repl.master_offset
+        if !repl_apply_master_stream(mut store, mut aof, mut pubsub, mut ctrl, now_ms, wall_offset_ms, stats) {
+            repl_disconnect_link(mut ctrl.repl, mut repl_tls)
+            ctrl.repl.link_reconnect_at_ms = now_ms + REPL_RECONNECT_MS
+        } else if before != ctrl.repl.master_offset {
+            let off = "${ctrl.repl.master_offset}"
+            ctrl.repl.link_tx.push_str("*3\r\n$8\r\nREPLCONF\r\n$3\r\nACK\r\n")
+            bulk(mut ctrl.repl.link_tx, off)
+        }
+    }
+}
+
+test "ReplBacklog dormant zero-alloc, eviction, partial resync, and promotion" {
+    let b = ReplBacklog { max_bytes: 16 }
+    // Dormant backlog ignores appends with zero allocations.
+    backlog_append(mut b, "ignored payload")
+    assert b.segments.is_empty() && b.tail_offset == 0
+
+    b.active = true
+    b.replid = "1111111111111111111111111111111111111111"
+    backlog_append(mut b, "0123456789")
+    backlog_append(mut b, "abcdefghij")
+    assert b.tail_offset == 20 && b.base_offset == 4
+    assert !backlog_can_partial(b, b.replid, 0)
+    assert backlog_can_partial(b, b.replid, 4)
+    let out = std.bytes.Bytes.new()
+    assert backlog_read_from(b, 10, 10, mut out) == 10
+    assert std.bytes.eq(out, "abcdefghij")
+
+    backlog_rotate_id(mut b, "2222222222222222222222222222222222222222")
+    assert backlog_can_partial(b, "1111111111111111111111111111111111111111", 20)
+    assert !backlog_can_partial(b, "1111111111111111111111111111111111111111", 22)
+}
+
+test "replication: read-only enforcement, from_master bypass, PSYNC CONTINUE, ROLE, WAIT/WAITAOF, and malformed drop" {
+    provide { std.sys.MemFs() } {
+        let store = Store {}
+        let ctrl = ServerControl {}
+        let pubsub = PubSub {}
+        let aof = aof_disabled()
+        defer aof_close(move aof)
+        ctrl.repl.backlog.active = true
+        ctrl.repl.backlog.replid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let s = Session { id: 1 }
+        let out = std.bytes.Bytes.new()
+        let b = std.bytes.Bytes.new()
+        let sp: Vec<Span> = []
+
+        // Master ROLE and PSYNC partial resync.
+        b.clear(); sp.clear(); out.clear()
+        for p in ["SET", "k1", "v1"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 1000, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == "+OK\r\n" && s.last_write_offset > 0
+        let rep_s = Session { id: 2 }
+        b.clear(); sp.clear(); out.clear()
+        for p in ["PSYNC", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "0"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut rep_s, mut aof, mut pubsub, b, sp, 10, 1000, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == "+CONTINUE aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n"
+
+        // WAIT wakes immediately on REPLCONF ACK.
+        b.clear(); sp.clear(); out.clear()
+        for p in ["WAIT", "1", "500"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s, mut aof, mut pubsub, b, sp, 10, 1000, ServerStats {}, mut ctrl, mut out)
+        assert s.blocked && ctrl.repl.waiters.len() == 1
+        let ack_s = "${s.last_write_offset}"
+        b.clear(); sp.clear(); out.clear()
+        for p in ["REPLCONF", "ACK", ack_s] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut rep_s, mut aof, mut pubsub, b, sp, 15, 1000, ServerStats {}, mut ctrl, mut out)
+        assert ctrl.repl.waiters.is_empty() && ctrl.blocked.wake_replies.len() == 1
+        assert std.bytes.eq(ctrl.blocked.wake_replies[0].payload, ":1\r\n")
+
+        // Replica read-only refusal and from_master bypass.
+        ctrl.repl.is_replica = true
+        ctrl.repl.master_host = "127.0.0.1"
+        ctrl.repl.master_port = 6379u16
+        s.blocked = false
+        b.clear(); sp.clear(); out.clear()
+        for p in ["SET", "ro", "fail"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut s, mut aof, mut pubsub, b, sp, 20, 1000, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()?.starts_with("-READONLY")
+        ctrl.repl.link_rx.clear()
+        ctrl.repl.link_rx.push_str("*3\r\n$3\r\nSET\r\n$2\r\nro\r\n$2\r\nok\r\n")
+        assert repl_apply_master_stream(mut store, mut aof, mut pubsub, mut ctrl, 20, 1000, ServerStats {})
+        assert lookup(mut store, "ro", 20) is .Some(_)
+
+        // Malformed master command drops stream cleanly.
+        ctrl.repl.link_rx.clear()
+        ctrl.repl.link_rx.push_str("*1\r\n$11\r\nBOGUSCMDXYZ\r\n")
+        assert !repl_apply_master_stream(mut store, mut aof, mut pubsub, mut ctrl, 20, 1000, ServerStats {})
+    }
+}
+
+test "replication fixes: large RDB uses repl_pushes, timeout checks real IO, and tls refuses plaintext" {
+    provide { std.os.Libc, std.sys.MemFs(), std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimNetStore(), std.sim.SimClock, std.sim.SimRandom, std.sim.SimNet } {
+        let store = Store {}
+        let ctrl = ServerControl {}
+        let pubsub = PubSub {}
+        let aof = aof_disabled()
+        defer aof_close(move aof)
+        ctrl.rdb_dir = "/tmp_repl_fix"
+        std.sys.Fs.make_dir_all(ctrl.rdb_dir)?
+        // Store a > 512 KiB string so the snapshot exceeds pubsub_limit (512 KiB).
+        let big: Vec<u8> = Vec.filled(600000, 'x')
+        set(mut store, "bigkey", big, NO_EXPIRY, 10)
+        ctrl.repl.backlog.active = true
+        ctrl.repl.backlog.replid = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        ctrl.repl.replicas.push(ReplicaConn { client_id: 99, state: REPL_STATE_SENDING_RDB, last_ack_ms: 10 })
+        ctrl.repl.has_replicas = true
+        ctrl.repl.rdb_snapshot_pending = true
+        // Drive ticks until snapshot finishes streaming into repl_pushes.
+        let total_rdb: u64 = 0
+        for tick in 0..20 {
+            repl_tick_master_streams(mut ctrl, store, aof, 10 + tick.to_i64(), 1000)
+            for rp in ctrl.repl.repl_pushes { total_rdb += rp.payload.len() }
+            ctrl.repl.repl_pushes.clear()
+        }
+        assert total_rdb > 524288
+        assert pubsub.raw_pushes.is_empty()
+        assert ctrl.repl.rdb_snapshot_path.is_empty()
+
+        // Timeout fires when no real IO occurred for repl_timeout_s.
+        ctrl.repl.repl_timeout_s = 10
+        ctrl.repl.link_last_io_ms = 1000
+        assert !repl_link_is_timed_out(ctrl.repl, 10999)
+        assert repl_link_is_timed_out(ctrl.repl, 11000)
+
+        // TLS replication without a CA cert refuses to connect in plaintext.
+        ctrl.repl.is_replica = true
+        ctrl.repl.tls_replication = true
+        ctrl.repl.tls_ca_cert_file = ""
+        ctrl.repl.master_host = "127.0.0.1"
+        ctrl.repl.master_port = 6399u16
+        ctrl.repl.link_connect_req = true
+        let rtls: ReplTls = .Closed
+        defer repl_tls_close(move rtls)
+        repl_tick(mut ctrl, mut store, mut aof, mut pubsub, mut rtls, 100, 1000, ServerStats {})
+        assert ctrl.repl.link_fd_raw < 0 && !ctrl.repl.last_err.is_empty()
+    }
+}

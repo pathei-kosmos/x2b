@@ -1,0 +1,319 @@
+namespace x2b
+
+// Session state, ServerControl configuration, transactions, watches, and lazy freeing.
+
+const TX_MAX_CMDS: u64 = 1024
+priv const WATCH_MAX_KEYS: u64 = 256
+priv const LAZY_FREE_MIN_BYTES: u64 = 4096
+
+priv enum LazyFreeItem {
+    StoreDrop(Store)
+    HashDrop(HashVal)
+    ListDrop(ListVal)
+    SetDrop(SetVal)
+    ZSetDrop(ZSetVal)
+    StreamDrop(StreamVal)
+    VSetDrop(VSetVal)
+    ArrayDrop(ArrayVal)
+}
+
+@cold
+priv fn remove_slot_lazy(mut store: Store, mut ctrl: ServerControl, entry_idx: u64, slot: u64) {
+    let e = store.entries[entry_idx]
+    let vw = e.val_word
+    match e.meta.kind() {
+        .Hash => {
+            if store.hashes[vw].byte_cost >= LAZY_FREE_MIN_BYTES {
+                let oc = store.hashes[vw].byte_cost
+                let of = store.hashes[vw].field_exp_count
+                let dropped = std.mem.replace(mut store.hashes[vw], HashVal { byte_cost: oc, field_exp_count: of })
+                ctrl.lazy_free.push(.HashDrop(move dropped))
+            }
+        },
+        .List => {
+            if store.lists[vw].byte_cost >= LAZY_FREE_MIN_BYTES {
+                let oc = store.lists[vw].byte_cost
+                let dropped = std.mem.replace(mut store.lists[vw], ListVal { byte_cost: oc })
+                ctrl.lazy_free.push(.ListDrop(move dropped))
+            }
+        },
+        .Set => {
+            if store.sets[vw].byte_cost >= LAZY_FREE_MIN_BYTES {
+                let oc = store.sets[vw].byte_cost
+                let prev_exp = store.sets[vw].member_exp_count
+                let dropped = std.mem.replace(mut store.sets[vw], SetVal { byte_cost: oc })
+                note_set_exp_transition(mut store, prev_exp, 0)
+                ctrl.lazy_free.push(.SetDrop(move dropped))
+            }
+        },
+        .ZSet => {
+            if store.zsets[vw].byte_cost >= LAZY_FREE_MIN_BYTES {
+                let oc = store.zsets[vw].byte_cost
+                let dropped = std.mem.replace(mut store.zsets[vw], ZSetVal { byte_cost: oc })
+                ctrl.lazy_free.push(.ZSetDrop(move dropped))
+            }
+        },
+        .Stream => {
+            if store.streams[vw].byte_cost >= LAZY_FREE_MIN_BYTES {
+                let oc = store.streams[vw].byte_cost
+                let dropped = std.mem.replace(mut store.streams[vw], StreamVal { byte_cost: oc })
+                ctrl.lazy_free.push(.StreamDrop(move dropped))
+            }
+        },
+        .VectorSet => {
+            if store.vsets[vw].byte_cost >= LAZY_FREE_MIN_BYTES {
+                let oc = store.vsets[vw].byte_cost
+                let dropped = std.mem.replace(mut store.vsets[vw], VSetVal { dim: 1u32, byte_cost: oc })
+                ctrl.lazy_free.push(.VSetDrop(move dropped))
+            }
+        },
+        .Array => {
+            if store.arrays[vw].byte_cost >= LAZY_FREE_MIN_BYTES {
+                let oc = store.arrays[vw].byte_cost
+                let dropped = std.mem.replace(mut store.arrays[vw], ArrayVal { byte_cost: oc })
+                ctrl.lazy_free.push(.ArrayDrop(move dropped))
+            }
+        },
+        _ => (),
+    }
+    remove_slot_and_shrink(mut store, entry_idx, slot)
+}
+
+@cold
+priv fn lazy_free_tick(mut ctrl: ServerControl) {
+    if ctrl.lazy_free.is_empty() { return }
+    let last = ctrl.lazy_free.len() - 1
+    let item = std.mem.replace(mut ctrl.lazy_free[last], .ListDrop(ListVal {}))
+    ctrl.lazy_free.truncate(last)
+    match move item {
+        .StoreDrop(st) => {
+            let step: u64 = 256
+            if st.hashes.len() > step { st.hashes.truncate(st.hashes.len() - step) } else { st.hashes.clear() }
+            if st.lists.len() > step { st.lists.truncate(st.lists.len() - step) } else { st.lists.clear() }
+            if st.sets.len() > step { st.sets.truncate(st.sets.len() - step) } else { st.sets.clear() }
+            if st.zsets.len() > step { st.zsets.truncate(st.zsets.len() - step) } else { st.zsets.clear() }
+            if st.streams.len() > step { st.streams.truncate(st.streams.len() - step) } else { st.streams.clear() }
+            if st.vsets.len() > step { st.vsets.truncate(st.vsets.len() - step) } else { st.vsets.clear() }
+            if st.arrays.len() > step { st.arrays.truncate(st.arrays.len() - step) } else { st.arrays.clear() }
+            if st.entries.len() > step { st.entries.truncate(st.entries.len() - step) } else { st.entries.clear() }
+            let still_has = !st.entries.is_empty() || !st.hashes.is_empty() || !st.lists.is_empty() || !st.sets.is_empty() || !st.zsets.is_empty() || !st.streams.is_empty() || !st.vsets.is_empty() || !st.arrays.is_empty()
+            if still_has {
+                if ctrl.lazy_free.is_empty() {
+                    ctrl.lazy_free.push(.StoreDrop(move st))
+                } else {
+                    let prev_front = std.mem.replace(mut ctrl.lazy_free[0], .StoreDrop(move st))
+                    ctrl.lazy_free.push(move prev_front)
+                }
+            }
+        },
+        _ => (),
+    }
+}
+
+priv fn flush_store(mut store: Store, async_free: bool, mut queue: Vec<LazyFreeItem>) {
+    let old = flush_data(mut store)
+    if async_free && !old.entries.is_empty() { queue.push(.StoreDrop(move old)) }
+}
+
+@derive(Copy)
+struct WatchedKey {
+    db: u8,
+    key_hash: u64,
+    version: u64,
+    flush_epoch: u64,
+    key_off: u64,
+    key_len: u64,
+}
+
+const LAT_HIST_BUCKETS: u64 = 16
+
+struct CmdStats {
+    calls: [u64; 312] = [0u64; 312],
+    usec: [u64; 312] = [0u64; 312],
+    rejected: [u64; 312] = [0u64; 312],
+    failed: [u64; 312] = [0u64; 312],
+    hist: [u64; 4992] = [0u64; 4992],
+}
+
+@derive(Copy)
+enum ReplyMode {
+    On,
+    Off,
+    Skip,
+    SkipNext,
+}
+
+struct ServerControl {
+    shutdown_requested: bool = false,
+    requirepass: str = "",
+    limits: Limits = Limits {},
+    idle_timeout_ms: i64 = 0,
+    max_clients: u64 = DEFAULT_MAX_CLIENTS,
+    notify_flags: u32 = 0u32,
+    slowlog_threshold_us: i64 = 10000,
+    slowlog_max_len: u64 = 128,
+    slowlog_next_id: u64 = 0,
+    slowlog_head: u64 = 0,
+    slowlog: Vec<SlowLogEntry> = [],
+    pause_until_ms: i64 = 0,
+    pause_write_only: bool = false,
+    kill_ids: Vec<u64> = [],
+    clients_meta: Vec<ClientMeta> = [],
+    extra_dbs: Vec<Store> = [],
+    blocked: BlockRegistry = BlockRegistry {},
+    acl: AclState = AclState {},
+    rdb_dir: str = ".",
+    rdb_filename: str = "",
+    rdb_save_rules: Vec<SaveRule> = [],
+    rdb_crc_table: Vec<u64> = [],
+    bind_host: str = "127.0.0.1",
+    listen_port: u16 = 6380u16,
+    extra_binds: Vec<str> = [],
+    tls_port: u16 = 0u16,
+    tls_cert_file: str = "",
+    tls_key_file: str = "",
+    tls_reload_pending: bool = false,
+    unixsocket: str = "",
+    unixsocketperm: u32 = 0o700u32,
+    backup_dirname: str = "backups",
+    backup_sealed_ttl_s: i64 = 0,
+    backup: BackupState = BackupState {},
+    repl: ReplState = ReplState {},
+    migrate: MigrateState = MigrateState {},
+    dirty_changes: u64 = 0,
+    last_save_sec: i64 = 0,
+    rdb_save_seq: u64 = 0,
+    last_bgsave_ok: bool = true,
+    last_rdb_err: str = "",
+    last_acl_err: str = "",
+    last_config_err: str = "",
+    bgsave_start_dirty: u64 = 0,
+    bgsave_requested: bool = false,
+    bgsave_scheduled: bool = false,
+    bgsave_inflight: bool = false,
+    rdb_save_pending: bool = false,
+    deferred_wake_keys: Vec<Vec<u8>> = [],
+    deferred_wake_dbs: Vec<u8> = [],
+    in_lua: bool = false,
+    scripts: ScriptRegistry = ScriptRegistry {},
+    lazy_free: Vec<LazyFreeItem> = [],
+    config_path: str = "",
+    config_rewrite_pending: bool = false,
+    aof_path: str = "",
+    aof_filename: str = "appendonly.aof",
+    appendonly_toggle: Option<bool> = .None,
+    acl_file: str = "",
+    acl_save_pending: bool = false,
+    acl_load_pending: bool = false,
+    file_op_seq: u64 = 0,
+    protected_mode: bool = true,
+    has_non_loopback_bind: bool = false,
+    latency_threshold_ms: i64 = 0,
+    latency_events: Vec<LatencyEvent> = [],
+    active_expire_enabled: bool = true,
+    hotkeys: HotkeysState = HotkeysState {},
+    cmd_stats: CmdStats = CmdStats {},
+    cluster: ClusterState = ClusterState {},
+}
+
+@derive(Copy)
+enum CachingOverride {
+    Default,
+    Yes,
+    No,
+}
+
+struct Session {
+    id: u64 = 1,
+    name: Vec<u8> = [],
+    user: Vec<u8> = [],
+    proto: Proto = .Resp2,
+    db: u8 = 0u8,
+    closing: bool = false,
+    authenticated: bool = true,
+    plain: bool = true,
+    blocked: bool = false,
+    in_exec: bool = false,
+    monitoring: bool = false,
+    tracking: bool = false,
+    tracking_bcast: bool = false,
+    tracking_optin: bool = false,
+    tracking_optout: bool = false,
+    caching_next: CachingOverride = .Default,
+    reply_mode: ReplyMode = .On,
+    no_evict: bool = false,
+    no_touch: bool = false,
+    asking: bool = false,
+    readonly: bool = false,
+    tx_slot: i32 = -1,
+    sub_count: u64 = 0,
+    in_multi: bool = false,
+    multi_dirty: bool = false,
+    tx_buf: std.bytes.Bytes = std.bytes.Bytes.new(),
+    tx_spans: Vec<Span> = [],
+    tx_cmd_ends: Vec<u64> = [],
+    watched: Vec<WatchedKey> = [],
+    watched_dbs: u16 = 0u16,
+    watch_buf: std.bytes.Bytes = std.bytes.Bytes.new(),
+    last_write_offset: u64 = 0,
+    replica_port: u16 = 0u16,
+    from_master: bool = false,
+}
+
+@derive(Copy)
+struct ServerStats {
+    clients: u64 = 0,
+    uptime_s: i64 = 0,
+    wall_us: i64 = 0,
+}
+
+priv fn session_clear_watches_dbs(mut store: Store, mut ctrl: ServerControl, mut session: Session) {
+    if !session.watched.is_empty() {
+        for wk in session.watched {
+            if wk.db == 0u8 {
+                watch_unregister_hash(mut store, wk.key_hash)
+            } else {
+                let slot = (wk.db - 1u8).to_u64()
+                if slot < ctrl.extra_dbs.len() {
+                    watch_unregister_hash(mut ctrl.extra_dbs[slot], wk.key_hash)
+                }
+            }
+        }
+        session.watched.clear()
+        session.watch_buf.clear()
+    }
+    if session.watched_dbs != 0u16 {
+        for d in 0..16 {
+            let bit = 1u16 << d.to_u16()
+            if (session.watched_dbs & bit) != 0u16 {
+                if d == 0 {
+                    watch_release_client(mut store)
+                } else if (d - 1) < ctrl.extra_dbs.len() {
+                    watch_release_client(mut ctrl.extra_dbs[d - 1])
+                }
+            }
+        }
+        session.watched_dbs = 0u16
+    }
+}
+
+@inline
+fn session_refresh_plain(mut session: Session) {
+    session.plain = session.authenticated && session.sub_count == 0 && !session.in_multi && !session.blocked
+}
+
+priv fn session_clear_tx(mut session: Session) {
+    session.in_multi = false
+    session.multi_dirty = false
+    session.asking = false
+    session.tx_slot = -1
+    session.tx_buf.clear()
+    session.tx_spans.clear()
+    session.tx_cmd_ends.clear()
+    session_refresh_plain(mut session)
+}
+
+fn session_cleanup(mut store: Store, mut ctrl: ServerControl, mut session: Session) {
+    session_clear_tx(mut session)
+    session_clear_watches_dbs(mut store, mut ctrl, mut session)
+}

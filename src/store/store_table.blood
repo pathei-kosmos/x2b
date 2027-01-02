@@ -1,0 +1,640 @@
+namespace x2b
+
+// SwissTable open-addressing hash table, incremental rehash, and compaction.
+
+fn store_allocated_bytes(store: Store) -> u64 {
+    let total = store.entries.cap() * 24 + store.slots.cap() * 4 + store.ctrl.cap() + store.old_slots.cap() * 4 + store.old_ctrl.cap() + store.exp_heap.cap() * 16
+    for chunk in store.pool.chunks {
+        total += chunk.data.cap()
+    }
+    for h in store.hashes {
+        total += hash_val_allocated_bytes(h)
+    }
+    for l in store.lists {
+        total += list_val_allocated_bytes(l)
+    }
+    for s in store.sets {
+        total += set_val_allocated_bytes(s)
+    }
+    for z in store.zsets {
+        total += zset_val_allocated_bytes(z)
+    }
+    for h in store.hlls {
+        total += hll_allocated_bytes(h)
+    }
+    for s in store.streams {
+        total += stream_allocated_bytes(s)
+    }
+    for vs in store.vsets {
+        total += vset_allocated_bytes(vs)
+    }
+    for a in store.arrays {
+        total += array_allocated_bytes(a)
+    }
+    total
+}
+
+@inline
+fn entry_hash_lo(store: Store, idx: u64) -> u64 {
+    store.entries[idx].meta.h32()
+}
+
+@inline
+fn entry_is_int(store: Store, idx: u64) -> bool {
+    store.entries[idx].meta.is_int()
+}
+
+@inline
+fn entry_int(store: Store, idx: u64) -> i64 {
+    store.entries[idx].val_word.to_i64()
+}
+
+@inline
+fn entry_bytes_val(store: Store, idx: u64) -> [u8] from { store } {
+    pool_slice(store.pool, ref_from_word(store.entries[idx].val_word))
+}
+
+fn entry_value_len(store: Store, idx: u64) -> u64 {
+    if entry_is_int(store, idx) {
+        i64_decimal_len(entry_int(store, idx))
+    } else {
+        ref_from_word(store.entries[idx].val_word).len()
+    }
+}
+
+fn wall_expiry(mono_end: i64, wall_offset_ms: i64) -> i64 {
+    if mono_end == NO_EXPIRY { return NO_EXPIRY }
+    try { mono_end.checked_add(wall_offset_ms)? } catch { std.Overflow {} => std.i64.MAX }
+}
+
+fn u64_digits(n: u64) -> u64 {
+    let v = n
+    let digits: u64 = 1
+    while v >= 10 {
+        v /= 10
+        digits += 1
+    }
+    digits
+}
+
+fn i64_decimal_len(v: i64) -> u64 {
+    if v == std.i64.MIN { return 20 }
+    if v < 0 {
+        1 + u64_digits((0 - v).to_u64())
+    } else {
+        u64_digits(v.to_u64())
+    }
+}
+
+fn value_reply_len(store: Store, idx: u64) -> u64 {
+    let e = store.entries[idx]
+    let vlen: u64 = if e.meta.is_int() {
+        i64_decimal_len(e.val_word.to_i64())
+    } else {
+        ref_from_word(e.val_word).len()
+    }
+    1 + u64_digits(vlen) + 2 + vlen + 2
+}
+
+@inline
+fn write_bulk_value(store: Store, idx: u64, mut out: std.bytes.Bytes) {
+    let e = store.entries[idx]
+    if e.meta.is_int() {
+        let v = e.val_word.to_i64()
+        let vlen = i64_decimal_len(v)
+        out.reserve(vlen + 24)
+        out.push_byte('$')
+        out.push_u64(vlen)
+        out.push_str("\r\n")
+        out.push_i64(v)
+        out.push_str("\r\n")
+    } else {
+        bulk(mut out, pool_slice(store.pool, ref_from_word(e.val_word)))
+    }
+}
+
+priv fn store_compact_memory(mut store: Store) -> u64 {
+    let before = store_allocated_bytes(store)
+    for i in 0..store.entries.len() {
+        let kref = store.entries[i].key_ref
+        if is_sparse_chunk(store.pool, kref) {
+            store.entries[i].key_ref = pool_relocate(mut store.pool, mut store.scratch, kref)
+        }
+        let k = store.entries[i].meta.kind()
+        if k is .StrBytes || k is .HashPacked || k is .ListPacked {
+            let vref = ref_from_word(store.entries[i].val_word)
+            if is_sparse_chunk(store.pool, vref) {
+                store.entries[i].val_word = pool_relocate(mut store.pool, mut store.scratch, vref).raw
+            }
+        }
+    }
+    store.compact_cursor = 0
+    store.scratch = []
+    store.scan_cow_buf = std.bytes.Bytes.new()
+    store.evicted_or_expired_keys = []
+    let after = store_allocated_bytes(store)
+    if before > after { before - after } else { 0 }
+}
+
+priv fn compact_step(mut store: Store) {
+    if store.pool.used_bytes <= store.pool.live_bytes * 2 + CHUNK_SIZE * 4 || store.entries.is_empty() {
+        return
+    }
+    if store.compact_cursor == 0 || store.compact_cursor > store.entries.len() {
+        store.compact_cursor = store.entries.len()
+    }
+    for _ in 0..64 {
+        if store.compact_cursor == 0 { break }
+        store.compact_cursor -= 1
+        let i = store.compact_cursor
+        let kref = store.entries[i].key_ref
+        if is_sparse_chunk(store.pool, kref) {
+            store.entries[i].key_ref = pool_relocate(mut store.pool, mut store.scratch, kref)
+        }
+        let k = store.entries[i].meta.kind()
+        if k is .StrBytes || k is .HashPacked || k is .ListPacked {
+            let vref = ref_from_word(store.entries[i].val_word)
+            if is_sparse_chunk(store.pool, vref) {
+                store.entries[i].val_word = pool_relocate(mut store.pool, mut store.scratch, vref).raw
+            }
+        }
+    }
+}
+
+// Dual-table invariant during incremental rehash: each live entry index lives in either
+// ctrl/slots or old_ctrl/old_slots, never both. Evacuated or deleted slots in old_ctrl are
+// marked CTRL_TOMB so open-address probes continue past them without shifting other entries.
+@overflow(wrap)
+priv fn table_delete_slot_in(mut ctrl: Vec<u8>, mut slots: Vec<u32>, cap: u64, entries: [Entry], slot: u64) {
+    let mask = cap - 1
+    let hole = slot
+    let scan = (hole + 1) & mask
+    while ctrl[scan] != CTRL_EMPTY {
+        let eidx = slots[scan].to_u64()
+        let home = entries[eidx].meta.h32() & mask
+        let dist_scan = (scan - home) & mask
+        let dist_hole = (scan - hole) & mask
+        if dist_scan >= dist_hole {
+            set_ctrl(mut ctrl, cap, hole, ctrl[scan])
+            slots[hole] = slots[scan]
+            hole = scan
+        }
+        scan = (scan + 1) & mask
+    }
+    set_ctrl(mut ctrl, cap, hole, CTRL_EMPTY)
+}
+
+priv fn table_clear_old(mut store: Store) {
+    store.old_ctrl = []
+    store.old_slots = []
+    store.old_cap = 0
+    store.old_count = 0
+    store.rehash_idx = 0
+}
+
+@overflow(wrap)
+priv fn table_insert_new(mut store: Store, entry_idx: u64, h32: u64) {
+    let cap = table_cap(store)
+    let mask = cap - 1
+    let tag = ctrl_tag(h32)
+    let empty_vec = std.simd.u8x32.splat(CTRL_EMPTY)
+    let pos = h32 & mask
+    let slot = pos
+    while true {
+        let group = std.simd.u8x32.load_slice(store.ctrl, pos)
+        let empties = std.simd.boolx32.bitmask(group == empty_vec)
+        if empties != 0u32 {
+            let bit = std.u32.trailing_zeros(empties).to_u64()
+            slot = (pos + bit) & mask
+            break
+        }
+        pos = (pos + 32) & mask
+    }
+    set_ctrl(mut store.ctrl, cap, slot, tag)
+    store.slots[slot] = entry_idx.to_u32()
+}
+
+priv fn table_rehash_step(mut store: Store, budget: u64) {
+    if store.old_cap == 0 { return }
+    let old_cap = store.old_cap
+    let steps: u64 = 0
+    while steps < budget && store.old_count > 0 && store.rehash_idx < old_cap {
+        let b = store.rehash_idx
+        if store.old_ctrl[b] >= 0x80u8 {
+            let eidx = store.old_slots[b].to_u64()
+            let h32 = store.entries[eidx].meta.h32()
+            table_insert_new(mut store, eidx, h32)
+            set_ctrl(mut store.old_ctrl, old_cap, b, CTRL_TOMB)
+            store.old_count -= 1
+        }
+        store.rehash_idx += 1
+        steps += 1
+    }
+    if store.old_count == 0 || store.rehash_idx >= old_cap {
+        table_clear_old(mut store)
+    }
+}
+
+priv fn table_rehash_finish(mut store: Store) {
+    if store.old_cap == 0 { return }
+    table_rehash_step(mut store, store.old_cap + 1)
+}
+
+@overflow(wrap)
+priv fn table_start_incremental_rehash(mut store: Store, new_cap: u64) {
+    let prev_cap = table_cap(store)
+    let new_ctrl: Vec<u8> = Vec.filled(new_cap + 32, CTRL_EMPTY)
+    let new_slots: Vec<u32> = Vec.filled(new_cap, 0u32)
+    store.old_ctrl = std.mem.replace(mut store.ctrl, move new_ctrl)
+    store.old_slots = std.mem.replace(mut store.slots, move new_slots)
+    store.old_cap = prev_cap
+    store.old_count = store.entries.len()
+    store.rehash_idx = 0
+    table_rehash_step(mut store, 64)
+}
+
+@overflow(wrap)
+priv fn table_rehash(mut store: Store, new_cap: u64) {
+    table_clear_old(mut store)
+    let cap: u64 = if new_cap < 32 { 32 } else { new_cap }
+    let ctrl: Vec<u8> = Vec.filled(cap + 32, CTRL_EMPTY)
+    let slots: Vec<u32> = Vec.filled(cap, 0u32)
+    let mask = cap - 1
+    let empty_vec = std.simd.u8x32.splat(CTRL_EMPTY)
+    for i in 0..store.entries.len() {
+        let h32 = store.entries[i].meta.h32()
+        let tag = ctrl_tag(h32)
+        let pos = h32 & mask
+        let slot = pos
+        while true {
+            let group = std.simd.u8x32.load_slice(ctrl, pos)
+            let empties = std.simd.boolx32.bitmask(group == empty_vec)
+            if empties != 0u32 {
+                let bit = std.u32.trailing_zeros(empties).to_u64()
+                slot = (pos + bit) & mask
+                break
+            }
+            pos = (pos + 32) & mask
+        }
+        set_ctrl(mut ctrl, cap, slot, tag)
+        slots[slot] = i.to_u32()
+    }
+    store.ctrl = move ctrl
+    store.slots = move slots
+}
+
+priv fn table_ensure_cap(mut store: Store) {
+    if store.old_cap > 0 {
+        table_rehash_step(mut store, 64)
+    }
+    let cap = table_cap(store)
+    if cap == 0 {
+        table_rehash(mut store, 32)
+    } else if (store.entries.len() + 1) * 4 > cap * 3 {
+        if store.old_cap > 0 {
+            table_rehash_finish(mut store)
+        }
+        if cap >= 4096 {
+            table_start_incremental_rehash(mut store, cap * 2)
+        } else {
+            table_rehash(mut store, cap * 2)
+        }
+    }
+}
+
+@cold
+@overflow(wrap)
+priv fn table_find_entry_old(store: Store, key: [u8], h32: u64) -> Option<FoundSlot> {
+    let cap = store.old_cap
+    let mask = cap - 1
+    let tag = ctrl_tag(h32)
+    let tag_vec = std.simd.u8x32.splat(tag)
+    let empty_vec = std.simd.u8x32.splat(CTRL_EMPTY)
+    let pos = h32 & mask
+    let scanned: u64 = 0
+    while scanned < cap {
+        let group = std.simd.u8x32.load_slice(store.old_ctrl, pos)
+        let matches = std.simd.boolx32.bitmask(group == tag_vec)
+        while matches != 0u32 {
+            let bit = std.u32.trailing_zeros(matches).to_u64()
+            let s = (pos + bit) & mask
+            let idx = store.old_slots[s].to_u64()
+            let e = store.entries[idx]
+            if e.meta.h32() == h32 && std.bytes.eq(pool_slice(store.pool, e.key_ref), key) {
+                return .Some(FoundSlot { entry: idx, slot: s })
+            }
+            matches = matches & (matches - 1u32)
+        }
+        if std.simd.boolx32.bitmask(group == empty_vec) != 0u32 {
+            return .None
+        }
+        pos = (pos + 32) & mask
+        scanned += 32
+    }
+    .None
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn table_find_entry(store: Store, key: [u8], h32: u64) -> Option<FoundSlot> {
+    let cap = table_cap(store)
+    if cap == 0 { return .None }
+    let mask = cap - 1
+    let tag = ctrl_tag(h32)
+    let tag_vec = std.simd.u8x32.splat(tag)
+    let empty_vec = std.simd.u8x32.splat(CTRL_EMPTY)
+    let pos = h32 & mask
+    let scanned: u64 = 0
+    while scanned < cap {
+        let group = std.simd.u8x32.load_slice(store.ctrl, pos)
+        let matches = std.simd.boolx32.bitmask(group == tag_vec)
+        while matches != 0u32 {
+            let bit = std.u32.trailing_zeros(matches).to_u64()
+            let s = (pos + bit) & mask
+            let idx = store.slots[s].to_u64()
+            let e = store.entries[idx]
+            if e.meta.h32() == h32 && std.bytes.eq(pool_slice(store.pool, e.key_ref), key) {
+                return .Some(FoundSlot { entry: idx, slot: s })
+            }
+            matches = matches & (matches - 1u32)
+        }
+        if std.simd.boolx32.bitmask(group == empty_vec) != 0u32 {
+            if store.old_cap > 0 {
+                return table_find_entry_old(store, key, h32)
+            }
+            return .None
+        }
+        pos = (pos + 32) & mask
+        scanned += 32
+    }
+    if store.old_cap > 0 {
+        return table_find_entry_old(store, key, h32)
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn table_find_slot_by_idx(store: Store, entry_idx: u64, h32: u64) -> (u64, bool) {
+    let cap = table_cap(store)
+    let mask = cap - 1
+    let tag = ctrl_tag(h32)
+    let target = entry_idx.to_u32()
+    let tag_vec = std.simd.u8x32.splat(tag)
+    let empty_vec = std.simd.u8x32.splat(CTRL_EMPTY)
+    let pos = h32 & mask
+    let scanned: u64 = 0
+    while scanned < cap {
+        let group = std.simd.u8x32.load_slice(store.ctrl, pos)
+        let matches = std.simd.boolx32.bitmask(group == tag_vec)
+        while matches != 0u32 {
+            let bit = std.u32.trailing_zeros(matches).to_u64()
+            let s = (pos + bit) & mask
+            if store.slots[s] == target {
+                return (s, false)
+            }
+            matches = matches & (matches - 1u32)
+        }
+        if std.simd.boolx32.bitmask(group == empty_vec) != 0u32 {
+            break
+        }
+        pos = (pos + 32) & mask
+        scanned += 32
+    }
+    if store.old_cap > 0 {
+        let ocap = store.old_cap
+        let omask = ocap - 1
+        let opos = h32 & omask
+        let oscanned: u64 = 0
+        while oscanned < ocap {
+            let group = std.simd.u8x32.load_slice(store.old_ctrl, opos)
+            let matches = std.simd.boolx32.bitmask(group == tag_vec)
+            while matches != 0u32 {
+                let bit = std.u32.trailing_zeros(matches).to_u64()
+                let s = (opos + bit) & omask
+                if store.old_slots[s] == target {
+                    return (s, true)
+                }
+                matches = matches & (matches - 1u32)
+            }
+            if std.simd.boolx32.bitmask(group == empty_vec) != 0u32 {
+                break
+            }
+            opos = (opos + 32) & omask
+            oscanned += 32
+        }
+    }
+    (pos, false)
+}
+
+priv fn table_insert_slot(mut store: Store, entry_idx: u64, h32: u64) {
+    table_insert_new(mut store, entry_idx, h32)
+}
+
+@overflow(wrap)
+priv fn table_delete_slot(mut store: Store, slot: u64) {
+    table_delete_slot_in(mut store.ctrl, mut store.slots, table_cap(store), store.entries, slot)
+}
+
+priv fn remove_slot(mut store: Store, idx: u64, slot: u64) {
+    let entry = store.entries[idx]
+    if store.scan_active {
+        scan_cow_entry(mut store, idx)
+    }
+    if store.track_events {
+        store.evicted_or_expired_keys.push(pool_slice(store.pool, entry.key_ref).to_vec())
+    }
+    if store.watch_clients > 0 {
+        let kh = store.sip_key.hash13(pool_slice(store.pool, entry.key_ref))
+        watch_bump_hash(mut store, kh)
+    }
+    if store.cluster_enabled && !store.cluster_slot_counts.is_empty() {
+        let sl = cluster_key_slot(pool_slice(store.pool, entry.key_ref)).to_u64()
+        if store.cluster_slot_counts[sl] > 0u32 {
+            store.cluster_slot_counts[sl] -= 1u32
+        }
+    }
+    // Check ownership of slot against the new table before touching old_ctrl/old_slots.
+    let in_old = store.old_cap > 0 && !(slot < table_cap(store) && store.ctrl[slot] != CTRL_EMPTY && store.slots[slot].to_u64() == idx)
+    if in_old {
+        set_ctrl(mut store.old_ctrl, store.old_cap, slot, CTRL_TOMB)
+        store.old_count -= 1
+        if store.old_count == 0 {
+            table_clear_old(mut store)
+        }
+    } else {
+        table_delete_slot(mut store, slot)
+    }
+    if entry.meta.has_expiry() {
+        exp_set_raw(mut store, idx, NO_EXPIRY)
+    }
+    let payload_cost = release_payload_only(mut store, entry.meta.kind(), entry.val_word)
+    store.used_bytes -= ENTRY_OVERHEAD + entry.key_ref.len() + payload_cost
+    store.write_seq += 1
+    pool_free(mut store.pool, entry.key_ref)
+    let last = store.entries.len() - 1
+    if idx != last {
+        let moved = store.entries[last]
+        store.entries[idx] = moved
+        exp_on_swap_remove(mut store, last, idx)
+        let (moved_slot, moved_in_old) = table_find_slot_by_idx(store, last, moved.meta.h32())
+        if moved_in_old {
+            store.old_slots[moved_slot] = idx.to_u32()
+        } else {
+            store.slots[moved_slot] = idx.to_u32()
+        }
+        if store.scan_active {
+            let last_emitted = scan_bit_get(store, last)
+            if last_emitted { scan_bit_set(mut store, idx) } else { scan_bit_clear(mut store, idx) }
+            scan_bit_clear(mut store, last)
+            // If incremental compaction already walked past idx, revisit the swap-moved tail entry.
+            if idx < store.scan_cursor && last >= store.scan_cursor {
+                store.scan_revisit.push(idx)
+            }
+        }
+    } else if store.scan_active {
+        scan_bit_clear(mut store, last)
+    }
+    store.entries.truncate(last)
+}
+
+priv fn remove_at(mut store: Store, idx: u64) {
+    let h32 = store.entries[idx].meta.h32()
+    let (slot, _) = table_find_slot_by_idx(store, idx, h32)
+    remove_slot(mut store, idx, slot)
+}
+
+@cold
+priv fn maybe_shrink(mut store: Store) {
+    let count = store.entries.len()
+    if count == 0 && store.peak_len >= 64 {
+        let _ = detach_data(mut store)
+        let _ = std.mem.trim_heap()
+    } else if !store.scan_active && store.peak_len >= 4096 && count * 4 < store.peak_len {
+        let fresh: Vec<Entry> = Vec.with_capacity(count * 2)
+        for e in store.entries {
+            fresh.push(e)
+        }
+        store.entries = move fresh
+        let new_cap: u64 = 32
+        while count * 4 >= new_cap * 3 {
+            new_cap *= 2
+        }
+        table_rehash(mut store, new_cap)
+        store.peak_len = store.entries.len()
+        store.compact_cursor = 0
+    }
+}
+
+fn remove_slot_and_shrink(mut store: Store, idx: u64, slot: u64) {
+    remove_slot(mut store, idx, slot)
+    maybe_shrink(mut store)
+}
+
+fn remove_at_and_shrink(mut store: Store, idx: u64) {
+    remove_at(mut store, idx)
+    maybe_shrink(mut store)
+}
+
+fn remove_key(mut store: Store, key: [u8]) -> bool {
+    let h32 = hash_key(store.sip_key, key)
+    let .Some(found) = table_find_entry(store, key, h32) else { return false }
+    remove_slot(mut store, found.entry, found.slot)
+    maybe_shrink(mut store)
+    true
+}
+
+// Detach only the data. Keep database settings, watchers and pending snapshot bytes.
+@cold
+priv fn detach_data(mut store: Store) -> Store {
+    let old = Store {}
+    old.entries = std.mem.replace(mut store.entries, [])
+    old.slots = std.mem.replace(mut store.slots, [])
+    old.ctrl = std.mem.replace(mut store.ctrl, [])
+    table_clear_old(mut store)
+    old.exp_heap = std.mem.replace(mut store.exp_heap, [])
+    old.exp_pos = std.mem.replace(mut store.exp_pos, Map.new())
+    old.pool = std.mem.replace(mut store.pool, BytePool {})
+    old.hashes = std.mem.replace(mut store.hashes, [])
+    old.free_hashes = std.mem.replace(mut store.free_hashes, [])
+    old.lists = std.mem.replace(mut store.lists, [])
+    old.free_lists = std.mem.replace(mut store.free_lists, [])
+    old.sets = std.mem.replace(mut store.sets, [])
+    if store.cluster_enabled {
+        for i in 0..store.cluster_slot_counts.len() {
+            store.cluster_slot_counts[i] = 0u32
+        }
+    }
+    old.free_sets = std.mem.replace(mut store.free_sets, [])
+    old.zsets = std.mem.replace(mut store.zsets, [])
+    old.free_zsets = std.mem.replace(mut store.free_zsets, [])
+    old.hlls = std.mem.replace(mut store.hlls, [])
+    old.free_hlls = std.mem.replace(mut store.free_hlls, [])
+    old.streams = std.mem.replace(mut store.streams, [])
+    old.free_streams = std.mem.replace(mut store.free_streams, [])
+    old.vsets = std.mem.replace(mut store.vsets, [])
+    old.free_vsets = std.mem.replace(mut store.free_vsets, [])
+    old.arrays = std.mem.replace(mut store.arrays, [])
+    old.free_arrays = std.mem.replace(mut store.free_arrays, [])
+    old.scratch = std.mem.replace(mut store.scratch, [])
+    store.compact_cursor = 0
+    store.peak_len = 0
+    store.used_bytes = 0
+    store.expiring_count = 0
+    store.expiring_hashes = 0
+    store.expiring_sets = 0
+    store.hash_exp_cursor = 0
+    store.scan_cursor = 0
+    store.scan_revisit = []
+    store.scan_emitted = []
+    move old
+}
+
+priv fn flush_data(mut store: Store) -> Store {
+    // FLUSH cancels AOF compaction but an RDB snapshot still needs unread keys.
+    if store.scan_active && store.scan_rdb {
+        for i in 0..store.entries.len() { scan_cow_entry(mut store, i) }
+    }
+    store.write_seq += 1
+    store.flush_epoch += 1
+    detach_data(mut store)
+}
+
+fn clear(mut store: Store) {
+    let _ = flush_data(mut store)
+}
+
+@cold
+priv fn hash_purge_slot_if_expired(mut store: Store, idx: u64, slot: u64, now_ms: i64) -> bool {
+    if now_ms == NO_EXPIRY { return false }
+    let hid = store.entries[idx].val_word
+    let prev_exp = store.hashes[hid].field_exp_count
+    if prev_exp == 0 { return false }
+    let hmin = store.hashes[hid].min_field_exp
+    if hmin != NO_EXPIRY && now_ms < hmin { return false }
+    let old_cost = store.hashes[hid].byte_cost
+    let purged = hash_val_purge_expired(mut store.hashes[hid], store.sip_key, now_ms)
+    if purged == 0 { return false }
+    store.expired_subkeys += purged
+    adjust_used_bytes(mut store, old_cost, store.hashes[hid].byte_cost)
+    note_hash_exp_transition(mut store, prev_exp, store.hashes[hid].field_exp_count)
+    if store.hashes[hid].fields.is_empty() {
+        remove_slot_and_shrink(mut store, idx, slot)
+        return true
+    }
+    if store.watch_clients > 0 {
+        let kh = store.sip_key.hash13(pool_slice(store.pool, store.entries[idx].key_ref))
+        watch_bump_hash(mut store, kh)
+    }
+    false
+}
+
+priv fn hash_all_fields_expired(store: Store, idx: u64, now_ms: i64) -> bool {
+    if now_ms == NO_EXPIRY || !(entry_kind(store, idx) is .Hash) { return false }
+    let h = store.hashes[store.entries[idx].val_word]
+    if h.field_exp_count == 0 || h.fields.is_empty() || h.field_exp_count < h.fields.len() { return false }
+    if h.min_field_exp != NO_EXPIRY && now_ms < h.min_field_exp { return false }
+    for fi in 0..h.fields.len() {
+        if !hash_val_field_is_expired(h, fi, now_ms) { return false }
+    }
+    true
+}

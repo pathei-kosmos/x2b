@@ -1,0 +1,834 @@
+namespace x2b
+
+// Server reply loop, request batching, pubsub drain, and connection transfer.
+
+const DEFAULT_MAX_CLIENTS: u64 = 1024
+priv const SIGNAL_TOKEN: u64 = std.u64.MAX
+priv const TLS_LISTEN_TOKEN: u64 = std.u64.MAX - 1
+priv const SHRINK_CAP: u64 = 1048576
+priv const CLOSE_SHRINK_CAP: u64 = 65536
+priv const READ_CHUNK: u64 = 65536
+priv const COMMAND_LIMIT: u64 = 64
+priv const ACCEPT_LIMIT: u64 = 16
+priv const RECLAIM_MS: i64 = 10
+priv const RETRY_MS: i64 = 100
+
+@derive(Copy)
+priv enum Next {
+    Read
+    Resume
+    Close
+}
+
+priv struct Client {
+    session: Session = Session {},
+    input: std.bytes.Bytes = std.bytes.Bytes.new(),
+    output: std.bytes.Bytes = std.bytes.Bytes.new(),
+    sent: u64 = 0,
+    next: Next = .Read,
+    last_active_ms: i64 = 0,
+    tls_idx: Option<u64> = .None,
+    tls_pending: bool = false,
+    paused: bool = false,
+}
+
+priv struct Server {
+    store: Store = Store {},
+    pubsub: PubSub = PubSub {},
+    spans: Vec<Span> = Vec.with_capacity(64),
+    clients: Map<i32, Client> = Map.new(),
+    id_to_fd: Map<u64, i32> = Map.new(),
+    next_id: u64 = 1,
+    reclaim_at_ms: i64 = 0,
+    retry_at_ms: i64 = 0,
+    tls_retry_at_ms: i64 = 0,
+    tls_active: u64 = 0,
+    max_clients: u64 = DEFAULT_MAX_CLIENTS,
+    started_at_ms: i64 = 0,
+    wall_offset_ms: i64 = 0,
+    wall_offset_us: i64 = 0,
+    has_signal_fd: bool = false,
+    extra_listeners: Vec<i32> = [],
+    extra_addrs: Vec<str> = [],
+    extra_retry_at_ms: Vec<i64> = [],
+    primary_addr: str = "127.0.0.1:6380",
+    tls_addr: str = "",
+}
+
+fn now_ms() -> i64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() / 1000000).to_i64()
+}
+
+fn wall_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1000000
+}
+
+@cold
+priv fn apply_reply_deferred(
+    mut ctrl: ServerControl,
+    mut store: Store,
+    mut aof: Aof,
+    now: i64,
+    wall_offset_ms: i64,
+    rep_start: u64,
+    mut output: std.bytes.Bytes,
+) needs { std.sys.Fs } {
+    if ctrl.rdb_save_pending {
+        ctrl.rdb_save_pending = false
+        rdb_sync_save_now(mut ctrl, store, now, wall_offset_ms)
+        if !ctrl.last_bgsave_ok && (ctrl.shutdown_requested || std.bytes.eq(output.view_range(rep_start, output.len()), "+OK\r\n")) {
+            ctrl.shutdown_requested = false
+            output.truncate(rep_start)
+            output.push_str("-ERR ${ctrl.last_rdb_err}\r\n")
+        }
+    } else if ctrl.appendonly_toggle is .Some(_) || ctrl.acl_save_pending || ctrl.acl_load_pending || ctrl.config_rewrite_pending {
+        let want_ao = ctrl.appendonly_toggle is .Some(_)
+        let want_acl = ctrl.acl_save_pending || ctrl.acl_load_pending
+        let want_cfg = ctrl.config_rewrite_pending
+        apply_deferred_ops(mut ctrl, mut store, mut aof, now, wall_offset_ms)
+        let err_msg: str = if want_ao && !ctrl.last_config_err.is_empty() { ctrl.last_config_err }
+            else if want_acl && !ctrl.last_acl_err.is_empty() { ctrl.last_acl_err }
+            else if want_cfg && !ctrl.last_config_err.is_empty() { ctrl.last_config_err }
+            else { "" }
+        if !err_msg.is_empty() && std.bytes.eq(output.view_range(rep_start, output.len()), "+OK\r\n") {
+            output.truncate(rep_start)
+            output.push_str("-ERR ${err_msg}\r\n")
+        }
+    }
+}
+
+priv fn reply(
+    mut store: Store,
+    mut session: Session,
+    mut aof: Aof,
+    mut pubsub: PubSub,
+    mut spans: Vec<Span>,
+    mut input: std.bytes.Bytes,
+    now: i64,
+    wall_offset_ms: i64,
+    stats: ServerStats,
+    mut ctrl: ServerControl,
+    mut output: std.bytes.Bytes,
+) -> Next needs { std.sys.Fs } {
+    let at: u64 = 0
+    let done: u64 = 0
+    let input_len = input.len()
+    if session.blocked { return .Read }
+    let exact_timing = ctrl.slowlog_threshold_us == 0 || ctrl.hotkeys.active
+    let measure_sl = ctrl.slowlog_threshold_us >= 0
+    let measure_lat = ctrl.latency_threshold_ms > 0
+    let run_t0: u64 = if exact_timing { 0u64 } else { std.perf.now_ns() }
+    let run_cmd: Cmd = .Unknown
+    let run_idx: u64 = 0
+    let run_count: u64 = 0
+    while done < COMMAND_LIMIT {
+        let lim = if session.authenticated { ctrl.limits } else { PRE_AUTH_LIMITS }
+        if at == input_len || (output.len() > 0 && output.len() + lim.bulk_limit + 64 > lim.reply_limit) { break }
+        let start = at
+        try {
+            let is_resp = input.view_of()[at] == '*'
+            read_frame(input, mut at, mut spans, lim)?
+            if !spans.is_empty() {
+                let cmd = classify(arg(input, spans, 0))
+                if ctrl.pause_until_ms != 0 && now < ctrl.pause_until_ms {
+                    let is_unpause = cmd is .Client && spans.len() == 2 && eq_letters(arg(input, spans, 1), "unpause")
+                    if !is_unpause && (!ctrl.pause_write_only || cmd_is_write(cmd)) {
+                        if !exact_timing && run_count > 0 {
+                            let dur_us_u64 = (std.perf.now_ns() - run_t0) / 1000
+                            cmd_stats_record_batch(mut ctrl, run_cmd, run_count, dur_us_u64)
+                            run_count = 0
+                        }
+                        input.consume(start)
+                        return .Resume
+                    }
+                }
+                let t0: u64 = if exact_timing { std.perf.now_ns() } else { 0u64 }
+                let rep_start = output.len()
+                if is_resp {
+                    execute_classified(mut store, mut session, mut aof, mut pubsub, cmd, input, spans, now, wall_offset_ms, stats, mut ctrl, mut output)
+                } else {
+                    let esc_buf = std.bytes.Bytes.new()
+                    let esc_spans: Vec<Span> = []
+                    if inline_materialize_escapes(input, spans, mut esc_buf, mut esc_spans) {
+                        execute(mut store, mut session, mut aof, mut pubsub, esc_buf, esc_spans, now, wall_offset_ms, stats, mut ctrl, mut output)
+                    } else {
+                        execute_classified(mut store, mut session, mut aof, mut pubsub, cmd, input, spans, now, wall_offset_ms, stats, mut ctrl, mut output)
+                    }
+                }
+                let did_deferred = false
+                if ctrl.rdb_save_pending || ctrl.appendonly_toggle is .Some(_) || ctrl.acl_save_pending || ctrl.acl_load_pending || ctrl.config_rewrite_pending {
+                    did_deferred = true
+                    apply_reply_deferred(mut ctrl, mut store, mut aof, now, wall_offset_ms, rep_start, mut output)
+                }
+                if exact_timing {
+                    let dur_us_u64 = (std.perf.now_ns() - t0) / 1000
+                    cmd_stats_record_timing(mut ctrl, cmd, dur_us_u64)
+                    if ctrl.hotkeys.active {
+                        hotkeys_add_last_cpu(mut ctrl.hotkeys, dur_us_u64)
+                    }
+                    if measure_sl || measure_lat {
+                        let dur_us = dur_us_u64.to_i64()
+                        if measure_sl && dur_us >= ctrl.slowlog_threshold_us {
+                            if !(cmd is .Slowlog) && !cmd_is_redacted(cmd, input, spans) {
+                                slowlog_record(mut ctrl, input, spans, stats.wall_us / 1000000, dur_us, session.name)
+                            }
+                        }
+                        if measure_lat {
+                            let dur_ms = dur_us / 1000
+                            if dur_ms >= ctrl.latency_threshold_ms {
+                                latency_record(mut ctrl, cmd_name(cmd), stats.wall_us / 1000000, dur_ms)
+                            }
+                        }
+                    }
+                } else {
+                    let cmd_idx = cmd_stat_index(cmd)
+                    if run_count == 0 {
+                        run_cmd = cmd
+                        run_idx = cmd_idx
+                        run_count = 1
+                    } else if cmd_idx == run_idx {
+                        run_count += 1
+                    } else {
+                        let t_now = std.perf.now_ns()
+                        let dur_us_u64 = (t_now - run_t0) / 1000
+                        cmd_stats_record_batch(mut ctrl, run_cmd, run_count, dur_us_u64)
+                        run_t0 = t_now
+                        run_cmd = cmd
+                        run_idx = cmd_idx
+                        run_count = 1
+                    }
+                    if did_deferred {
+                        let t_now = std.perf.now_ns()
+                        let dur_us_u64 = (t_now - run_t0) / 1000
+                        cmd_stats_record_batch(mut ctrl, run_cmd, run_count, dur_us_u64)
+                        if measure_sl || measure_lat {
+                            let dur_us = dur_us_u64.to_i64()
+                            if measure_sl && ctrl.slowlog_threshold_us > 0 && dur_us >= ctrl.slowlog_threshold_us {
+                                if !(cmd is .Slowlog) && !cmd_is_redacted(cmd, input, spans) {
+                                    slowlog_record(mut ctrl, input, spans, stats.wall_us / 1000000, dur_us, session.name)
+                                }
+                            }
+                            if measure_lat {
+                                let dur_ms = dur_us / 1000
+                                if dur_ms >= ctrl.latency_threshold_ms {
+                                    latency_record(mut ctrl, cmd_name(cmd), stats.wall_us / 1000000, dur_ms)
+                                }
+                            }
+                        }
+                        run_t0 = t_now
+                        run_count = 0
+                    }
+                }
+                done += 1
+            }
+        } catch {
+            Incomplete {} => {
+                if !exact_timing && run_count > 0 {
+                    let dur_us_u64 = (std.perf.now_ns() - run_t0) / 1000
+                    cmd_stats_record_batch(mut ctrl, run_cmd, run_count, dur_us_u64)
+                }
+                input.consume(start)
+                return if input.len() >= lim.req_limit { .Close } else { .Read }
+            },
+            Invalid {} => {
+                if !exact_timing && run_count > 0 {
+                    let dur_us_u64 = (std.perf.now_ns() - run_t0) / 1000
+                    cmd_stats_record_batch(mut ctrl, run_cmd, run_count, dur_us_u64)
+                }
+                return .Close
+            },
+        }
+        if session.closing {
+            if !exact_timing && run_count > 0 {
+                let dur_us_u64 = (std.perf.now_ns() - run_t0) / 1000
+                cmd_stats_record_batch(mut ctrl, run_cmd, run_count, dur_us_u64)
+            }
+            input.consume(at)
+            return .Close
+        }
+        if session.blocked || ctrl.shutdown_requested {
+            if !exact_timing && run_count > 0 {
+                let dur_us_u64 = (std.perf.now_ns() - run_t0) / 1000
+                cmd_stats_record_batch(mut ctrl, run_cmd, run_count, dur_us_u64)
+            }
+            input.consume(at)
+            return .Read
+        }
+    }
+    if !exact_timing && run_count > 0 {
+        let dur_us_u64 = (std.perf.now_ns() - run_t0) / 1000
+        cmd_stats_record_batch(mut ctrl, run_cmd, run_count, dur_us_u64)
+        if measure_sl || measure_lat {
+            let dur_us = dur_us_u64.to_i64()
+            if measure_sl && ctrl.slowlog_threshold_us > 0 && dur_us >= ctrl.slowlog_threshold_us && !spans.is_empty() {
+                if !(run_cmd is .Slowlog) && !cmd_is_redacted(run_cmd, input, spans) {
+                    slowlog_record(mut ctrl, input, spans, stats.wall_us / 1000000, dur_us, session.name)
+                }
+            }
+            if measure_lat {
+                let dur_ms = dur_us / 1000
+                if dur_ms >= ctrl.latency_threshold_ms {
+                    latency_record(mut ctrl, cmd_name(run_cmd), stats.wall_us / 1000000, dur_ms)
+                }
+            }
+        }
+    }
+    input.consume(at)
+    if input.len() == 0 { .Read } else { .Resume }
+}
+
+priv fn wants_write(client: Client) -> bool {
+    // Writable readiness also schedules buffered frames without another read.
+    client.output.len() > 0 || (client.next is .Resume && !client.paused) || client.tls_pending
+}
+
+priv fn drain_pubsub_poll(
+    mut pubsub: PubSub,
+    mut store: Store,
+    mut ctrl: ServerControl,
+    mut poll: std.sys.Poller,
+    mut clients: Map<i32, Client>,
+    mut id_to_fd: Map<u64, i32>,
+    mut tls_slots: Vec<ClientTls>,
+    mut tls_free: Vec<u64>,
+    mut tls_active: u64,
+    pubsub_limit: u64,
+) needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
+    if pubsub.pending.is_empty() && pubsub.raw_pushes.is_empty() && ctrl.blocked.wake_replies.is_empty() { return }
+    let to_close: Vec<i32> = []
+    let plain_tmp = std.bytes.Bytes.new()
+    for d in pubsub.pending {
+        let msg_len = pubsub_format_delivery_len(pubsub, d)
+        for cid in d.targets {
+            let raw_opt: Option<i32> = try { .Some(id_to_fd.get(cid)?) } catch { std.NotFound {} => .None }
+            let .Some(raw) = raw_opt else { continue }
+            let idx_opt: Option<u64> = try { .Some(clients.index_of(raw)?) } catch { std.NotFound {} => .None }
+            let .Some(ci) = idx_opt else { continue }
+            let entries = clients.values_view_mut()
+            if entries[ci].next is .Close { continue }
+            match entries[ci].tls_idx {
+                .None => {
+                    if entries[ci].output.len() + msg_len > pubsub_limit {
+                        entries[ci].next = .Close
+                        to_close.push(raw)
+                    } else {
+                        let was_writing = wants_write(entries[ci])
+                        let proto = entries[ci].session.proto
+                        pubsub_format_delivery(pubsub, d, proto, mut entries[ci].output)
+                        if !was_writing {
+                            let token = std.sys.Token { raw: raw.to_u64() }
+                            std.sys.Poll.modify(mut poll, raw, token, std.sys.Interest.of(.Writable)) ?? ()
+                        }
+                    }
+                },
+                .Some(tidx) => {
+                    if !tls_is_established(tls_slots, tidx) { continue }
+                    if entries[ci].output.len() + tls.sealed_len(msg_len) > pubsub_limit {
+                        entries[ci].next = .Close
+                        to_close.push(raw)
+                    } else {
+                        let was_writing = wants_write(entries[ci])
+                        plain_tmp.clear()
+                        let proto = entries[ci].session.proto
+                        pubsub_format_delivery(pubsub, d, proto, mut plain_tmp)
+                        if !tls_seal_plain(mut tls_slots, tidx, mut plain_tmp, mut entries[ci].output) {
+                            entries[ci].next = .Close
+                            to_close.push(raw)
+                        } else if !was_writing {
+                            let token = std.sys.Token { raw: raw.to_u64() }
+                            std.sys.Poll.modify(mut poll, raw, token, std.sys.Interest.of(.Writable)) ?? ()
+                        }
+                    }
+                },
+            }
+        }
+    }
+    pubsub.pending.clear()
+    pubsub.payloads.clear()
+    for rp in pubsub.raw_pushes {
+        let raw_opt: Option<i32> = try { .Some(id_to_fd.get(rp.target)?) } catch { std.NotFound {} => .None }
+        let .Some(raw) = raw_opt else { continue }
+        let idx_opt: Option<u64> = try { .Some(clients.index_of(raw)?) } catch { std.NotFound {} => .None }
+        let .Some(ci) = idx_opt else { continue }
+        let entries = clients.values_view_mut()
+        if entries[ci].next is .Close { continue }
+        match entries[ci].tls_idx {
+            .None => {
+                if entries[ci].output.len() + rp.payload.len() > pubsub_limit {
+                    entries[ci].next = .Close
+                    to_close.push(raw)
+                } else {
+                    let was_writing = wants_write(entries[ci])
+                    entries[ci].output.push_bytes(rp.payload)
+                    if !was_writing {
+                        let token = std.sys.Token { raw: raw.to_u64() }
+                        std.sys.Poll.modify(mut poll, raw, token, std.sys.Interest.of(.Writable)) ?? ()
+                    }
+                }
+            },
+            .Some(tidx) => {
+                if !tls_is_established(tls_slots, tidx) { continue }
+                if entries[ci].output.len() + tls.sealed_len(rp.payload.len()) > pubsub_limit {
+                    entries[ci].next = .Close
+                    to_close.push(raw)
+                } else {
+                    let was_writing = wants_write(entries[ci])
+                    plain_tmp.clear()
+                    plain_tmp.push_bytes(rp.payload)
+                    if !tls_seal_plain(mut tls_slots, tidx, mut plain_tmp, mut entries[ci].output) {
+                        entries[ci].next = .Close
+                        to_close.push(raw)
+                    } else if !was_writing {
+                        let token = std.sys.Token { raw: raw.to_u64() }
+                        std.sys.Poll.modify(mut poll, raw, token, std.sys.Interest.of(.Writable)) ?? ()
+                    }
+                }
+            },
+        }
+    }
+    pubsub.raw_pushes.clear()
+    for rp in ctrl.blocked.wake_replies {
+        let fd_opt: Option<i32> = try { .Some(id_to_fd.get(rp.target)?) } catch { std.NotFound {} => .None }
+        let .Some(raw) = fd_opt else { continue }
+        let idx_opt: Option<u64> = try { .Some(clients.index_of(raw)?) } catch { std.NotFound {} => .None }
+        let .Some(ci) = idx_opt else { continue }
+        let entries = clients.values_view_mut()
+        match entries[ci].tls_idx {
+            .None => {
+                if entries[ci].output.len() + rp.payload.len() > ctrl.limits.reply_limit {
+                    entries[ci].next = .Close
+                    to_close.push(raw)
+                } else {
+                    let was_writing = wants_write(entries[ci])
+                    entries[ci].output.push_bytes(rp.payload)
+                    if !was_writing {
+                        let token = std.sys.Token { raw: raw.to_u64() }
+                        std.sys.Poll.modify(mut poll, raw, token, std.sys.Interest.of(.Writable)) ?? ()
+                    }
+                }
+            },
+            .Some(tidx) => {
+                if !tls_is_established(tls_slots, tidx) { continue }
+                if entries[ci].output.len() + tls.sealed_len(rp.payload.len()) > ctrl.limits.reply_limit {
+                    entries[ci].next = .Close
+                    to_close.push(raw)
+                } else {
+                    let was_writing = wants_write(entries[ci])
+                    plain_tmp.clear()
+                    plain_tmp.push_bytes(rp.payload)
+                    if !tls_seal_plain(mut tls_slots, tidx, mut plain_tmp, mut entries[ci].output) {
+                        entries[ci].next = .Close
+                        to_close.push(raw)
+                    } else if !was_writing {
+                        let token = std.sys.Token { raw: raw.to_u64() }
+                        std.sys.Poll.modify(mut poll, raw, token, std.sys.Interest.of(.Writable)) ?? ()
+                    }
+                }
+            },
+        }
+    }
+    ctrl.blocked.wake_replies.clear()
+    for raw in to_close {
+        let idx_opt: Option<u64> = try { .Some(clients.index_of(raw)?) } catch { std.NotFound {} => .None }
+        if idx_opt is .Some(idx) {
+            let entries2 = clients.values_view_mut()
+            let cid = entries2[idx].session.id
+            if client_tls_drop(mut tls_slots, mut tls_free, entries2[idx].tls_idx) && tls_active > 0 { tls_active -= 1 }
+            entries2[idx].tls_idx = .None
+            entries2[idx].tls_pending = false
+            session_cleanup(mut store, mut ctrl, mut entries2[idx].session)
+            pubsub_unsubscribe_all(mut pubsub, cid)
+        repl_remove_replica(mut ctrl.repl, cid)
+            block_remove_client(mut ctrl.blocked, cid)
+            client_meta_remove(mut ctrl, cid)
+            let _ = id_to_fd.remove(cid)
+            let _ = clients.remove(raw)
+            std.sys.Poll.deregister(mut poll, raw) ?? ()
+            std.sys.Net.close_quiet(std.os.from_raw(raw))
+        }
+    }
+}
+
+@cold
+priv fn drain_repl_pushes_poll(
+    mut ctrl: ServerControl,
+    mut store: Store,
+    mut pubsub: PubSub,
+    mut poll: std.sys.Poller,
+    mut clients: Map<i32, Client>,
+    mut id_to_fd: Map<u64, i32>,
+    mut tls_slots: Vec<ClientTls>,
+    mut tls_free: Vec<u64>,
+    mut tls_active: u64,
+) needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
+    if ctrl.repl.repl_pushes.is_empty() { return }
+    let pushes = std.mem.replace(mut ctrl.repl.repl_pushes, [])
+    let to_close: Vec<i32> = []
+    let plain_tmp = std.bytes.Bytes.new()
+    for rp in pushes {
+        let raw_opt: Option<i32> = try { .Some(id_to_fd.get(rp.target)?) } catch { std.NotFound {} => .None }
+        let .Some(raw) = raw_opt else { continue }
+        let idx_opt: Option<u64> = try { .Some(clients.index_of(raw)?) } catch { std.NotFound {} => .None }
+        let .Some(ci) = idx_opt else { continue }
+        let entries = clients.values_view_mut()
+        if entries[ci].next is .Close { continue }
+        match entries[ci].tls_idx {
+            .None => {
+                if entries[ci].output.len() + rp.payload.len() > REPL_CLIENT_BUF_LIMIT {
+                    entries[ci].next = .Close
+                    to_close.push(raw)
+                } else {
+                    let was_writing = wants_write(entries[ci])
+                    entries[ci].output.push_bytes(rp.payload)
+                    if !was_writing {
+                        let token = std.sys.Token { raw: raw.to_u64() }
+                        std.sys.Poll.modify(mut poll, raw, token, std.sys.Interest.of(.Writable)) ?? ()
+                    }
+                }
+            },
+            .Some(tidx) => {
+                if !tls_is_established(tls_slots, tidx) { continue }
+                if entries[ci].output.len() + tls.sealed_len(rp.payload.len()) > REPL_CLIENT_BUF_LIMIT {
+                    entries[ci].next = .Close
+                    to_close.push(raw)
+                } else {
+                    let was_writing = wants_write(entries[ci])
+                    plain_tmp.clear()
+                    plain_tmp.push_bytes(rp.payload)
+                    if !tls_seal_plain(mut tls_slots, tidx, mut plain_tmp, mut entries[ci].output) {
+                        entries[ci].next = .Close
+                        to_close.push(raw)
+                    } else if !was_writing {
+                        let token = std.sys.Token { raw: raw.to_u64() }
+                        std.sys.Poll.modify(mut poll, raw, token, std.sys.Interest.of(.Writable)) ?? ()
+                    }
+                }
+            },
+        }
+    }
+    for raw in to_close {
+        close_poll_client(mut clients, mut store, mut pubsub, mut ctrl, mut id_to_fd, mut poll, mut tls_slots, mut tls_free, mut tls_active, raw)
+    }
+}
+
+@cold
+priv fn drain_unblocked_poll(
+    mut ctrl: ServerControl,
+    mut poll: std.sys.Poller,
+    mut clients: Map<i32, Client>,
+    mut id_to_fd: Map<u64, i32>,
+) needs { std.sys.Poll } {
+    if ctrl.blocked.unblocked_ids.is_empty() { return }
+    let ids = std.mem.replace(mut ctrl.blocked.unblocked_ids, [])
+    for cid in ids {
+        let raw_opt: Option<i32> = try { .Some(id_to_fd.get(cid)?) } catch { std.NotFound {} => .None }
+        let .Some(raw) = raw_opt else { continue }
+        let idx_opt: Option<u64> = try { .Some(clients.index_of(raw)?) } catch { std.NotFound {} => .None }
+        let .Some(ci) = idx_opt else { continue }
+        let entries = clients.values_view_mut()
+        entries[ci].session.blocked = false
+        session_refresh_plain(mut entries[ci].session)
+        if entries[ci].input.len() > 0 && !(entries[ci].next is .Close) {
+            let was_writing = wants_write(entries[ci])
+            entries[ci].next = .Resume
+            if !was_writing {
+                let token = std.sys.Token { raw: raw.to_u64() }
+                std.sys.Poll.modify(mut poll, raw, token, std.sys.Interest.of(.Writable)) ?? ()
+            }
+        }
+    }
+}
+
+@cold
+priv fn drain_kills_poll(
+    mut ctrl: ServerControl,
+    mut store: Store,
+    mut pubsub: PubSub,
+    mut poll: std.sys.Poller,
+    mut clients: Map<i32, Client>,
+    mut id_to_fd: Map<u64, i32>,
+    mut tls_slots: Vec<ClientTls>,
+    mut tls_free: Vec<u64>,
+    mut tls_active: u64,
+) needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
+    if ctrl.kill_ids.is_empty() { return }
+    let ids = std.mem.replace(mut ctrl.kill_ids, [])
+    for cid in ids {
+        let raw_opt: Option<i32> = try { .Some(id_to_fd.get(cid)?) } catch { std.NotFound {} => .None }
+        let .Some(raw) = raw_opt else { continue }
+        close_poll_client(mut clients, mut store, mut pubsub, mut ctrl, mut id_to_fd, mut poll, mut tls_slots, mut tls_free, mut tls_active, raw)
+    }
+}
+
+priv fn maybe_reload_tls(mut ctrl: ServerControl, mut tls_server: Option<tls.TlsServer>) needs { std.sys.Fs } {
+    if !ctrl.tls_reload_pending { return }
+    ctrl.tls_reload_pending = false
+    if ctrl.tls_cert_file.is_empty() || ctrl.tls_key_file.is_empty() {
+        ctrl.last_config_err = "TLS reload requires both tls-cert-file and tls-key-file"
+        return
+    }
+    try {
+        let new_srv = tls_load_server(ctrl.tls_cert_file, ctrl.tls_key_file)?
+        let old_srv = std.mem.replace(mut tls_server, .Some(move new_srv))
+        tls_close_opt(move old_srv)
+        ctrl.last_config_err = ""
+    } catch {
+        ConfigError { message } => {
+            ctrl.last_config_err = message
+        },
+    }
+}
+
+priv fn transfer(
+    mut store: Store,
+    mut aof: Aof,
+    mut pubsub: PubSub,
+    mut spans: Vec<Span>,
+    mut tls_slots: Vec<ClientTls>,
+    fd: std.os.Fd,
+    mut client: Client,
+    now: i64,
+    wall_offset_ms: i64,
+    stats: ServerStats,
+    mut ctrl: ServerControl,
+) -> bool needs { std.sys.Fs, std.sys.Net } fails { std.sys.IoError } {
+    if client.output.len() == 0 {
+        let active_lim = if client.session.authenticated { ctrl.limits } else { PRE_AUTH_LIMITS }
+        match client.tls_idx {
+            .None => {
+                if client.next is .Read {
+                    if client.input.len() >= active_lim.req_limit { return false }
+                    let avail = active_lim.req_limit - client.input.len()
+                    let room = if avail < READ_CHUNK { avail } else { READ_CHUNK }
+                    if std.sys.Net.recv_upto(fd, mut client.input, room)? == 0 { return false }
+                    client.last_active_ms = now
+                }
+                client.next = reply(mut store, mut client.session, mut aof, mut pubsub, mut spans, mut client.input, now, wall_offset_ms, stats, mut ctrl, mut client.output)
+                client.paused = ctrl.pause_until_ms != 0 && now < ctrl.pause_until_ms && client.next is .Resume
+            },
+            .Some(tidx) => {
+                if client.next is .Read && !client.tls_pending {
+                    let wire_in = std.bytes.Bytes.new()
+                    let room = if active_lim.req_limit < READ_CHUNK { active_lim.req_limit } else { READ_CHUNK }
+                    if std.sys.Net.recv_upto(fd, mut wire_in, room)? == 0 { return false }
+                    client.last_active_ms = now
+                    if !tls_feed_rx(mut tls_slots, tidx, wire_in, active_lim.req_limit * 2) { return false }
+                }
+                let step: TlsStep = if client.next is .Read || (client.input.len() < active_lim.req_limit && tls_has_pending_rx(tls_slots, tidx)) {
+                    tls_step_rx(mut tls_slots, tidx, mut client.input, mut client.output, active_lim.req_limit)
+                } else {
+                    .NeedMore
+                }
+                client.tls_pending = !(step is .NeedMore) && tls_has_pending_rx(tls_slots, tidx)
+                if step is .Error || step is .PeerClosed {
+                    client.next = .Close
+                    client.tls_pending = false
+                } else if tls_is_established(tls_slots, tidx) && (client.next is .Resume || client.input.len() > 0) {
+                    let plain_out = std.bytes.Bytes.new()
+                    client.next = reply(mut store, mut client.session, mut aof, mut pubsub, mut spans, mut client.input, now, wall_offset_ms, stats, mut ctrl, mut plain_out)
+                    client.paused = ctrl.pause_until_ms != 0 && now < ctrl.pause_until_ms && client.next is .Resume
+                    if !tls_seal_plain(mut tls_slots, tidx, mut plain_out, mut client.output) {
+                        client.next = .Close
+                        client.tls_pending = false
+                    }
+                }
+            },
+        }
+        if client.input.is_empty() && client.input.cap() > SHRINK_CAP {
+            client.input = std.bytes.Bytes.new()
+        }
+        try { aof_flush(mut aof, now)? } catch {
+            AofError { message } => {
+                aof.aof_write_err = true
+                aof.aof_last_err = message
+                if aof.sync is .Always { return false }
+            },
+        }
+        if !aof.async_mode && aof.compact_requested && !aof.aof_write_err {
+            try { aof_compact_dbs(mut aof, mut store, ctrl.extra_dbs, now, now + wall_offset_ms)? } catch {
+                AofError { message } => {
+                    aof.aof_write_err = true
+                    aof.aof_last_err = message
+                },
+            }
+        }
+        if ctrl.rdb_save_pending {
+            ctrl.rdb_save_pending = false
+            rdb_sync_save_now(mut ctrl, store, now, wall_offset_ms)
+        }
+        if ctrl.appendonly_toggle is .Some(_) || ctrl.acl_save_pending || ctrl.acl_load_pending || ctrl.config_rewrite_pending {
+            apply_deferred_ops(mut ctrl, mut store, mut aof, now, wall_offset_ms)
+        }
+    }
+    if client.output.len() > 0 {
+        let sent = std.sys.Net.send_from(fd, client.output, client.sent)?
+        if sent == 0 { return false }
+        client.sent += sent
+        if client.sent < client.output.len() { return true }
+        client.sent = 0
+        if client.output.cap() > SHRINK_CAP {
+            client.output = std.bytes.Bytes.new()
+        } else {
+            client.output.clear()
+        }
+    }
+    !(client.next is .Close)
+}
+
+priv fn update(
+    mut store: Store,
+    mut aof: Aof,
+    mut pubsub: PubSub,
+    mut spans: Vec<Span>,
+    mut poll: std.sys.Poller,
+    mut clients: Map<i32, Client>,
+    mut id_to_fd: Map<u64, i32>,
+    mut tls_slots: Vec<ClientTls>,
+    mut tls_free: Vec<u64>,
+    mut tls_active: u64,
+    token: std.sys.Token,
+    now: i64,
+    wall_offset_ms: i64,
+    stats: ServerStats,
+    mut ctrl: ServerControl,
+) needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let raw = token.raw.to_i32()
+    let idx = try { clients.index_of(raw)? } catch { std.NotFound {} => return }
+    // The map cannot hold linear descriptors. Restore ownership while servicing this client.
+    let fd = std.os.from_raw(raw)
+    errdefer std.sys.Net.close_quiet(move fd)
+    let entries = clients.values_view_mut()
+    let writing = wants_write(entries[idx])
+    let open = try { transfer(mut store, mut aof, mut pubsub, mut spans, mut tls_slots, fd, mut entries[idx], now, wall_offset_ms, stats, mut ctrl)? } catch {
+        err => err.kind is .WouldBlock || err.is_interrupted(),
+    }
+    let pending = wants_write(entries[idx])
+    if open && writing != pending {
+        let interest = if pending { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+        open = try {
+            std.sys.Poll.modify(mut poll, raw, token, interest)?
+            true
+        } catch { std.sys.IoError { .. } => false }
+    }
+    if open {
+        let _ = std.os.into_raw(move fd)
+    } else {
+        let cid = entries[idx].session.id
+        if client_tls_drop(mut tls_slots, mut tls_free, entries[idx].tls_idx) && tls_active > 0 { tls_active -= 1 }
+        entries[idx].tls_idx = .None
+        entries[idx].tls_pending = false
+        session_cleanup(mut store, mut ctrl, mut entries[idx].session)
+        pubsub_unsubscribe_all(mut pubsub, cid)
+        repl_remove_replica(mut ctrl.repl, cid)
+        block_remove_client(mut ctrl.blocked, cid)
+        client_meta_remove(mut ctrl, cid)
+        let _ = id_to_fd.remove(cid)
+        let _ = clients.remove(raw)
+        std.sys.Poll.deregister(mut poll, raw) ?? ()
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn watch(mut poll: std.sys.Poller, fd: std.os.Fd) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let raw = fd.borrow().raw_fd()
+    let token = std.sys.Token { raw: raw.to_u64() }
+    std.sys.Poll.register(mut poll, raw, token, std.sys.Interest.of(.Readable))?
+}
+
+priv fn accept(listener: std.os.Fd, mut poll: std.sys.Poller, mut server: Server, requirepass: str, now: i64) -> bool needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let fd = try { std.sys.Net.accept_nonblocking(listener)? } catch {
+        err => {
+            if err.kind is .WouldBlock || err.is_interrupted() { return false }
+            if err.kind is .Other(code) {
+                if code == std.os.ECONNABORTED { return false }
+            }
+            fail err
+        },
+    }
+    errdefer std.sys.Net.close_quiet(move fd)
+    watch(mut poll, fd)?
+    let id = server.next_id
+    server.next_id += 1
+    let raw = std.os.into_raw(move fd)
+    let authed = requirepass.is_empty()
+    server.clients.insert(raw, Client { session: Session { id, authenticated: authed, plain: authed }, last_active_ms: now })
+    server.id_to_fd.insert(id, raw)
+    true
+}
+
+priv fn accept_tls(
+    tls_listen_raw: i32,
+    tls_server: Option<tls.TlsServer>,
+    mut poll: std.sys.Poller,
+    mut server: Server,
+    mut tls_slots: Vec<ClientTls>,
+    mut tls_free: Vec<u64>,
+    requirepass: str,
+    now: i64,
+) -> bool needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
+    if tls_listen_raw < 0 { return false }
+    let .Some(srv) = tls_server else { return false }
+    let lfd = std.os.from_raw(tls_listen_raw)
+    let accept_res: Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Net.accept_nonblocking(lfd)?)
+    } catch {
+        err => .Err(err),
+    }
+    let _ = std.os.into_raw(move lfd)
+    let fd = match move accept_res {
+        .Ok(f) => move f,
+        .Err(err) => {
+            if err.kind is .WouldBlock || err.is_interrupted() { return false }
+            if err.kind is .Other(code) {
+                if code == std.os.ECONNABORTED { return false }
+            }
+            fail err
+        },
+    }
+    errdefer std.sys.Net.close_quiet(move fd)
+    let seed = try { tls_random_seed()? } catch {
+        errno => fail std.sys.IoError { kind: .Other(errno.code), path: "" },
+    }
+    watch(mut poll, fd)?
+    let hs = tls.TlsServer.handshake(srv, seed)
+    let tidx = tls_slot_alloc(mut tls_slots, mut tls_free, move hs, now)
+    let id = server.next_id
+    server.next_id += 1
+    let raw = std.os.into_raw(move fd)
+    let authed = requirepass.is_empty()
+    server.clients.insert(raw, Client { session: Session { id, authenticated: authed, plain: authed }, last_active_ms: now, tls_idx: .Some(tidx) })
+    server.id_to_fd.insert(id, raw)
+    server.tls_active += 1
+    true
+}
+
+fn serve(
+    listener: std.os.Fd,
+    tls_listen_raw: i32,
+    mut tls_server: Option<tls.TlsServer>,
+    move store: Store,
+    move extra_dbs: Vec<Store>,
+    mut aof: Aof,
+    mut bg: Option<AsyncAof>,
+    max_clients: u64,
+    signals: std.sys.SignalWatcher,
+    force_poll: bool,
+    requirepass: str,
+    limits: Limits,
+    idle_timeout_ms: i64,
+    rdb_dir: str,
+    rdb_filename: str,
+    move rdb_save_rules: Vec<SaveRule>,
+    move boot: BootOpts,
+) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError, AofError } {
+    std.sys.Net.set_nonblocking(listener, true)?
+    if !force_poll {
+        if std.sys.Net.native_fd(listener) is .Some(nfd) {
+            if std.sys.Uring.open(nfd) is .Some(ring) {
+                serve_uring(listener, tls_listen_raw, mut tls_server, move ring, move store, move extra_dbs, mut aof, mut bg, max_clients, signals, requirepass, limits, idle_timeout_ms, rdb_dir, rdb_filename, move rdb_save_rules, move boot)?
+                return
+            }
+        }
+    }
+    serve_poll(listener, tls_listen_raw, mut tls_server, move store, move extra_dbs, mut aof, mut bg, max_clients, signals, requirepass, limits, idle_timeout_ms, rdb_dir, rdb_filename, move rdb_save_rules, move boot)?
+}

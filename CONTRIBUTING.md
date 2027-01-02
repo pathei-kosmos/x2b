@@ -4,11 +4,11 @@ Focused bug fixes, compatibility checks, and measured optimizations are welcome.
 
 ## Scope
 
-x2b `0.9.0` is a compact RESP2/RESP3 server with replication, cluster mode, zero external runtime dependencies, and zero C FFI. Open an issue before proposing breaking protocol changes or new persistence formats.
+x2b is a compact RESP2/RESP3 server with replication, cluster mode, zero external runtime dependencies, and zero C FFI. Open an issue before proposing breaking protocol changes or new persistence formats.
 
 ## Local setup
 
-Building and running x2b requires Blood `0.0.28` (pinned in [package.blood](package.blood)) and Clang 16+. Running the differential, benchmark, and PGO scripts also requires Python 3, `redis-server`, and `redis-benchmark` on `PATH` (plus `llvm-profdata` for `scripts/build_pgo.sh`).
+Building and running x2b requires Blood `0.0.30` (pinned in [package.blood](package.blood)) and Clang 16+. Running the differential, benchmark, and PGO scripts also requires Python 3, `redis-server`, and `redis-benchmark` on `PATH` (plus `llvm-profdata` for `scripts/build_pgo.sh`).
 
 ## Checks
 
@@ -16,7 +16,7 @@ Run these checks before opening a pull request. Run `blood bench` and `python3 s
 
 ```bash
 blood check
-blood lint --dead --entry x2b.main src/*.blood
+blood lint --dead --entry x2b.main src
 blood test
 blood bench
 python3 scripts/check.py

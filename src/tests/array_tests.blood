@@ -1,0 +1,456 @@
+namespace x2b
+
+priv fn arr_exec(
+    mut store: Store,
+    mut s: Session,
+    mut aof: Aof,
+    mut ps: PubSub,
+    mut ctrl: ServerControl,
+    now_ms: i64,
+    args: [str],
+) -> str fails { std.Malformed } {
+    let b = std.bytes.Bytes.new()
+    let sp: Vec<Span> = []
+    let out = std.bytes.Bytes.new()
+    for a in args {
+        let st = b.len()
+        b.push_str(a)
+        sp.push(Span { start: st, end: b.len() })
+    }
+    execute(mut store, mut s, mut aof, mut ps, b, sp, now_ms, 1000, ServerStats { wall_us: (now_ms + 1000) * 1000 }, mut ctrl, mut out)
+    out.to_str()?.clone()
+}
+
+test "Sparse Arrays cover all 18 AR* commands, sparse index 1000000, AOF, and RDB" {
+    provide { std.sys.MemFs() } {
+        let store = Store {}
+        let s = Session {}
+        let ps = PubSub {}
+        let ctrl = ServerControl {}
+        {
+            let aof = { let _ex_db: Vec<Store> = []; aof_open_dbs("arr.aof", .Always, 0, mut store, mut _ex_db, 10, 1010)? }
+            defer aof_close(move aof)
+            assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["ARSET", "a", "0", "x", "y"])? == ":2\r\n"
+            assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["ARSET", "a", "1000000", "far"])? == ":1\r\n"
+            assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["ARGET", "a", "1000000"])? == "$3\r\nfar\r\n"
+            assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["ARGET", "a", "5"])? == "$-1\r\n"
+            assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["ARLEN", "a"])? == ":1000001\r\n"
+            assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["ARCOUNT", "a"])? == ":3\r\n"
+            assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["ARCOUNT", "a", "0", "10"])? == ":2\r\n"
+            assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["TYPE", "a"])? == "+array\r\n"
+            assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["OBJECT", "ENCODING", "a"])? == "$5\r\narray\r\n"
+            assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["ARMSET", "a", "2", "z", "3", "w"])? == "+OK\r\n"
+            assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["ARMGET", "a", "0", "2", "9"])? == "*3\r\n$1\r\nx\r\n$1\r\nz\r\n$-1\r\n"
+            assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["ARGETRANGE", "a", "0", "2"])? == "*3\r\n$1\r\nx\r\n$1\r\ny\r\n$1\r\nz\r\n"
+            assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["ARINSERT", "a", "1", "ins"])? == ":1000002\r\n"
+            assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["ARGET", "a", "1"])? == "$3\r\nins\r\n"
+            assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["ARLASTITEMS", "a", "2"]).contains("far")?
+            assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["ARSCAN", "a", "0", "COUNT", "2"]).contains("ins")?
+            assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["ARGREP", "a", "f*"]).contains("far")?
+            assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["ARSEEK", "a", "0", "START"])? == ":0\r\n"
+            assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["ARNEXT", "a", "COUNT", "2"]).contains("ins")?
+            assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["ARINFO", "a"]).contains("chunks")?
+            assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["ARDELRANGE", "a", "1", "2", "COMPACT"])? == ":2\r\n"
+            assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["ARDEL", "a", "0"])? == ":1\r\n"
+            assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["ARRING", "r", "2", "a1", "a2", "a3"])? == ":1\r\n"
+            assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["ARGET", "r", "0"])? == "$2\r\na3\r\n"
+            assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["AROP", "COPY", "r", "rc"])? == ":1\r\n"
+            assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["AROP", "CONCAT", "cat", "r", "rc"])? == ":4\r\n"
+            assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["AROP", "TRIM", "cat", "0", "1"])? == "+OK\r\n"
+            assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["ARCOUNT", "cat"])? == ":2\r\n"
+            assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["AROP", "CLEAR", "cat"])? == "+OK\r\n"
+            aof_flush(mut aof, 10)?
+            rdb_save_file_stream("arr.rdb", store, ctrl.extra_dbs, ctrl.scripts.libs, 10, 1010, 1)?
+        }
+        let s2 = Store {}
+        let ex2: Vec<Store> = []
+        let a2 = aof_open_dbs("arr.aof", .Always, 0, mut s2, mut ex2, 10, 1010)?
+        defer aof_close(move a2)
+        assert arr_exec(mut s2, mut s, mut a2, mut ps, mut ctrl, 10, ["ARGET", "r", "0"])? == "$2\r\na3\r\n"
+        let s3 = Store {}
+        let ex3: Vec<Store> = []
+        let lf3: Vec<FuncAofEntry> = []
+        rdb_load_file("arr.rdb", mut s3, mut ex3, mut lf3, 10, 1010)?
+        let a3 = aof_disabled()
+        defer aof_close(move a3)
+        assert arr_exec(mut s3, mut s, mut a3, mut ps, mut ctrl, 10, ["ARGET", "r", "0"])? == "$2\r\na3\r\n"
+        assert arr_exec(mut s3, mut s, mut a3, mut ps, mut ctrl, 10, ["ARGET", "a", "999999"]).contains("far")?
+    }
+}
+
+test "Set member expiry promotes IntSet, stays consistent across commands, AOF, and RDB" {
+    provide { std.sys.MemFs() } {
+        let store = Store {}
+        let s = Session {}
+        let ps = PubSub {}
+        let ctrl = ServerControl {}
+        {
+            let aof = { let _ex_db: Vec<Store> = []; aof_open_dbs("sexp.aof", .Always, 0, mut store, mut _ex_db, 1000, 2000)? }
+            defer aof_close(move aof)
+            assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 1000, ["SADD", "is", "1", "2"])? == ":2\r\n"
+            assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 1000, ["OBJECT", "ENCODING", "is"])? == "$6\r\nintset\r\n"
+            assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 1000, ["SPEXPIRE", "is", "500", "MEMBERS", "1", "1"])? == "*1\r\n:1\r\n"
+            assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 1000, ["OBJECT", "ENCODING", "is"])? == "$9\r\nhashtable\r\n"
+            assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 1000, ["SPEXPIRE", "is", "200", "NX", "MEMBERS", "1", "1"])? == "*1\r\n:0\r\n"
+            assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 1000, ["SPEXPIRE", "is", "800", "GT", "MEMBERS", "1", "1"])? == "*1\r\n:1\r\n"
+            assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 1000, ["SPTTL", "is", "MEMBERS", "2", "1", "2"])? == "*2\r\n:800\r\n:-1\r\n"
+            assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 1000, ["SADDEX", "se", "PX", "400", "MEMBERS", "2", "a", "b"])? == ":2\r\n"
+            assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 1000, ["SPERSIST", "se", "MEMBERS", "1", "b"])? == "*1\r\n:1\r\n"
+            assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 1000, ["STTL", "se", "MEMBERS", "2", "a", "b"])? == "*2\r\n:1\r\n:-1\r\n"
+            assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 1000, ["SEXPIRETIME", "se", "MEMBERS", "1", "a"]).starts_with("*1\r\n:")?
+            assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 1000, ["SPEXPIRETIME", "se", "MEMBERS", "1", "a"])? == "*1\r\n:2400\r\n"
+            // Once all members expire, EXISTS / TYPE / DBSIZE drop the empty set cleanly.
+            assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 1000, ["SADDEX", "gone", "PX", "100", "MEMBERS", "1", "x"])? == ":1\r\n"
+            assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 1200, ["DBSIZE"])? == ":2\r\n"
+            assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 1200, ["EXISTS", "gone"])? == ":0\r\n"
+            assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 1200, ["TYPE", "gone"])? == "+none\r\n"
+            aof_flush(mut aof, 1000)?
+            rdb_save_file_stream("sexp.rdb", store, ctrl.extra_dbs, ctrl.scripts.libs, 1000, 2000, 1)?
+        }
+        let s2 = Store {}
+        let ex2: Vec<Store> = []
+        let a2 = aof_open_dbs("sexp.aof", .Always, 0, mut s2, mut ex2, 1000, 2000)?
+        defer aof_close(move a2)
+        assert arr_exec(mut s2, mut s, mut a2, mut ps, mut ctrl, 1000, ["SPTTL", "se", "MEMBERS", "2", "a", "b"])? == "*2\r\n:400\r\n:-1\r\n"
+        let s3 = Store {}
+        let ex3: Vec<Store> = []
+        let lf3: Vec<FuncAofEntry> = []
+        rdb_load_file("sexp.rdb", mut s3, mut ex3, mut lf3, 1000, 2000)?
+        let a3 = aof_disabled()
+        defer aof_close(move a3)
+        assert arr_exec(mut s3, mut s, mut a3, mut ps, mut ctrl, 1000, ["SPTTL", "se", "MEMBERS", "2", "a", "b"])? == "*2\r\n:400\r\n:-1\r\n"
+    }
+}
+
+test "Atomic INCREX, LMOVEM, ZMOVE, ZMOVEMEMBER, BZMOVE, protected-mode, inline escapes, INFO, LATENCY, XCLAIM LASTID" {
+    provide { std.sys.MemFs() } {
+        let store = Store {}
+        let s = Session {}
+        let ps = PubSub {}
+        let ctrl = ServerControl {}
+        let aof = aof_disabled()
+        defer aof_close(move aof)
+
+        // INCREX
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["INCREX", "cnt", "BYINT", "5", "LBOUND", "0", "UBOUND", "8", "EX", "10"])? == ":5\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["INCREX", "cnt", "BYINT", "5", "UBOUND", "8", "SATURATE", "EX", "99", "ENX"])? == ":8\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["TTL", "cnt"])? == ":10\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["INCREX", "cnt", "BYINT", "1", "UBOUND", "8"]).starts_with("-ERR")?
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["INCREX", "flt", "BYFLOAT", "2.5", "UBOUND", "2.0", "SATURATE"])? == "$1\r\n2\r\n"
+
+        // LMOVEM
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["RPUSH", "ls", "a", "b", "c"])? == ":3\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["LMOVEM", "ls", "ld", "LEFT", "RIGHT", "EXACTLY", "5"])? == "*0\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["LMOVEM", "ls", "ld", "LEFT", "RIGHT", "COUNT", "2", "BULK"])? == "*2\r\n$1\r\na\r\n$1\r\nb\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["LRANGE", "ld", "0", "-1"])? == "*2\r\n$1\r\nb\r\n$1\r\na\r\n"
+
+        // ZMOVE / ZMOVEMEMBER / BZMOVE
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["ZADD", "zs", "1", "m1", "2", "m2", "3", "m3"])? == ":3\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["ZMOVE", "zs", "zd", "MIN", "COUNT", "1"])? == "*2\r\n$2\r\nm1\r\n$1\r\n1\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["ZMOVEMEMBER", "zs", "zd", "m2"])? == ":1\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["BZMOVE", "zs", "zd", "MAX", "1"])? == "*2\r\n$2\r\nm3\r\n$1\r\n3\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["ZCARD", "zd"])? == ":3\r\n"
+
+        // Quoted inline escapes
+        let spans: Vec<Span> = []
+        let esc_buf = std.bytes.Bytes.new()
+        let esc_spans: Vec<Span> = []
+        let at: u64 = 0
+        let inline_cmd = "SET ek \"a\\nb\\x41\\\"\\\\\"\r\n"
+        read_frame(inline_cmd, mut at, mut spans, Limits {})?
+        assert inline_materialize_escapes(inline_cmd, spans, mut esc_buf, mut esc_spans)
+        assert std.bytes.eq(arg(esc_buf, esc_spans, 2), "a\nbA\"\\")
+
+        // INFO keysizes & stats (hits/misses)
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["GET", "cnt"])? == "$1\r\n8\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["GET", "nope"])? == "$-1\r\n"
+        let info_s = arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["INFO", "stats"])?
+        assert info_s.contains("keyspace_hits:1") && info_s.contains("keyspace_misses:1")
+        let info_k = arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["INFO", "keysizes"])?
+        assert info_k.contains("strings:") && info_k.contains("zsets:1")
+
+        // XCLAIM LASTID
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["XADD", "st", "1-0", "f", "v"]).starts_with("$3\r\n1-0")?
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["XGROUP", "CREATE", "st", "g", "0"])? == "+OK\r\n"
+        let _ = arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["XCLAIM", "st", "g", "c1", "0", "1-0", "LASTID", "5-0"])?
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["XINFO", "GROUPS", "st"]).contains("5-0")?
+
+        // LATENCY
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["CONFIG", "SET", "latency-monitor-threshold", "1"])? == "+OK\r\n"
+        latency_record(mut ctrl, "get", 10, 5)
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["LATENCY", "LATEST"]).contains("get")?
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["LATENCY", "HISTORY", "get"]).contains(":5")?
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["LATENCY", "DOCTOR"]).contains("latest 5ms")?
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["LATENCY", "RESET", "get"])? == ":1\r\n"
+
+        // protected-mode + multi-bind check
+        let cfg = Config {}
+        parse_conf_text("bind 127.0.0.1 ::1 0.0.0.0\nprotected-mode yes\n", mut cfg)?
+        assert cfg.binds.len() == 3 && cfg.protected_mode
+        assert !is_loopback_addr_str("0.0.0.0:6380") && is_loopback_addr_str("[::1]:6380")
+        ctrl.protected_mode = true
+        ctrl.has_non_loopback_bind = true
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["GET", "cnt"]).starts_with("-DENIED")?
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["CONFIG", "SET", "protected-mode", "no"])? == "+OK\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["GET", "cnt"])? == "$1\r\n8\r\n"
+    }
+}
+
+test "audit fixes cover arrays, sets, zsets, lists, increx, and restore" {
+    provide { std.sys.MemFs(), std.sim.SimClockStore(), std.sim.SimClock } {
+        let store = Store {}
+        let s = Session { id: 10 }
+        let ps = PubSub {}
+        let aof = aof_open_dbs("audit_regressions.aof", .EverySec, 0, mut store, mut [], 0, 1000)?
+        defer aof_close(move aof)
+        let ctrl = ServerControl {}
+
+        // ARGETRANGE overflow guard, ARSCAN/ARGREP early stop, AROP COPY cursor + maxmemory overwrite.
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["ARSET", "arr", "0", "a1", "b2", "a3"])? == ":3\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["ARGETRANGE", "arr", "0", "18446744073709551615"])? == "-ERR value is not an integer or out of range\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["ARGETRANGE", "arr", "0", "9223372036854775807"])? == "-ERR reply exceeds limit\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["ARSCAN", "arr", "0", "COUNT", "1"])? == "*2\r\n$1\r\n1\r\n*1\r\n*2\r\n:0\r\n$2\r\na1\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["ARGREP", "arr", "a*", "COUNT", "1"])? == "*1\r\n*2\r\n:0\r\n$2\r\na1\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["ARSEEK", "arr", "2"])? == ":2\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["AROP", "COPY", "arr", "arr_dst"])? == ":1\r\n"
+        let dst_aid = match lookup(mut store, "arr_dst", 100) { .Some(di) => store.entries[di].val_word, .None => 0 }
+        assert store.arrays[dst_aid].cursor == 2
+        // Overwriting an existing array of same size under tight maxmemory succeeds.
+        store.max_memory = store.used_bytes + 8
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["AROP", "COPY", "arr", "arr_dst"])? == ":1\r\n"
+        store.max_memory = 0
+
+        // SADDEX MXX on IntSet does not promote, SEXPIRE 0 GT returns 0, SMOVE preserves member TTL.
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["SADD", "is", "1", "2"])? == ":2\r\n"
+        let is_id = match lookup(mut store, "is", 100) { .Some(ii) => store.entries[ii].val_word, .None => 0 }
+        assert store.sets[is_id].is_intset
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["SADDEX", "is", "EX", "60", "MXX", "MEMBERS", "1", "999"])? == ":0\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["SEXPIRE", "is", "60", "XX", "MEMBERS", "2", "1", "999"])? == "*2\r\n:0\r\n:-2\r\n"
+        assert store.sets[is_id].is_intset
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["SADDEX", "es", "PX", "5000", "MEMBERS", "1", "tm"])? == ":1\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["SEXPIRE", "es", "0", "GT", "MEMBERS", "1", "tm"])? == "*1\r\n:0\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["SMOVE", "es", "es_dst", "tm"])? == ":1\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["SPTTL", "es_dst", "MEMBERS", "1", "tm"])? == "*1\r\n:5000\r\n"
+
+        // ZMOVE reply_limit refusal leaves src/dst untouched, BZMOVE timeout returns null, same-key preserves TTL.
+        let saved_lim = ctrl.limits
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["ZADD", "z1", "1", "longmember_aaaa", "2", "longmember_bbbb"])? == ":2\r\n"
+        ctrl.limits.reply_limit = 20
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["ZMOVE", "z1", "z2", "MIN", "COUNT", "2"])? == "-ERR reply exceeds limit\r\n"
+        ctrl.limits = saved_lim
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["ZCARD", "z1"])? == ":2\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["ZCARD", "z2"])? == ":0\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["ZADD", "zsolo", "1", "only"])? == ":1\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["PEXPIRE", "zsolo", "4000"])? == ":1\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["BZMOVE", "zsolo", "zsolo", "MIN", "0"])? == "*2\r\n$4\r\nonly\r\n$1\r\n1\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["PTTL", "zsolo"])? == ":4000\r\n"
+        // BZMOVE timeout returns null.
+        let bs = Session { id: 99 }
+        assert arr_exec(mut store, mut bs, mut aof, mut ps, mut ctrl, 100, ["BZMOVE", "z_empty", "z_out", "MIN", "0.05"])? == ""
+        assert bs.blocked
+        block_expire_timeouts(mut ctrl.blocked, mut ps, 200)
+        assert ctrl.blocked.wake_replies.len() == 1
+        assert std.bytes.eq(ctrl.blocked.wake_replies[0].payload, "$-1\r\n")
+
+        // LMOVEM reply_limit refusal leaves src/dst untouched, singleton TTL preserved.
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["RPUSH", "l1", "long_elem_1111", "long_elem_2222"])? == ":2\r\n"
+        ctrl.limits.reply_limit = 20
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["LMOVEM", "l1", "l2", "LEFT", "RIGHT", "COUNT", "2"])? == "-ERR reply exceeds limit\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["BLMPOP", "0", "1", "l1", "LEFT", "COUNT", "2"])? == "-ERR reply exceeds limit\r\n"
+        ctrl.limits = saved_lim
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["LLEN", "l1"])? == ":2\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["LLEN", "l2"])? == ":0\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["RPUSH", "lsolo", "one"])? == ":1\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["PEXPIRE", "lsolo", "3000"])? == ":1\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["LMOVEM", "lsolo", "lsolo", "LEFT", "RIGHT", "COUNT", "1"])? == "*1\r\n$3\r\none\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["PTTL", "lsolo"])? == ":3000\r\n"
+
+        // INCREX parses LBOUND after BYFLOAT is known, past PXAT deletes key.
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["INCREX", "ixf", "LBOUND", "0", "BYFLOAT", "-1.5"])? == "-ERR value below lower bound\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["INCREX", "ixf", "LBOUND", "0", "BYFLOAT", "1.5"])? == "$3\r\n1.5\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["INCREX", "ixp", "BYINT", "5", "PXAT", "500"])? == ":5\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["GET", "ixp"])? == "$-1\r\n"
+
+        // INFO keysizes / KEYS / DBSIZE skip sets whose members all expired.
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["SADDEX", "all_exp", "PX", "10", "MEMBERS", "1", "x"])? == ":1\r\n"
+        assert !arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 200, ["KEYS", "all_exp"]).contains("all_exp")?
+        let ik = arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 200, ["INFO", "keysizes"])?
+        assert ik.contains("sets:2\r\n") // only `is` and `es_dst` remain live
+
+        // RESTORE with past ABSTTL does not evict existing keys.
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 200, ["SET", "keep", "live"])? == "+OK\r\n"
+        let dump_bytes = rdb_dump_key_with_limit(store, lookup(mut store, "keep", 200) ?? 0, 200, 1200, rdb_crc64_table(), std.u64.MAX) ?? []
+        store.max_memory = store.used_bytes
+        store.eviction = .AllKeysLru
+        let prev_ev = store.evicted_keys
+        let rb = std.bytes.Bytes.new()
+        let rsp: Vec<Span> = []
+        let rout = std.bytes.Bytes.new()
+        let p0 = rb.len(); rb.push_str("RESTORE"); rsp.push(Span { start: p0, end: rb.len() })
+        let p1 = rb.len(); rb.push_str("dead_k"); rsp.push(Span { start: p1, end: rb.len() })
+        let p2 = rb.len(); rb.push_str("500"); rsp.push(Span { start: p2, end: rb.len() })
+        let p3 = rb.len(); rb.push_bytes(dump_bytes); rsp.push(Span { start: p3, end: rb.len() })
+        let p4 = rb.len(); rb.push_str("ABSTTL"); rsp.push(Span { start: p4, end: rb.len() })
+        execute(mut store, mut s, mut aof, mut ps, rb, rsp, 200, 1000, ServerStats {}, mut ctrl, mut rout)
+        assert rout.to_str()? == "+OK\r\n"
+        assert store.evicted_keys == prev_ev
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 200, ["GET", "keep"])? == "$4\r\nlive\r\n"
+    }
+}
+
+test "HOTKEYS, MEMORY, INFO stats, LATENCY HISTOGRAM, CLIENT controls, MODULE, DEBUG, ARGREP RE, HIMPORT, SUNIONCARD, PFSELFTEST" {
+    provide { std.sys.MemFs(), std.sim.SimClockStore(), std.sim.SimClock } {
+        let store = Store {}
+        let s = Session { id: 1 }
+        let aof = aof_disabled()
+        defer aof_close(move aof)
+        let ps = PubSub {}
+        let ctrl = ServerControl {}
+        client_meta_add_addr(mut ctrl, 1, 0, "127.0.0.1:1")
+        // HOTKEYS lifecycle via reply() measures real CPU and net bytes.
+        let sp: Vec<Span> = []
+        let inp = std.bytes.Bytes.new()
+        let out = std.bytes.Bytes.new()
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 100, ["HOTKEYS", "START", "METRICS", "2", "CPU", "NET", "COUNT", "10"])? == "+OK\r\n"
+        inp.push_str("*3\r\n$3\r\nSET\r\n$6\r\nhotkey\r\n$5\r\nvalue\r\n")
+        let _ = reply(mut store, mut s, mut aof, mut ps, mut sp, mut inp, 110, 1000, ServerStats { wall_us: 1110000 }, mut ctrl, mut out)
+        assert out.to_str()? == "+OK\r\n"
+        let hk = arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 120, ["HOTKEYS", "GET"])?
+        assert hk.contains("tracking-active") && hk.contains("by-cpu-time-us") && hk.contains("by-net-bytes") && hk.contains("hotkey")
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 130, ["HOTKEYS", "STOP"])? == "+OK\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 140, ["HOTKEYS", "RESET"])? == "+OK\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 150, ["HOTKEYS", "GET"])? == "*-1\r\n"
+
+        // MEMORY STATS / DOCTOR / PURGE.
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 150, ["MEMORY", "STATS"]).contains("total.allocated")?
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 150, ["MEMORY", "DOCTOR"]).contains("memory")?
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 150, ["MEMORY", "PURGE"])? == "+OK\r\n"
+
+        // INFO commandstats / latencystats and LATENCY HISTOGRAM.
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 150, ["INFO", "commandstats"]).contains("cmdstat_set:")?
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 150, ["INFO", "latencystats"]).contains("latency_percentiles_usec_set:")?
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 150, ["LATENCY", "HISTOGRAM", "set"]).contains("histogram_usec")?
+
+        // CLIENT REPLY OFF/SKIP/ON, NO-EVICT, NO-TOUCH, TRACKINGINFO, UNBLOCK.
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 150, ["CLIENT", "REPLY", "OFF"])? == ""
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 150, ["PING"])? == ""
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 150, ["CLIENT", "REPLY", "ON"])? == "+OK\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 150, ["CLIENT", "REPLY", "SKIP"])? == ""
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 150, ["PING"])? == ""
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 150, ["PING"])? == "+PONG\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 150, ["CLIENT", "NO-EVICT", "ON"])? == "+OK\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 150, ["CLIENT", "NO-TOUCH", "ON"])? == "+OK\r\n"
+        let cl = arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 150, ["CLIENT", "LIST"])?
+        assert cl.contains("no-evict=1") && cl.contains("no-touch=1")
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 150, ["CLIENT", "TRACKING", "ON", "BCAST", "PREFIX", "u:"])? == "+OK\r\n"
+        let ti = arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 150, ["CLIENT", "TRACKINGINFO"])?
+        assert ti.contains("bcast") && ti.contains("u:")
+        let s2 = Session { id: 2 }
+        assert arr_exec(mut store, mut s2, mut aof, mut ps, mut ctrl, 150, ["BLPOP", "empty_bl", "1"])? == ""
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 150, ["CLIENT", "UNBLOCK", "2", "ERROR"])? == ":1\r\n"
+        assert std.bytes.eq(ctrl.blocked.wake_replies[0].payload, "-UNBLOCKED client unblocked via CLIENT UNBLOCK\r\n")
+        assert arr_exec(mut store, mut s2, mut aof, mut ps, mut ctrl, 150, ["CLIENT", "UNBLOCK", "999"])? == ":0\r\n"
+
+        // MODULE LIST and DEBUG safe subset.
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 150, ["MODULE", "LIST"]).contains("vectorset")?
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 150, ["DEBUG", "SLEEP", "0"])? == "+OK\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 150, ["DEBUG", "POPULATE", "3", "dp", "4"])? == "+OK\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 150, ["DEBUG", "OBJECT", "dp:0"]).contains("encoding:")?
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 150, ["DEBUG", "SET-ACTIVE-EXPIRE", "0"])? == "+OK\r\n"
+        assert !ctrl.active_expire_enabled
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 150, ["DEBUG", "ERROR", "boom"])? == "-boom\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 150, ["DEBUG", "RELOAD", "NOSAVE"])? == "+OK\r\n"
+
+        // ARGREP RE [NOCASE] including ReDoS pattern.
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 150, ["ARSET", "re_arr", "0", "Alpha12", "beta", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"])? == ":3\r\n"
+        let rg = arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 150, ["ARGREP", "re_arr", "^alpha[0-9]+$", "RE", "NOCASE"])?
+        assert rg.contains("Alpha12") && !rg.contains("beta")
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 150, ["ARGREP", "re_arr", "^(a+)+b$", "RE"])? == "*0\r\n"
+
+        // HIMPORT, SUNIONCARD, PFSELFTEST through execute().
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 150, ["HIMPORT", "hi", "f1", "v1", "f2", "v2"])? == ":2\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 150, ["HGET", "hi", "f2"])? == "$2\r\nv2\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 150, ["SADD", "su1", "a", "b"])? == ":2\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 150, ["SADD", "su2", "b", "c"])? == ":2\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 150, ["SUNIONCARD", "2", "su1", "su2"])? == ":3\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 150, ["PFSELFTEST"])? == "+OK\r\n"
+    }
+}
+
+test "CLUSTER routing, MOVED, ASK, ASKING, TRYAGAIN, CROSSSLOT, CLUSTERDOWN, READONLY, MULTI, and subcommands" {
+    provide { std.sys.MemFs() } {
+        let store = Store { cluster_enabled: true, cluster_slot_counts: Vec.filled(CLUSTER_SLOTS, 0u32) }
+        let aof = aof_disabled()
+        defer aof_close(move aof)
+        let ps = PubSub {}
+        let s = Session { id: 1 }
+        let ctrl = ServerControl {}
+        ctrl.cluster.enabled = true
+        let id0: [u8] = "1111111111111111111111111111111111111111"
+        let id1: [u8] = "2222222222222222222222222222222222222222"
+        cluster_init_myself(mut ctrl.cluster, id0, "127.0.0.1", 7000u16, 17000u16)
+        ctrl.cluster.nodes.push(ClusterNode { id: id1.to_vec(), addr: "127.0.0.1", port: 7001u16, bus_port: 17001u16, flags: CF_MASTER })
+
+        // KEYSLOT works and partial coverage returns CLUSTERDOWN.
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["CLUSTER", "KEYSLOT", "foo"])? == ":12182\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["GET", "foo"])? == "-CLUSTERDOWN The cluster is down\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["CLUSTER", "ADDSLOTSRANGE", "0", "16383"])? == "+OK\r\n"
+        assert ctrl.cluster.state_ok
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["CLUSTER", "INFO"]).contains("cluster_state:ok")?
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["CLUSTER", "NODES"]).contains("myself,master")?
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["CLUSTER", "SLOTS"]).contains(":16383\r\n")?
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["CLUSTER", "SHARDS"]).contains("online")?
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["CLUSTER", "BUMPEPOCH"])? == "+BUMPED\r\n"
+
+        // Single-slot SET/GET, COUNTKEYSINSLOT, GETKEYSINSLOT, and RESET refusal with keys.
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["SET", "{tag}a", "1"])? == "+OK\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["SET", "{tag}b", "2"])? == "+OK\r\n"
+        let tslot = cluster_key_slot("{tag}a")
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["CLUSTER", "COUNTKEYSINSLOT", "$tslot"])? == ":2\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["CLUSTER", "GETKEYSINSLOT", "$tslot", "1"]).contains("{tag}")?
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["CLUSTER", "RESET"]).contains("must contain no keys")?
+
+        // CROSSSLOT on multi-key and inside MULTI.
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["MGET", "foo", "bar"])?.starts_with("-CROSSSLOT")
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["MULTI"])? == "+OK\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["GET", "{tag}a"])? == "+QUEUED\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["GET", "bar"])?.starts_with("-CROSSSLOT")
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["DISCARD"])? == "+OK\r\n"
+
+        // MIGRATING -> ASK / ASKING / TRYAGAIN.
+        let id1_s = "2222222222222222222222222222222222222222"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["CLUSTER", "SETSLOT", "$tslot", "MIGRATING", id1_s.clone()])? == "+OK\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["GET", "{tag}missing"])? == "-ASK $tslot 127.0.0.1:7001\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["MGET", "{tag}a", "{tag}missing"])?.starts_with("-TRYAGAIN")
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["ASKING"])? == "+OK\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["GET", "{tag}missing"])? == "$-1\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["CLUSTER", "SETSLOT", "$tslot", "STABLE"])? == "+OK\r\n"
+
+        // Remote slot -> MOVED.
+        let fslot = cluster_key_slot("foo")
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["CLUSTER", "SETSLOT", "$fslot", "NODE", id1_s])? == "+OK\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["GET", "foo"])? == "-MOVED $fslot 127.0.0.1:7001\r\n"
+
+        // allow-reads-when-down lets reads succeed when DELSLOTS breaks coverage.
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["CLUSTER", "DELSLOTS", "0"])? == "+OK\r\n"
+        assert !ctrl.cluster.state_ok
+        ctrl.cluster.allow_reads_when_down = true
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["GET", "{tag}a"])? == "$1\r\n1\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["SET", "{tag}a", "9"])? == "-CLUSTERDOWN The cluster is down\r\n"
+        ctrl.cluster.allow_reads_when_down = false
+
+        // Replica READONLY / READWRITE.
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["CLUSTER", "ADDSLOTS", "0"])? == "+OK\r\n"
+        ctrl.cluster.nodes[0].flags = CF_MYSELF | CF_REPLICA
+        ctrl.cluster.nodes[0].master_idx = 1u16
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["GET", "foo"])? == "-MOVED $fslot 127.0.0.1:7001\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["READONLY"])? == "+OK\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["GET", "foo"])? == "$-1\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["READWRITE"])? == "+OK\r\n"
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["GET", "foo"])? == "-MOVED $fslot 127.0.0.1:7001\r\n"
+
+        // FLUSHSLOTS clears self-owned slots.
+        assert arr_exec(mut store, mut s, mut aof, mut ps, mut ctrl, 10, ["CLUSTER", "FLUSHSLOTS"])? == "+OK\r\n"
+        assert ctrl.cluster.owners[0] == CLUSTER_NO_NODE
+    }
+}

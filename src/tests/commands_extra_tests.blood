@@ -1,0 +1,833 @@
+namespace x2b
+
+// Additional core, string, key, hash, list, set, and zset command tests.
+
+test "pre-auth limits, idle --timeout, EXPIRE flags, COPY, RANDOMKEY, TOUCH, and FLUSHDB ASYNC" {
+    // Pre-auth read_frame rejects >10 args cleanly.
+    let spans: Vec<Span> = Vec.with_capacity(16)
+    let at: u64 = 0
+    let rejected = try {
+        read_frame("*11\r\n", mut at, mut spans, PRE_AUTH_LIMITS)?
+        false
+    } catch { Invalid {} => true, Incomplete {} => false }
+    assert rejected
+
+    // Idle timeout closes non-subscribed clients while leaving subscribed clients connected.
+    provide { std.os.Libc, std.sys.MemFs(), std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimNetStore(), std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll, std.sys.Signals.Test() } {
+        let addr = std.sys.SocketAddr.localhost(6389)
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer std.sys.Signals.close(move signals) ?? ()
+        let server = Server {}
+        let aof = aof_disabled()
+        defer aof_close(move aof)
+        defer close_clients(server.clients)
+        watch(mut poll, listener)?
+        let c1 = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c1)
+        let c2 = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c2)
+        assert accept(listener, mut poll, mut server, "", 100)?
+        assert accept(listener, mut poll, mut server, "", 100)?
+        let entries = server.clients.values_view_mut()
+        entries[0].session.sub_count = 1
+        let ctrl_idle = ServerControl {}
+        let tls_slots: Vec<ClientTls> = []
+        let tls_free: Vec<u64> = []
+        defer tls_slots_close_all(move tls_slots)
+        close_idle_poll(mut server, mut ctrl_idle, mut poll, mut tls_slots, mut tls_free, 2000, 1000)
+        assert server.clients.len() == 1
+    }
+
+    // EXPIRE NX/XX/GT/LT, COPY, RANDOMKEY, TOUCH, FLUSHDB ASYNC.
+    let store = Store {}
+    assert run_command(mut store, 0, ["SET", "ek", "v"]) == "+OK\r\n"
+    assert run_command(mut store, 0, ["PEXPIRE", "ek", "1000", "XX"]) == ":0\r\n"
+    assert run_command(mut store, 0, ["PEXPIRE", "ek", "1000", "NX"]) == ":1\r\n"
+    assert run_command(mut store, 0, ["PEXPIRE", "ek", "2000", "NX"]) == ":0\r\n"
+    assert run_command(mut store, 0, ["PEXPIRE", "ek", "500", "GT"]) == ":0\r\n"
+    assert run_command(mut store, 0, ["PEXPIRE", "ek", "3000", "GT"]) == ":1\r\n"
+    assert run_command(mut store, 0, ["PEXPIRE", "ek", "5000", "LT"]) == ":0\r\n"
+    assert run_command(mut store, 0, ["PEXPIRE", "ek", "1500", "LT"]) == ":1\r\n"
+    assert run_command(mut store, 0, ["PEXPIRE", "ek", "1500", "NX", "XX"]).starts_with("-ERR NX and XX")
+    assert run_command(mut store, 0, ["PEXPIRE", "ek", "1500", "GT", "LT"]).starts_with("-ERR GT and LT")
+    assert run_command(mut store, 0, ["PEXPIRE", "ek", "1000", "XX", "LT"]) == ":1\r\n"
+    assert pttl(mut store, "ek", 0) == 1000
+
+    assert run_command(mut store, 0, ["COPY", "ek", "ek2"]) == ":1\r\n"
+    assert run_command(mut store, 0, ["COPY", "ek", "ek2"]) == ":0\r\n"
+    assert run_command(mut store, 0, ["GET", "ek2"]) == "$1\r\nv\r\n"
+    assert pttl(mut store, "ek2", 0) == 1000
+    assert run_command(mut store, 0, ["SET", "ek2", "new"]) == "+OK\r\n"
+    assert run_command(mut store, 0, ["COPY", "ek", "ek2", "REPLACE"]) == ":1\r\n"
+    assert run_command(mut store, 0, ["GET", "ek2"]) == "$1\r\nv\r\n"
+    assert run_command(mut store, 0, ["TOUCH", "ek", "ek2", "missing"]) == ":2\r\n"
+    assert run_command(mut store, 0, ["RANDOMKEY"]).starts_with("$")
+    let seq = store.write_seq
+    assert run_command(mut store, 0, ["FLUSHDB", "ASYNC"]) == "+OK\r\n"
+    assert store.write_seq == seq + 1
+    assert run_command(mut store, 0, ["RANDOMKEY"]) == "$-1\r\n"
+}
+
+test "Hash field expiry, AOF replay/compaction, HSTRLEN, HRANDFIELD, HGETDEL, HGETEX, and HSETEX" {
+    provide { std.sys.MemFs() } {
+        let store = Store {}
+        {
+            let aof = { let _ex_db: Vec<Store> = []; aof_open_dbs("hfe.aof", .Always, 0, mut store, mut _ex_db, 100, 1000)? }
+            defer aof_close(move aof)
+            assert exec_with_aof(mut store, mut aof, 100, 1000, ["HSETEX", "h", "FNX", "PX", "500", "FIELDS", "2", "a", "alpha", "b", "beta"]) == ":1\r\n"
+            assert exec_with_aof(mut store, mut aof, 100, 1000, ["HSETEX", "h", "FNX", "FIELDS", "1", "a", "other"]) == ":0\r\n"
+            assert exec_with_aof(mut store, mut aof, 100, 1000, ["HSTRLEN", "h", "a"]) == ":5\r\n"
+            assert exec_with_aof(mut store, mut aof, 100, 1000, ["HPTTL", "h", "FIELDS", "2", "a", "missing"]) == "*2\r\n:500\r\n:-2\r\n"
+            assert exec_with_aof(mut store, mut aof, 100, 1000, ["HPERSIST", "h", "FIELDS", "1", "b"]) == "*1\r\n:1\r\n"
+            assert exec_with_aof(mut store, mut aof, 100, 1000, ["HPTTL", "h", "FIELDS", "1", "b"]) == "*1\r\n:-1\r\n"
+            assert exec_with_aof(mut store, mut aof, 100, 1000, ["HGETEX", "h", "PX", "2000", "FIELDS", "1", "b"]) == "*1\r\n$4\r\nbeta\r\n"
+            assert exec_with_aof(mut store, mut aof, 100, 1000, ["HPEXPIRE", "h", "100", "LT", "FIELDS", "1", "a"]) == "*1\r\n:1\r\n"
+            assert exec_with_aof(mut store, mut aof, 100, 1000, ["HRANDFIELD", "h", "2", "WITHVALUES"]).starts_with("*4\r\n")
+            // Field `a` expires at 200ms, `b` stays live until 2100ms.
+            assert exec_with_aof(mut store, mut aof, 300, 1200, ["HGET", "h", "a"]) == "$-1\r\n"
+            assert exec_with_aof(mut store, mut aof, 300, 1200, ["HLEN", "h"]) == ":1\r\n"
+            assert exec_with_aof(mut store, mut aof, 300, 1200, ["HSET", "h", "c", "gamma"]) == ":1\r\n"
+            assert exec_with_aof(mut store, mut aof, 300, 1200, ["HGETDEL", "h", "FIELDS", "1", "c"]) == "*1\r\n$5\r\ngamma\r\n"
+            aof_flush(mut aof, 300)?
+            aof_compact_dbs(mut aof, mut store, [], 300, 1200)?
+        }
+        let s2 = Store {}
+        let aof2 = { let _ex_db: Vec<Store> = []; aof_open_dbs("hfe.aof", .Always, 0, mut s2, mut _ex_db, 400, 1300)? }
+        defer aof_close(move aof2)
+        assert run_command(mut s2, 400, ["HGET", "h", "b"]) == "$4\r\nbeta\r\n"
+        assert run_command(mut s2, 400, ["HPTTL", "h", "FIELDS", "1", "b"]) == "*1\r\n:1700\r\n"
+        assert run_command(mut s2, 2500, ["HLEN", "h"]) == ":0\r\n"
+        assert store_len(s2) == 0
+    }
+}
+
+test "Lists LPUSHX, RPUSHX, LINSERT (TAG_LINSERT replay), LPOS, and LMPOP" {
+    provide { std.sys.MemFs() } {
+        let store = Store {}
+        {
+            let aof = { let _ex_db: Vec<Store> = []; aof_open_dbs("lins.aof", .Always, 0, mut store, mut _ex_db, 0, 1000)? }
+            defer aof_close(move aof)
+            assert exec_with_aof(mut store, mut aof, 0, 1000, ["LPUSHX", "nope", "a"]) == ":0\r\n"
+            assert exec_with_aof(mut store, mut aof, 0, 1000, ["RPUSH", "l", "a", "c", "a", "d"]) == ":4\r\n"
+            assert exec_with_aof(mut store, mut aof, 0, 1000, ["LPUSHX", "l", "z"]) == ":5\r\n"
+            assert exec_with_aof(mut store, mut aof, 0, 1000, ["RPUSHX", "l", "e"]) == ":6\r\n"
+            assert exec_with_aof(mut store, mut aof, 0, 1000, ["LINSERT", "l", "BEFORE", "c", "b"]) == ":7\r\n"
+            assert exec_with_aof(mut store, mut aof, 0, 1000, ["LINSERT", "l", "AFTER", "missing", "x"]) == ":-1\r\n"
+            assert exec_with_aof(mut store, mut aof, 0, 1000, ["LPOS", "l", "a"]) == ":1\r\n"
+            assert exec_with_aof(mut store, mut aof, 0, 1000, ["LPOS", "l", "a", "RANK", "2"]) == ":4\r\n"
+            assert exec_with_aof(mut store, mut aof, 0, 1000, ["LPOS", "l", "a", "COUNT", "0"]) == "*2\r\n:1\r\n:4\r\n"
+            assert exec_with_aof(mut store, mut aof, 0, 1000, ["LPOS", "l", "a", "RANK", "-1"]) == ":4\r\n"
+            assert exec_with_aof(mut store, mut aof, 0, 1000, ["LMPOP", "2", "empty", "l", "RIGHT", "COUNT", "2"]) == "*2\r\n$1\r\nl\r\n*2\r\n$1\r\ne\r\n$1\r\nd\r\n"
+            aof_flush(mut aof, 0)?
+        }
+        let s2 = Store {}
+        let aof2 = { let _ex_db: Vec<Store> = []; aof_open_dbs("lins.aof", .Always, 0, mut s2, mut _ex_db, 0, 1000)? }
+        defer aof_close(move aof2)
+        assert run_command(mut s2, 0, ["LRANGE", "l", "0", "-1"]) == "*5\r\n$1\r\nz\r\n$1\r\na\r\n$1\r\nb\r\n$1\r\nc\r\n$1\r\na\r\n"
+    }
+}
+
+test "Sets SMOVE, SINTERCARD (strided LIMIT), and S*STORE" {
+    let store = Store {}
+    assert run_command(mut store, 0, ["SADD", "a", "1", "2", "3", "4"]) == ":4\r\n"
+    assert run_command(mut store, 0, ["SADD", "b", "2", "3", "4", "5"]) == ":4\r\n"
+    assert run_command(mut store, 0, ["SMOVE", "a", "c", "1"]) == ":1\r\n"
+    assert run_command(mut store, 0, ["SMOVE", "a", "c", "99"]) == ":0\r\n"
+    assert run_command(mut store, 0, ["SINTERCARD", "2", "a", "b"]) == ":3\r\n"
+    assert run_command(mut store, 0, ["SINTERCARD", "2", "a", "b", "LIMIT", "2"]) == ":2\r\n"
+    assert run_command(mut store, 0, ["SUNIONSTORE", "u", "a", "b", "c"]) == ":5\r\n"
+    assert run_command(mut store, 0, ["SINTERSTORE", "i", "a", "b"]) == ":3\r\n"
+    assert run_command(mut store, 0, ["SDIFFSTORE", "d", "b", "a"]) == ":1\r\n"
+    assert run_command(mut store, 0, ["SISMEMBER", "d", "5"]) == ":1\r\n"
+    // Strided SINTERCARD with > 16 items stops cleanly at LIMIT.
+    for k in 0..40 {
+        let _ = run_command(mut store, 0, ["SADD", "sa", "e$k"])
+        let _ = run_command(mut store, 0, ["SADD", "sb", "e$k"])
+    }
+    assert run_command(mut store, 0, ["SINTERCARD", "2", "sa", "sb", "LIMIT", "5"]) == ":5\r\n"
+}
+
+test "ZSet ZMSCORE, ZRANDMEMBER, ZREMRANGE*, ZLEX*, ZRANGE BYLEX, ZMPOP, ZUNION/INTER/DIFF/STORE, and ZRANGESTORE" {
+    let store = Store {}
+    assert run_command(mut store, 0, ["ZADD", "z1", "0", "a", "0", "b", "0", "c", "0", "d"]) == ":4\r\n"
+    assert run_command(mut store, 0, ["ZMSCORE", "z1", "a", "nope", "d"]) == "*3\r\n$1\r\n0\r\n$-1\r\n$1\r\n0\r\n"
+    assert run_command(mut store, 0, ["ZRANDMEMBER", "z1", "2", "WITHSCORES"]).starts_with("*4\r\n")
+    assert run_command(mut store, 0, ["ZLEXCOUNT", "z1", "[b", "[d"]) == ":3\r\n"
+    assert run_command(mut store, 0, ["ZRANGEBYLEX", "z1", "(a", "[c"]) == "*2\r\n$1\r\nb\r\n$1\r\nc\r\n"
+    assert run_command(mut store, 0, ["ZREVRANGEBYLEX", "z1", "[d", "(a", "LIMIT", "0", "2"]) == "*2\r\n$1\r\nd\r\n$1\r\nc\r\n"
+    assert run_command(mut store, 0, ["ZRANGE", "z1", "[b", "[c", "BYLEX"]) == "*2\r\n$1\r\nb\r\n$1\r\nc\r\n"
+    assert run_command(mut store, 0, ["ZRANGESTORE", "zs", "z1", "[b", "[c", "BYLEX"]) == ":2\r\n"
+    assert run_command(mut store, 0, ["ZCARD", "zs"]) == ":2\r\n"
+    assert run_command(mut store, 0, ["ZREMRANGEBYLEX", "z1", "(b", "[d"]) == ":2\r\n"
+    assert run_command(mut store, 0, ["ZCARD", "z1"]) == ":2\r\n"
+
+    assert run_command(mut store, 0, ["ZADD", "za", "1", "x", "2", "y", "3", "z"]) == ":3\r\n"
+    assert run_command(mut store, 0, ["ZADD", "zb", "10", "y", "20", "z", "30", "w"]) == ":3\r\n"
+    assert run_command(mut store, 0, ["ZUNION", "2", "za", "zb", "WEIGHTS", "2", "1", "AGGREGATE", "SUM", "WITHSCORES"]).starts_with("*8\r\n")
+    assert run_command(mut store, 0, ["ZINTERCARD", "2", "za", "zb", "LIMIT", "1"]) == ":1\r\n"
+    assert run_command(mut store, 0, ["ZINTERSTORE", "zi", "2", "za", "zb", "AGGREGATE", "MAX"]) == ":2\r\n"
+    assert run_command(mut store, 0, ["ZSCORE", "zi", "y"]) == "$2\r\n10\r\n"
+    assert run_command(mut store, 0, ["ZDIFFSTORE", "zd", "2", "za", "zb"]) == ":1\r\n"
+    assert run_command(mut store, 0, ["ZSCORE", "zd", "x"]) == "$1\r\n1\r\n"
+    assert run_command(mut store, 0, ["ZUNIONSTORE", "zu", "2", "za", "zb", "AGGREGATE", "MIN"]) == ":4\r\n"
+    assert run_command(mut store, 0, ["ZMPOP", "2", "missing", "za", "MAX", "COUNT", "1"]) == "*2\r\n$2\r\nza\r\n*1\r\n*2\r\n$1\r\nz\r\n$1\r\n3\r\n"
+    assert run_command(mut store, 0, ["ZREMRANGEBYRANK", "zu", "0", "0"]) == ":1\r\n"
+    assert run_command(mut store, 0, ["ZREMRANGEBYSCORE", "zu", "20", "100"]) == ":1\r\n"
+}
+
+test "regression: COPY swap-remove and same-key, HSETEX/HDEL/HSET expired fields, reclaim, HGETDEL/HGETEX reply limit" {
+    let store = Store {}
+    // COPY k k returns error even with REPLACE.
+    assert run_command(mut store, 0, ["SET", "self", "val"]) == "+OK\r\n"
+    assert run_command(mut store, 0, ["COPY", "self", "self", "REPLACE"]) == "-ERR source and destination objects are the same\r\n"
+    // COPY src dst REPLACE when src is the last entry in store.entries (StrBytes and StrInt).
+    assert run_command(mut store, 0, ["SET", "dst_b", "old"]) == "+OK\r\n"
+    assert run_command(mut store, 0, ["SET", "src_b", "new_bytes"]) == "+OK\r\n"
+    assert run_command(mut store, 0, ["COPY", "src_b", "dst_b", "REPLACE"]) == ":1\r\n"
+    assert run_command(mut store, 0, ["GET", "dst_b"]) == "$9\r\nnew_bytes\r\n"
+    assert run_command(mut store, 0, ["SET", "src_i", "41"]) == "+OK\r\n"
+    assert run_command(mut store, 0, ["INCR", "src_i"]) == ":42\r\n"
+    assert run_command(mut store, 0, ["COPY", "src_i", "dst_b", "REPLACE"]) == ":1\r\n"
+    assert run_command(mut store, 0, ["GET", "dst_b"]) == "$2\r\n42\r\n"
+
+    // HSETEX FNX/FXX/EXAT 1/KEEPTTL and expired hash field counts.
+    assert run_command(mut store, 100, ["HSETEX", "hx", "FIELDS", "1", "a", "v1"]) == ":1\r\n"
+    assert run_command(mut store, 100, ["HSETEX", "hx", "FNX", "FIELDS", "1", "b", "v2"]) == ":1\r\n"
+    assert run_command(mut store, 100, ["HSETEX", "hx", "FXX", "FIELDS", "1", "missing", "v3"]) == ":0\r\n"
+    assert run_command(mut store, 100, ["HSETEX", "hx", "PX", "50", "FIELDS", "1", "exp1", "old"]) == ":1\r\n"
+    assert run_command(mut store, 100, ["HSETEX", "hx", "PX", "50", "FIELDS", "1", "exp2", "old"]) == ":1\r\n"
+    assert run_command(mut store, 100, ["HSETEX", "hx", "PX", "50", "FIELDS", "1", "exp3", "old"]) == ":1\r\n"
+    assert store.expiring_hashes == 1
+    // At t=200 exp1/exp2/exp3 are expired.
+    assert run_command(mut store, 200, ["HSET", "hx", "exp1", "fresh"]) == ":1\r\n"
+    assert run_command(mut store, 200, ["HDEL", "hx", "exp2"]) == ":0\r\n"
+    assert run_command(mut store, 200, ["HSETEX", "hx", "KEEPTTL", "FIELDS", "1", "exp3", "revived"]) == ":1\r\n"
+    assert run_command(mut store, 200, ["HPTTL", "hx", "FIELDS", "1", "exp3"]) == "*1\r\n:-1\r\n"
+    assert run_command(mut store, 2000, ["HSETEX", "hx", "EXAT", "1", "FIELDS", "1", "a", "drop"]) == ":1\r\n"
+    assert run_command(mut store, 2000, ["HEXISTS", "hx", "a"]) == ":0\r\n"
+    assert store.expiring_hashes == 0
+
+    // reclaim() purges expired hash fields and decrements expiring_hashes.
+    assert run_command(mut store, 300, ["HSETEX", "hr", "PX", "10", "FIELDS", "1", "f", "v"]) == ":1\r\n"
+    assert store.expiring_hashes == 1
+    reclaim(mut store, 350)
+    assert store.expiring_hashes == 0
+    assert lookup(mut store, "hr", 350) is .None
+
+    // HGETDEL and HGETEX reject reply_limit before mutating.
+    provide { std.sys.MemFs() } {
+        let small_lim = Limits { reply_limit: 16, ..Limits {} }
+        let s = Session {}
+        let pubsub = PubSub {}
+        let aof = aof_disabled()
+        defer aof_close(move aof)
+        let ctrl = ServerControl { limits: small_lim }
+        let out = std.bytes.Bytes.new()
+        assert run_command(mut store, 0, ["HSET", "hl", "f1", "0123456789abcdef0123"]) == ":1\r\n"
+        let buf1 = std.bytes.Bytes.new()
+        let sp1: Vec<Span> = []
+        for part in ["HGETDEL", "hl", "FIELDS", "1", "f1"] {
+            let st = buf1.len(); buf1.push_str(part); sp1.push(Span { start: st, end: buf1.len() })
+        }
+        execute(mut store, mut s, mut aof, mut pubsub, buf1, sp1, 0, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == "-ERR reply exceeds limit\r\n"
+        assert run_command(mut store, 0, ["HEXISTS", "hl", "f1"]) == ":1\r\n"
+        out.clear()
+        let buf2 = std.bytes.Bytes.new()
+        let sp2: Vec<Span> = []
+        for part in ["HGETEX", "hl", "PX", "5000", "FIELDS", "1", "f1"] {
+            let st = buf2.len(); buf2.push_str(part); sp2.push(Span { start: st, end: buf2.len() })
+        }
+        execute(mut store, mut s, mut aof, mut pubsub, buf2, sp2, 0, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == "-ERR reply exceeds limit\r\n"
+        assert run_command(mut store, 0, ["HPTTL", "hl", "FIELDS", "1", "f1"]) == "*1\r\n:-1\r\n"
+    }
+}
+
+test "regression: HLL validation/no-op PFADD/sync-no dirty, expired non-HLL recreation, Geo high-lat, ZSet NaN/ZDIFF" {
+    // hll_decode_payload rejects register > 51 and unsorted sparse registers.
+    let bad_dense: Vec<u8> = Vec.filled(HLL_REGISTERS, 0u8)
+    bad_dense[10] = 52u8
+    assert hll_decode_payload(true, bad_dense) is .None
+    let bad_sparse = std.bytes.Bytes.new()
+    bad_sparse.push_u32_le((5u32 << 8) | 1u32)
+    bad_sparse.push_u32_le((5u32 << 8) | 2u32)
+    assert hll_decode_payload(false, bad_sparse) is .None
+    let bad_val = std.bytes.Bytes.new()
+    bad_val.push_u32_le((1u32 << 8) | 52u32)
+    assert hll_decode_payload(false, bad_val) is .None
+
+    provide { std.sys.MemFs() } {
+        let store = Store {}
+        {
+            let aof_no = { let _ex_db: Vec<Store> = []; aof_open_dbs("sync_no.aof", .No, 0, mut store, mut _ex_db, 0, 1000)? }
+            defer aof_close(move aof_no)
+            assert exec_with_aof(mut store, mut aof_no, 0, 1000, ["PFADD", "pn", "a", "b"]) == ":1\r\n"
+            assert !aof_no.dirty
+            assert exec_with_aof(mut store, mut aof_no, 0, 1000, ["PFMERGE", "pn2", "pn"]) == "+OK\r\n"
+            assert !aof_no.dirty
+        }
+        let s1 = Store {}
+        {
+            let aof = { let _ex_db: Vec<Store> = []; aof_open_dbs("recreate.aof", .Always, 0, mut s1, mut _ex_db, 100, 1000)? }
+            defer aof_close(move aof)
+            // Zero-arg PFADD on existing HLL must not wipe it.
+            assert exec_with_aof(mut s1, mut aof, 100, 1000, ["PFADD", "keep_h", "x", "y", "z"]) == ":1\r\n"
+            assert exec_with_aof(mut s1, mut aof, 100, 1000, ["PFADD", "keep_h"]) == ":0\r\n"
+            // Recreate expired string keys as HLL (PFADD, PFMERGE) and Geo (GEOADD).
+            assert exec_with_aof(mut s1, mut aof, 100, 1000, ["SET", "ex_p", "s", "PX", "10"]) == "+OK\r\n"
+            assert exec_with_aof(mut s1, mut aof, 100, 1000, ["SET", "ex_m", "s", "PX", "10"]) == "+OK\r\n"
+            assert exec_with_aof(mut s1, mut aof, 100, 1000, ["SET", "ex_g", "s", "PX", "10"]) == "+OK\r\n"
+            assert exec_with_aof(mut s1, mut aof, 200, 1100, ["PFADD", "ex_p", "v1"]) == ":1\r\n"
+            assert exec_with_aof(mut s1, mut aof, 200, 1100, ["PFMERGE", "ex_m", "keep_h"]) == "+OK\r\n"
+            assert exec_with_aof(mut s1, mut aof, 200, 1100, ["GEOADD", "ex_g", "13.36", "38.11", "p"]) == ":1\r\n"
+            aof_flush(mut aof, 200)?
+        }
+        let s2 = Store {}
+        let aof2 = { let _ex_db: Vec<Store> = []; aof_open_dbs("recreate.aof", .Always, 0, mut s2, mut _ex_db, 300, 1200)? }
+        defer aof_close(move aof2)
+        assert run_command(mut s2, 300, ["PFCOUNT", "keep_h"]) == ":3\r\n"
+        assert run_command(mut s2, 300, ["PFCOUNT", "ex_p"]) == ":1\r\n"
+        assert run_command(mut s2, 300, ["PFCOUNT", "ex_m"]) == ":3\r\n"
+        assert run_command(mut s2, 300, ["ZCARD", "ex_g"]) == ":1\r\n"
+    }
+
+    // GEOADD bad coords on 2nd entry leaves 1st entry uninserted.
+    let g = Store {}
+    assert run_command(mut g, 0, ["GEOADD", "ga", "10", "10", "ok", "200", "0", "bad"]).starts_with("-ERR invalid longitude")
+    assert lookup(mut g, "ga", 0) is .None
+    // GEOSEARCH at latitude 80.0 finds neighbor ~50 km east.
+    assert run_command(mut g, 0, ["GEOADD", "arctic", "0.0", "80.0", "west", "2.5", "80.0", "east"]) == ":2\r\n"
+    assert run_command(mut g, 0, ["GEOSEARCH", "arctic", "FROMMEMBER", "west", "BYRADIUS", "60", "km", "ASC"]) == "*2\r\n$4\r\nwest\r\n$4\r\neast\r\n"
+
+    // ZUNION/ZINTER NaN normalization and ZDIFF rejecting WEIGHTS/AGGREGATE.
+    assert run_command(mut g, 0, ["ZADD", "zi1", "+inf", "m"]) == ":1\r\n"
+    assert run_command(mut g, 0, ["ZADD", "zi2", "-inf", "m"]) == ":1\r\n"
+    assert run_command(mut g, 0, ["ZUNION", "2", "zi1", "zi2", "WITHSCORES"]) == "*2\r\n$1\r\nm\r\n$1\r\n0\r\n"
+    assert run_command(mut g, 0, ["ZINTER", "2", "zi1", "zi2", "WEIGHTS", "0", "0", "WITHSCORES"]) == "*2\r\n$1\r\nm\r\n$1\r\n0\r\n"
+    assert run_command(mut g, 0, ["ZDIFF", "2", "zi1", "zi2", "WEIGHTS", "1", "1"]).starts_with("-ERR")
+    assert run_command(mut g, 0, ["ZDIFF", "2", "zi1", "zi2", "AGGREGATE", "MIN"]).starts_with("-ERR")
+}
+
+test "regression: ZRANGESTORE bounds, EXEC reply_limit atomicity, HINCRBY* field TTL, LMPOP/ZMPOP early stop, EXISTS/TYPE expiry, Set in Z*, SUNIONSTORE self" {
+    provide { std.sys.MemFs() } {
+        let store = Store {}
+        // ZRANGESTORE invalid bounds with missing src preserve dst.
+        assert run_command(mut store, 0, ["SET", "keep_dst", "alive"]) == "+OK\r\n"
+        assert run_command(mut store, 0, ["ZRANGESTORE", "keep_dst", "missing", "bad", "bad"]).starts_with("-ERR")
+        assert run_command(mut store, 0, ["GET", "keep_dst"]) == "$5\r\nalive\r\n"
+
+        // EXEC exceeding reply_limit still executes trailing SET atomically.
+        let s = Session {}
+        let pubsub = PubSub {}
+        let aof = aof_disabled()
+        defer aof_close(move aof)
+        let ctrl = ServerControl { limits: Limits { reply_limit: 20, ..Limits {} } }
+        assert run_command(mut store, 0, ["SET", "big_tx", "012345678901234567890123456789"]) == "+OK\r\n"
+        let out = std.bytes.Bytes.new()
+        let exec_cmds: Vec<Vec<str>> = [["MULTI"], ["GET", "big_tx"], ["SET", "after_ovf", "yes"], ["EXEC"]]
+        for ec in exec_cmds {
+            let b = std.bytes.Bytes.new()
+            let sp: Vec<Span> = []
+            for p in ec {
+                let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() })
+            }
+            out.clear()
+            execute(mut store, mut s, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        }
+        assert out.to_str()? == "-ERR reply exceeds limit\r\n"
+        assert run_command(mut store, 0, ["GET", "after_ovf"]) == "$3\r\nyes\r\n"
+
+        // HINCRBY and HINCRBYFLOAT preserve field TTL across mutation and AOF replay.
+        let hs = Store {}
+        {
+            let haof = { let _ex_db: Vec<Store> = []; aof_open_dbs("hincr_ttl.aof", .Always, 0, mut hs, mut _ex_db, 100, 1000)? }
+            defer aof_close(move haof)
+            assert exec_with_aof(mut hs, mut haof, 100, 900, ["HSETEX", "hf", "PX", "5000", "FIELDS", "2", "i", "10", "f", "1.5"]) == ":1\r\n"
+            assert exec_with_aof(mut hs, mut haof, 100, 900, ["HINCRBY", "hf", "i", "5"]) == ":15\r\n"
+            assert exec_with_aof(mut hs, mut haof, 100, 900, ["HINCRBYFLOAT", "hf", "f", "2.0"]) == "$3\r\n3.5\r\n"
+            assert exec_with_aof(mut hs, mut haof, 100, 900, ["HPTTL", "hf", "FIELDS", "2", "i", "f"]) == "*2\r\n:5000\r\n:5000\r\n"
+            aof_flush(mut haof, 100)?
+        }
+        let hs2 = Store {}
+        let haof2 = { let _ex_db: Vec<Store> = []; aof_open_dbs("hincr_ttl.aof", .Always, 0, mut hs2, mut _ex_db, 200, 1100)? }
+        defer aof_close(move haof2)
+        assert run_command(mut hs2, 200, ["HPTTL", "hf", "FIELDS", "2", "i", "f"]) == "*2\r\n:4900\r\n:4900\r\n"
+
+        // LMPOP and ZMPOP stop at first non-empty key even if a later key holds a String.
+        assert run_command(mut store, 0, ["SET", "not_coll", "str"]) == "+OK\r\n"
+        assert run_command(mut store, 0, ["RPUSH", "lp1", "a"]) == ":1\r\n"
+        assert run_command(mut store, 0, ["LMPOP", "2", "lp1", "not_coll", "LEFT"]) == "*2\r\n$3\r\nlp1\r\n*1\r\n$1\r\na\r\n"
+        assert run_command(mut store, 0, ["ZADD", "zp1", "1", "m"]) == ":1\r\n"
+        assert run_command(mut store, 0, ["ZMPOP", "2", "zp1", "not_coll", "MIN"]) == "*2\r\n$3\r\nzp1\r\n*1\r\n*2\r\n$1\r\nm\r\n$1\r\n1\r\n"
+
+        // EXISTS (single and multi) and TYPE return 0 and none immediately after last field expires.
+        assert run_command(mut store, 100, ["HSETEX", "he", "PX", "10", "FIELDS", "1", "only", "v"]) == ":1\r\n"
+        assert run_command(mut store, 200, ["EXISTS", "he"]) == ":0\r\n"
+        assert run_command(mut store, 100, ["HSETEX", "he2", "PX", "10", "FIELDS", "1", "only", "v"]) == ":1\r\n"
+        assert run_command(mut store, 200, ["EXISTS", "he2", "missing"]) == ":0\r\n"
+        assert run_command(mut store, 100, ["HSETEX", "he3", "PX", "10", "FIELDS", "1", "only", "v"]) == ":1\r\n"
+        assert run_command(mut store, 200, ["TYPE", "he3"]) == "+none\r\n"
+
+        // ZUNION, ZINTER, and ZINTERCARD accept plain Set inputs with implicit score 1.0.
+        assert run_command(mut store, 0, ["SADD", "plain_s", "a", "b"]) == ":2\r\n"
+        assert run_command(mut store, 0, ["ZADD", "plain_z", "2", "b", "5", "c"]) == ":2\r\n"
+        assert run_command(mut store, 0, ["ZINTERCARD", "2", "plain_s", "plain_z"]) == ":1\r\n"
+        assert run_command(mut store, 0, ["ZINTER", "2", "plain_s", "plain_z", "WITHSCORES"]) == "*2\r\n$1\r\nb\r\n$1\r\n3\r\n"
+        assert run_command(mut store, 0, ["ZUNION", "2", "plain_s", "plain_z", "WITHSCORES"]) == "*6\r\n$1\r\na\r\n$1\r\n1\r\n$1\r\nb\r\n$1\r\n3\r\n$1\r\nc\r\n$1\r\n5\r\n"
+
+        // SUNIONSTORE s s succeeds at exact maxmemory.
+        let ms = Store {}
+        assert run_command(mut ms, 0, ["SADD", "selfs", "x", "y"]) == ":2\r\n"
+        ms.max_memory = ms.used_bytes
+        assert run_command(mut ms, 0, ["SUNIONSTORE", "selfs", "selfs"]) == ":2\r\n"
+    }
+}
+
+test "regression: SMOVE expired dst, HINCRBY eviction, expired hash consistency, WATCH expiry, maxmemory deltas, arity, Geo reply_limit" {
+    provide { std.sys.MemFs() } {
+        // SMOVE when dst is expired and swap-removed.
+        let s = Store {}
+        assert run_command(mut s, 0, ["SET", "sm_d", "v", "PX", "1"]) == "+OK\r\n"
+        assert run_command(mut s, 0, ["SADD", "sm_s", "m"]) == ":1\r\n"
+        assert run_command(mut s, 5, ["SMOVE", "sm_s", "sm_d", "m"]) == ":1\r\n"
+        assert run_command(mut s, 5, ["SISMEMBER", "sm_d", "m"]) == ":1\r\n"
+
+        // HINCRBY and HINCRBYFLOAT under maxmemory with eviction when hash is last entry.
+        let ev = Store { eviction: .AllKeysLru }
+        assert run_command(mut ev, 1, ["SET", "victim", "0123456789012345678901234567890123456789"]) == "+OK\r\n"
+        assert run_command(mut ev, 2, ["HSETEX", "ht", "PX", "5000", "FIELDS", "2", "i", "9", "f", "9.5"]) == ":1\r\n"
+        ev.max_memory = ev.used_bytes
+        assert run_command(mut ev, 3, ["HINCRBY", "ht", "i", "91"]) == ":100\r\n"
+        assert run_command(mut ev, 3, ["HPTTL", "ht", "FIELDS", "1", "i"]) == "*1\r\n:4999\r\n"
+        ev.max_memory = 0
+        assert run_command(mut ev, 3, ["SET", "victim2", "0123456789012345678901234567890123456789"]) == "+OK\r\n"
+        ev.max_memory = ev.used_bytes
+        assert run_command(mut ev, 4, ["HINCRBYFLOAT", "ht", "f", "0.25"]) == "$4\r\n9.75\r\n"
+        assert run_command(mut ev, 4, ["HPTTL", "ht", "FIELDS", "1", "f"]) == "*1\r\n:4998\r\n"
+
+        // Expired last-field hash consistency across commands and RENAME.
+        let c = Store {}
+        assert run_command(mut c, 100, ["HSETEX", "eh", "PX", "10", "FIELDS", "1", "f", "v"]) == ":1\r\n"
+        assert run_command(mut c, 200, ["SETNX", "eh", "now_str"]) == ":1\r\n"
+        assert run_command(mut c, 200, ["GET", "eh"]) == "$7\r\nnow_str\r\n"
+        assert run_command(mut c, 100, ["HSETEX", "eh2", "PX", "10", "FIELDS", "1", "f", "v"]) == ":1\r\n"
+        assert run_command(mut c, 200, ["SET", "eh2", "nx_ok", "NX"]) == "+OK\r\n"
+        assert run_command(mut c, 100, ["HSETEX", "eh3", "PX", "10", "FIELDS", "1", "f", "v"]) == ":1\r\n"
+        assert run_command(mut c, 200, ["TTL", "eh3"]) == ":-2\r\n"
+        assert run_command(mut c, 100, ["HSETEX", "eh4", "PX", "10", "FIELDS", "1", "f", "v"]) == ":1\r\n"
+        assert run_command(mut c, 200, ["DEL", "eh4"]) == ":0\r\n"
+        assert run_command(mut c, 100, ["HSETEX", "eh5", "PX", "10", "FIELDS", "1", "f", "v"]) == ":1\r\n"
+        assert run_command(mut c, 200, ["TOUCH", "eh5"]) == ":0\r\n"
+        assert run_command(mut c, 100, ["HSETEX", "eh6", "PX", "10", "FIELDS", "1", "f", "v"]) == ":1\r\n"
+        assert run_command(mut c, 200, ["KEYS", "eh6"]) == "*0\r\n"
+        assert run_command(mut c, 200, ["DBSIZE"]) == ":2\r\n"
+        assert run_command(mut c, 200, ["RANDOMKEY"]).starts_with("$")
+        assert run_command(mut c, 100, ["SET", "keep_r", "safe"]) == "+OK\r\n"
+        assert run_command(mut c, 100, ["HSETEX", "eh7", "PX", "10", "FIELDS", "1", "f", "v"]) == ":1\r\n"
+        assert run_command(mut c, 200, ["RENAME", "eh7", "keep_r"]) == "-ERR no such key\r\n"
+        assert run_command(mut c, 200, ["GET", "keep_r"]) == "$4\r\nsafe\r\n"
+
+        // WATCH aborts EXEC on full and partial hash field expiry.
+        let ws = Store {}
+        let pubsub = PubSub {}
+        let aof = aof_disabled()
+        defer aof_close(move aof)
+        let ctrl = ServerControl {}
+        let sess = Session {}
+        assert run_command(mut ws, 100, ["HSETEX", "wh", "PX", "10", "FIELDS", "1", "f", "v"]) == ":1\r\n"
+        assert run_command(mut ws, 100, ["HSETEX", "wh", "PX", "5000", "FIELDS", "1", "live", "v2"]) == ":1\r\n"
+        let out = std.bytes.Bytes.new()
+        let watch_update: Vec<Vec<str>> = [["WATCH", "wh"], ["MULTI"], ["SET", "w_done", "1"], ["EXEC"]]
+        for wi in 0..watch_update.len() {
+            let cmd_parts = watch_update[wi]
+            let b = std.bytes.Bytes.new()
+            let sp: Vec<Span> = []
+            for p in cmd_parts { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            out.clear()
+            execute(mut ws, mut sess, mut aof, mut pubsub, b, sp, if wi == 0 { 100 } else { 200 }, 0, ServerStats {}, mut ctrl, mut out)
+        }
+        assert out.to_str()? == "*-1\r\n"
+        assert lookup(mut ws, "w_done", 200) is .None
+
+        // Full expiry also aborts WATCH.
+        assert run_command(mut ws, 200, ["HSETEX", "wh2", "PX", "10", "FIELDS", "1", "only", "v"]) == ":1\r\n"
+        let watch_delete: Vec<Vec<str>> = [["WATCH", "wh2"], ["MULTI"], ["SET", "w_done2", "1"], ["EXEC"]]
+        for wi in 0..watch_delete.len() {
+            let cmd_parts = watch_delete[wi]
+            let b = std.bytes.Bytes.new()
+            let sp: Vec<Span> = []
+            for p in cmd_parts { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            out.clear()
+            execute(mut ws, mut sess, mut aof, mut pubsub, b, sp, if wi == 0 { 200 } else { 300 }, 0, ServerStats {}, mut ctrl, mut out)
+        }
+        assert out.to_str()? == "*-1\r\n"
+        assert lookup(mut ws, "w_done2", 300) is .None
+
+        // maxmemory delta checks: HGETEX/HEXPIRE promotion, missing field, identical HSETEX, dup PFADD, GEOADD XX.
+        let mm = Store {}
+        assert run_command(mut mm, 0, ["HSET", "mp", "f", "v"]) == ":1\r\n"
+        mm.max_memory = mm.used_bytes
+        assert run_command(mut mm, 0, ["HGETEX", "mp", "EX", "10", "FIELDS", "1", "f"]).starts_with("-OOM")
+        assert run_command(mut mm, 0, ["HEXPIRE", "mp", "10", "FIELDS", "1", "missing"]) == "*1\r\n:-2\r\n"
+        assert run_command(mut mm, 0, ["HSETEX", "mp", "FIELDS", "1", "f", "v"]) == ":1\r\n"
+        mm.max_memory = 0
+        assert run_command(mut mm, 0, ["HEXPIRE", "mp", "10", "FIELDS", "1", "f"]) == "*1\r\n:1\r\n"
+        assert run_command(mut mm, 0, ["HPERSIST", "mp", "FIELDS", "1", "f"]) == "*1\r\n:1\r\n"
+        mm.max_memory = mm.used_bytes
+        assert run_command(mut mm, 0, ["HEXPIRE", "mp", "10", "FIELDS", "1", "f"]).starts_with("-OOM")
+        mm.max_memory = 0
+        assert run_command(mut mm, 0, ["PFADD", "pfm", "a"]) == ":1\r\n"
+        mm.max_memory = mm.used_bytes
+        assert run_command(mut mm, 0, ["PFADD", "pfm", "a"]) == ":0\r\n"
+        assert run_command(mut mm, 0, ["GEOADD", "gxx", "XX", "13.36", "38.11", "p"]) == ":0\r\n"
+
+        // MULTI rejects LINSERT with 6 args and ZUNIONSTORE with 3 args.
+        let msess = Session {}
+        let a1: Vec<Vec<str>> = [["MULTI"], ["LINSERT", "l", "BEFORE", "p", "e", "extra"], ["EXEC"]]
+        for cmd_parts in a1 {
+            let b = std.bytes.Bytes.new()
+            let sp: Vec<Span> = []
+            for p in cmd_parts { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            out.clear()
+            execute(mut ws, mut msess, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        }
+        assert out.to_str()?.starts_with("-EXECABORT")
+        let a2: Vec<Vec<str>> = [["MULTI"], ["ZUNIONSTORE", "dst", "1"], ["EXEC"]]
+        for cmd_parts in a2 {
+            let b = std.bytes.Bytes.new()
+            let sp: Vec<Span> = []
+            for p in cmd_parts { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            out.clear()
+            execute(mut ws, mut msess, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        }
+        assert out.to_str()?.starts_with("-EXECABORT")
+
+        // GEOPOS and GEOHASH enforce reply_limit, and GEOSEARCH rejects NaN radius.
+        assert run_command(mut ws, 0, ["GEOADD", "gl", "13.36", "38.11", "p"]) == ":1\r\n"
+        assert run_command(mut ws, 0, ["GEOSEARCH", "gl", "FROMLONLAT", "13", "38", "BYRADIUS", "NaN", "km"]).starts_with("-ERR")
+        let small_ctrl = ServerControl { limits: Limits { reply_limit: 8, ..Limits {} } }
+        let gb = std.bytes.Bytes.new()
+        let gsp: Vec<Span> = []
+        for p in ["GEOPOS", "gl", "p"] { let st = gb.len(); gb.push_str(p); gsp.push(Span { start: st, end: gb.len() }) }
+        out.clear()
+        execute(mut ws, mut msess, mut aof, mut pubsub, gb, gsp, 0, 0, ServerStats {}, mut small_ctrl, mut out)
+        assert out.to_str()? == "-ERR reply exceeds limit\r\n"
+        gb.clear(); gsp.clear()
+        for p in ["GEOHASH", "gl", "p"] { let st = gb.len(); gb.push_str(p); gsp.push(Span { start: st, end: gb.len() }) }
+        out.clear()
+        execute(mut ws, mut msess, mut aof, mut pubsub, gb, gsp, 0, 0, ServerStats {}, mut small_ctrl, mut out)
+        assert out.to_str()? == "-ERR reply exceeds limit\r\n"
+    }
+}
+
+test "regression: PFMERGE expired src, no spurious eviction on XX/GT, exact maxmemory deltas, WATCH HGETEX PERSIST, min_field_exp, reply_limit" {
+    provide { std.sys.MemFs() } {
+        // PFMERGE with expired source key before dst (no swap-remove OOB).
+        let pm = Store {}
+        assert run_command(mut pm, 0, ["SET", "exp_src", "x", "PX", "1"]) == "+OK\r\n"
+        assert run_command(mut pm, 0, ["PFADD", "pm_dst", "a", "b"]) == ":1\r\n"
+        assert run_command(mut pm, 5, ["PFMERGE", "pm_dst", "exp_src"]) == "+OK\r\n"
+        assert run_command(mut pm, 5, ["PFCOUNT", "pm_dst"]) == ":2\r\n"
+
+        // ZADD XX, GEOADD XX, HEXPIRE XX, HEXPIRE GT under tight maxmemory do not evict.
+        let ne = Store { eviction: .AllKeysLru }
+        assert run_command(mut ne, 1, ["SET", "bystander", "keep_me_alive_0123456789"]) == "+OK\r\n"
+        assert run_command(mut ne, 2, ["HSET", "nh", "f", "v"]) == ":1\r\n"
+        ne.max_memory = ne.used_bytes
+        assert run_command(mut ne, 3, ["ZADD", "nz", "XX", "1", "m"]) == ":0\r\n"
+        assert run_command(mut ne, 3, ["GEOADD", "ng", "XX", "13.36", "38.11", "p"]) == ":0\r\n"
+        assert run_command(mut ne, 3, ["HEXPIRE", "nh", "10", "XX", "FIELDS", "1", "f"]) == "*1\r\n:0\r\n"
+        assert run_command(mut ne, 3, ["HEXPIRE", "nh", "10", "GT", "FIELDS", "1", "f"]) == "*1\r\n:0\r\n"
+        assert ne.evicted_keys == 0
+        assert run_command(mut ne, 3, ["GET", "bystander"]) == "$24\r\nkeep_me_alive_0123456789\r\n"
+
+        // Exact maxmemory deltas: ZADD/ZINCRBY/GEOADD small + 128->129, HSET with field_exp, HashPacked 32->33, HSETEX dup fields.
+        let em = Store {}
+        for i in 0..128 {
+            assert run_command(mut em, 0, ["ZADD", "z128", "$i", "m$i"]) == ":1\r\n"
+        }
+        assert run_command(mut em, 0, ["ZADD", "z128", "200", "m128"]) == ":1\r\n"
+        assert run_command(mut em, 0, ["ZCARD", "z128"]) == ":129\r\n"
+        assert run_command(mut em, 0, ["ZINCRBY", "z128", "1", "m129"]) == "$1\r\n1\r\n"
+        assert run_command(mut em, 0, ["GEOADD", "gdup", "13.36", "38.11", "p", "13.36", "38.11", "p"]) == ":1\r\n"
+        for i in 0..32 {
+            assert run_command(mut em, 0, ["HSET", "h32", "f$i", "v$i"]) == ":1\r\n"
+        }
+        assert run_command(mut em, 0, ["HSET", "h32", "f32", "v32"]) == ":1\r\n"
+        assert run_command(mut em, 0, ["HSETEX", "hdup", "FIELDS", "2", "k", "first", "k", "last"]) == ":1\r\n"
+        assert run_command(mut em, 0, ["HGET", "hdup", "k"]) == "$4\r\nlast\r\n"
+        assert run_command(mut em, 0, ["HEXPIRE", "h32", "10", "FIELDS", "1", "f0"]) == "*1\r\n:1\r\n"
+        em.max_memory = em.used_bytes
+        assert run_command(mut em, 0, ["HSET", "h32", "f33", "v33"]).starts_with("-OOM")
+
+        // HGETEX PERSIST no-op does not abort WATCH, HGETEX dup with past PXAT, HGETDEL dup under reply_limit.
+        let ws = Store {}
+        let pubsub = PubSub {}
+        let aof = aof_disabled()
+        defer aof_close(move aof)
+        let ctrl = ServerControl {}
+        let sess = Session {}
+        assert run_command(mut ws, 0, ["HSET", "hp", "a", "1"]) == ":1\r\n"
+        let out = std.bytes.Bytes.new()
+        let wcmds: Vec<Vec<str>> = [["WATCH", "hp"], ["HGETEX", "hp", "PERSIST", "FIELDS", "1", "a"], ["MULTI"], ["SET", "wp_ok", "1"], ["EXEC"]]
+        for cp in wcmds {
+            let b = std.bytes.Bytes.new()
+            let sp: Vec<Span> = []
+            for p in cp { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+            out.clear()
+            execute(mut ws, mut sess, mut aof, mut pubsub, b, sp, 100, 0, ServerStats {}, mut ctrl, mut out)
+        }
+        assert out.to_str()? == "*1\r\n+OK\r\n"
+        assert run_command(mut ws, 100, ["HGETEX", "hp", "PXAT", "10", "FIELDS", "2", "a", "a"]) == "*2\r\n$1\r\n1\r\n$1\r\n1\r\n"
+        assert run_command(mut ws, 100, ["HEXISTS", "hp", "a"]) == ":0\r\n"
+        assert run_command(mut ws, 0, ["HSET", "hd", "a", "0123456789"]) == ":1\r\n"
+        let lim26 = ServerControl { limits: Limits { reply_limit: 26, ..Limits {} } }
+        let hdb = std.bytes.Bytes.new()
+        let hdsp: Vec<Span> = []
+        for p in ["HGETDEL", "hd", "FIELDS", "2", "a", "a"] { let st = hdb.len(); hdb.push_str(p); hdsp.push(Span { start: st, end: hdb.len() }) }
+        out.clear()
+        execute(mut ws, mut sess, mut aof, mut pubsub, hdb, hdsp, 0, 0, ServerStats {}, mut lim26, mut out)
+        assert out.to_str()? == "*2\r\n$10\r\n0123456789\r\n$-1\r\n"
+
+        // DBSIZE and INFO keyspace exclude expired ordinary keys.
+        let ds = Store {}
+        assert run_command(mut ds, 0, ["SET", "live_k", "1"]) == "+OK\r\n"
+        assert run_command(mut ds, 0, ["SET", "dead_k", "1", "PX", "10"]) == "+OK\r\n"
+        assert run_command(mut ds, 50, ["DBSIZE"]) == ":1\r\n"
+        assert run_command(mut ds, 50, ["INFO", "keyspace"]).contains("db0:keys=1\r\n")
+
+        // HPEXPIRETIME and SUBSCRIBE respect reply_limit.
+        let lim10 = ServerControl { limits: Limits { reply_limit: 10, ..Limits {} } }
+        let pb = std.bytes.Bytes.new()
+        let psp: Vec<Span> = []
+        for p in ["SUBSCRIBE", "long_channel_name"] { let st = pb.len(); pb.push_str(p); psp.push(Span { start: st, end: pb.len() }) }
+        let ps = Session {}
+        out.clear()
+        execute(mut ws, mut ps, mut aof, mut pubsub, pb, psp, 0, 0, ServerStats {}, mut lim10, mut out)
+        assert out.to_str()? == "-ERR reply exceeds limit\r\n"
+        assert ps.sub_count == 0
+        pb.clear(); psp.clear()
+        for p in ["HPEXPIRETIME", "hd", "FIELDS", "2", "a", "b"] { let st = pb.len(); pb.push_str(p); psp.push(Span { start: st, end: pb.len() }) }
+        out.clear()
+        execute(mut ws, mut sess, mut aof, mut pubsub, pb, psp, 0, 0, ServerStats {}, mut lim10, mut out)
+        assert out.to_str()? == "-ERR reply exceeds limit\r\n"
+
+        // HashVal.min_field_exp advances on partial purge and resets on HPERSIST.
+        let mf = Store {}
+        assert run_command(mut mf, 100, ["HSETEX", "mh", "PX", "50", "FIELDS", "1", "soon", "1"]) == ":1\r\n"
+        assert run_command(mut mf, 100, ["HSETEX", "mh", "PX", "500", "FIELDS", "1", "later", "2"]) == ":1\r\n"
+        let .Some(midx) = lookup(mut mf, "mh", 100) else { assert false; return }
+        let mhid = mf.entries[midx].val_word
+        assert mf.hashes[mhid].min_field_exp == 150
+        assert run_command(mut mf, 200, ["HEXISTS", "mh", "soon"]) == ":0\r\n"
+        assert mf.hashes[mhid].min_field_exp == 600
+        assert run_command(mut mf, 200, ["HPERSIST", "mh", "FIELDS", "1", "later"]) == "*1\r\n:1\r\n"
+        assert mf.hashes[mhid].min_field_exp == NO_EXPIRY
+    }
+}
+
+test "Core strings completion: GETSET, SETEX, PSETEX, DELEX, MSETEX, and LCS" {
+    provide { std.sys.MemFs() } {
+        let store = Store {}
+        {
+            let aof = { let _ex_db: Vec<Store> = []; aof_open_dbs("str_ext.aof", .Always, 0, mut store, mut _ex_db, 100, 1000)? }
+            defer aof_close(move aof)
+            assert exec_with_aof(mut store, mut aof, 100, 900, ["GETSET", "gs", "one"]) == "$-1\r\n"
+            assert exec_with_aof(mut store, mut aof, 100, 900, ["SETEX", "gs", "10", "two"]) == "+OK\r\n"
+            assert pttl(mut store, "gs", 100) == 10000
+            assert exec_with_aof(mut store, mut aof, 100, 900, ["GETSET", "gs", "three"]) == "$3\r\ntwo\r\n"
+            assert pttl(mut store, "gs", 100) == -1
+            assert exec_with_aof(mut store, mut aof, 100, 900, ["PSETEX", "pxk", "500", "val"]) == "+OK\r\n"
+            assert pttl(mut store, "pxk", 100) == 500
+            assert exec_with_aof(mut store, mut aof, 100, 900, ["PSETEX", "pxk", "0", "bad"]).starts_with("-ERR invalid expire")
+
+            assert exec_with_aof(mut store, mut aof, 100, 900, ["SET", "dk", "123"]) == "+OK\r\n"
+            assert exec_with_aof(mut store, mut aof, 100, 900, ["DELEX", "dk", "IFEQ", "999"]) == ":0\r\n"
+            assert exec_with_aof(mut store, mut aof, 100, 900, ["DELEX", "dk", "IFNE", "123"]) == ":0\r\n"
+            assert exec_with_aof(mut store, mut aof, 100, 900, ["DELEX", "dk", "IFEQ", "123"]) == ":1\r\n"
+            assert exec_with_aof(mut store, mut aof, 100, 900, ["SET", "dk2", "abc"]) == "+OK\r\n"
+            assert exec_with_aof(mut store, mut aof, 100, 900, ["DELEX", "dk2", "IFNE", "xyz"]) == ":1\r\n"
+            assert exec_with_aof(mut store, mut aof, 100, 900, ["RPUSH", "dl", "x"]) == ":1\r\n"
+            assert exec_with_aof(mut store, mut aof, 100, 900, ["DELEX", "dl", "IFEQ", "x"]).starts_with("-WRONGTYPE")
+
+            assert exec_with_aof(mut store, mut aof, 100, 900, ["MSETEX", "2", "m1", "a", "m2", "b", "EX", "20"]) == ":1\r\n"
+            assert exec_with_aof(mut store, mut aof, 100, 900, ["MSETEX", "2", "m1", "c", "m3", "d", "NX"]) == ":0\r\n"
+            assert exec_with_aof(mut store, mut aof, 100, 900, ["MSETEX", "2", "m1", "c", "m3", "d", "XX"]) == ":0\r\n"
+            assert exec_with_aof(mut store, mut aof, 100, 900, ["MSETEX", "2", "m1", "c", "m2", "d", "XX", "KEEPTTL"]) == ":1\r\n"
+            assert pttl(mut store, "m1", 100) == 20000
+            aof_flush(mut aof, 100)?
+        }
+        let s2 = Store {}
+        let aof2 = { let _ex_db: Vec<Store> = []; aof_open_dbs("str_ext.aof", .Always, 0, mut s2, mut _ex_db, 200, 1100)? }
+        defer aof_close(move aof2)
+        assert run_command(mut s2, 200, ["GET", "gs"]) == "$5\r\nthree\r\n"
+        assert run_command(mut s2, 200, ["GET", "m1"]) == "$1\r\nc\r\n"
+        assert pttl(mut s2, "m1", 200) == 19900
+
+        assert run_command(mut s2, 200, ["SET", "la", "ohmytext"]) == "+OK\r\n"
+        assert run_command(mut s2, 200, ["SET", "lb", "mynewtext"]) == "+OK\r\n"
+        assert run_command(mut s2, 200, ["LCS", "la", "lb"]) == "$6\r\nmytext\r\n"
+        assert run_command(mut s2, 200, ["LCS", "la", "lb", "LEN"]) == ":6\r\n"
+        assert run_command(mut s2, 200, ["LCS", "la", "lb", "LEN", "IDX"]).starts_with("-ERR If you want both")
+        let idx_reply = run_command(mut s2, 200, ["LCS", "la", "lb", "IDX", "MINMATCHLEN", "3", "WITHMATCHLEN"])
+        assert idx_reply == "*4\r\n$7\r\nmatches\r\n*1\r\n*3\r\n*2\r\n:4\r\n:7\r\n*2\r\n:5\r\n:8\r\n:4\r\n$3\r\nlen\r\n:6\r\n"
+    }
+}
+
+test "Bitmaps: BITFIELD, BITFIELD_RO, and BITOP DIFF/DIFF1/ANDOR/ONE SIMD" {
+    provide { std.sys.MemFs() } {
+        let store = Store {}
+        {
+            let aof = { let _ex_db: Vec<Store> = []; aof_open_dbs("bf.aof", .Always, 0, mut store, mut _ex_db, 0, 1000)? }
+            defer aof_close(move aof)
+            assert exec_with_aof(mut store, mut aof, 0, 1000, ["BITFIELD", "bf", "SET", "u8", "#0", "250", "INCRBY", "u8", "#0", "10"]) == "*2\r\n:0\r\n:4\r\n"
+            assert exec_with_aof(mut store, mut aof, 0, 1000, ["BITFIELD", "bf", "OVERFLOW", "SAT", "INCRBY", "u8", "0", "300"]) == "*1\r\n:255\r\n"
+            assert exec_with_aof(mut store, mut aof, 0, 1000, ["BITFIELD", "bf", "OVERFLOW", "FAIL", "INCRBY", "u8", "0", "1", "INCRBY", "u8", "8", "256"]) == "*2\r\n$-1\r\n$-1\r\n"
+            assert exec_with_aof(mut store, mut aof, 0, 1000, ["STRLEN", "bf"]) == ":2\r\n"
+            assert exec_with_aof(mut store, mut aof, 0, 1000, ["BITFIELD", "bf", "SET", "i8", "#1", "120", "OVERFLOW", "SAT", "INCRBY", "i8", "#1", "20"]) == "*2\r\n:0\r\n:127\r\n"
+            assert exec_with_aof(mut store, mut aof, 0, 1000, ["BITFIELD", "bf", "GET", "u64", "0"]).starts_with("-ERR Invalid bitfield type")
+            assert exec_with_aof(mut store, mut aof, 0, 1000, ["BITFIELD_RO", "bf", "GET", "u8", "0", "GET", "i8", "8"]) == "*2\r\n:255\r\n:127\r\n"
+            assert exec_with_aof(mut store, mut aof, 0, 1000, ["BITFIELD_RO", "bf", "SET", "u8", "0", "1"]).starts_with("-ERR BITFIELD_RO only supports")
+            aof_flush(mut aof, 0)?
+        }
+        let s2 = Store {}
+        let aof2 = { let _ex_db: Vec<Store> = []; aof_open_dbs("bf.aof", .Always, 0, mut s2, mut _ex_db, 0, 1000)? }
+        defer aof_close(move aof2)
+        assert run_command(mut s2, 0, ["BITFIELD_RO", "bf", "GET", "u8", "0", "GET", "i8", "8"]) == "*2\r\n:255\r\n:127\r\n"
+
+        // 35-byte SIMD + tail checks for DIFF, DIFF1, ANDOR, and ONE.
+        let ba: Vec<u8> = Vec.filled(35, 0xccu8)
+        let bb: Vec<u8> = Vec.filled(35, 0xaau8)
+        let bc: Vec<u8> = Vec.filled(35, 0xf0u8)
+        set(mut s2, "ba", ba, NO_EXPIRY, 0)
+        set(mut s2, "bb", bb, NO_EXPIRY, 0)
+        set(mut s2, "bc", bc, NO_EXPIRY, 0)
+        assert run_command(mut s2, 0, ["BITOP", "DIFF", "bd", "ba"]).starts_with("-ERR BITOP DIFF must be called")
+        assert run_command(mut s2, 0, ["BITOP", "DIFF", "bd", "ba", "bb", "bc"]) == ":35\r\n"
+        assert run_command(mut s2, 0, ["BITCOUNT", "bd"]) == ":35\r\n"
+        assert run_command(mut s2, 0, ["BITOP", "DIFF1", "bd1", "ba", "bb", "bc"]) == ":35\r\n"
+        assert run_command(mut s2, 0, ["BITCOUNT", "bd1"]) == ":105\r\n"
+        assert run_command(mut s2, 0, ["BITOP", "ANDOR", "bao", "ba", "bb", "bc"]) == ":35\r\n"
+        assert run_command(mut s2, 0, ["BITCOUNT", "bao"]) == ":105\r\n"
+        assert run_command(mut s2, 0, ["BITOP", "ONE", "bo", "ba", "bb", "bc"]) == ":35\r\n"
+        assert run_command(mut s2, 0, ["BITCOUNT", "bo"]) == ":105\r\n"
+        assert run_command(mut s2, 0, ["GETBIT", "bo", "275"]) == ":1\r\n"
+        assert run_command(mut s2, 0, ["GETBIT", "bo", "272"]) == ":0\r\n"
+    }
+}
+
+test "SORT, SORT_RO, SCAN TYPE, and FLUSHALL" {
+    provide { std.sys.MemFs() } {
+        let store = Store {}
+        {
+            let aof = { let _ex_db: Vec<Store> = []; aof_open_dbs("sort.aof", .Always, 0, mut store, mut _ex_db, 0, 1000)? }
+            defer aof_close(move aof)
+            assert exec_with_aof(mut store, mut aof, 0, 1000, ["RPUSH", "nums", "10", "2", "30", "4"]) == ":4\r\n"
+            assert exec_with_aof(mut store, mut aof, 0, 1000, ["SORT", "nums", "BY", "fixed", "DESC", "LIMIT", "2", "2"]) == "*2\r\n$1\r\n2\r\n$2\r\n10\r\n"
+            assert exec_with_aof(mut store, mut aof, 0, 1000, ["SORT", "nums"]) == "*4\r\n$1\r\n2\r\n$1\r\n4\r\n$2\r\n10\r\n$2\r\n30\r\n"
+            assert exec_with_aof(mut store, mut aof, 0, 1000, ["SORT", "nums", "ALPHA", "DESC", "LIMIT", "1", "2"]) == "*2\r\n$2\r\n30\r\n$1\r\n2\r\n"
+            assert exec_with_aof(mut store, mut aof, 0, 1000, ["SORT_RO", "nums", "LIMIT", "0", "2"]) == "*2\r\n$1\r\n2\r\n$1\r\n4\r\n"
+            assert exec_with_aof(mut store, mut aof, 0, 1000, ["SORT_RO", "nums", "STORE", "dst"]).starts_with("-ERR syntax error")
+
+            assert exec_with_aof(mut store, mut aof, 0, 1000, ["HSET", "obj_10", "w", "3", "name", "ten"]) == ":2\r\n"
+            assert exec_with_aof(mut store, mut aof, 0, 1000, ["HSET", "obj_2", "w", "1", "name", "two"]) == ":2\r\n"
+            assert exec_with_aof(mut store, mut aof, 0, 1000, ["HSET", "obj_30", "w", "2", "name", "thirty"]) == ":2\r\n"
+            assert exec_with_aof(mut store, mut aof, 0, 1000, ["SORT", "nums", "BY", "obj_*->w", "GET", "#", "GET", "obj_*->name", "LIMIT", "1", "2"]) == "*4\r\n$1\r\n2\r\n$3\r\ntwo\r\n$2\r\n30\r\n$6\r\nthirty\r\n"
+            assert exec_with_aof(mut store, mut aof, 0, 1000, ["SORT", "nums", "DESC", "STORE", "sorted"]) == ":4\r\n"
+            aof_flush(mut aof, 0)?
+        }
+        let s2 = Store {}
+        let aof2 = { let _ex_db: Vec<Store> = []; aof_open_dbs("sort.aof", .Always, 0, mut s2, mut _ex_db, 0, 1000)? }
+        defer aof_close(move aof2)
+        assert run_command(mut s2, 0, ["LRANGE", "sorted", "0", "-1"]) == "*4\r\n$2\r\n30\r\n$2\r\n10\r\n$1\r\n4\r\n$1\r\n2\r\n"
+        assert run_command(mut s2, 0, ["SET", "skey", "v"]) == "+OK\r\n"
+        let scan_str = run_command(mut s2, 0, ["SCAN", "0", "COUNT", "100", "TYPE", "string"])
+        assert scan_str.contains("skey") && !scan_str.contains("nums")
+        assert run_command(mut s2, 0, ["FLUSHALL", "ASYNC"]) == "+OK\r\n"
+        assert run_command(mut s2, 0, ["DBSIZE"]) == ":0\r\n"
+    }
+}
+
+test "GEORADIUS, GEORADIUS_RO, GEORADIUSBYMEMBER, and GEORADIUSBYMEMBER_RO" {
+    let store = Store {}
+    assert run_command(mut store, 0, ["GEOADD", "places", "13.361389", "38.115556", "Palermo", "15.087269", "37.502669", "Catania"]) == ":2\r\n"
+    let r1 = run_command(mut store, 0, ["GEORADIUS", "places", "15", "37", "200", "km", "WITHDIST", "ASC"])
+    assert r1.contains("Catania") && r1.contains("Palermo")
+    assert run_command(mut store, 0, ["GEORADIUS_RO", "places", "15", "37", "200", "km", "STORE", "out"]).starts_with("-ERR syntax error")
+    assert run_command(mut store, 0, ["GEORADIUS", "places", "15", "37", "200", "km", "STORE", "gr_out"]) == ":2\r\n"
+    assert run_command(mut store, 0, ["ZCARD", "gr_out"]) == ":2\r\n"
+    let r2 = run_command(mut store, 0, ["GEORADIUSBYMEMBER_RO", "places", "Palermo", "200", "km", "WITHCOORD", "ASC"])
+    assert r2.contains("Palermo") && r2.contains("Catania")
+    assert run_command(mut store, 0, ["GEORADIUSBYMEMBER", "places", "Palermo", "200", "km", "STOREDIST", "gm_out"]) == ":2\r\n"
+    assert run_command(mut store, 0, ["ZCARD", "gm_out"]) == ":2\r\n"
+    assert run_command(mut store, 0, ["GEORADIUSBYMEMBER_RO", "places", "Missing", "100", "km"]).starts_with("-ERR could not decode")
+}
+
+test "Shard Pub/Sub: SSUBSCRIBE, SUNSUBSCRIBE, SPUBLISH, PUBSUB SHARD*, and reply_limit" {
+    provide { std.sys.MemFs() } {
+        let store = Store {}
+        let pubsub = PubSub {}
+        let aof = aof_disabled()
+        defer aof_close(move aof)
+        let ctrl = ServerControl {}
+        let sess = Session { id: 7 }
+        let pub_sess = Session { id: 8 }
+        let out = std.bytes.Bytes.new()
+        let b = std.bytes.Bytes.new()
+        let sp: Vec<Span> = []
+
+        b.clear(); sp.clear(); out.clear()
+        for p in ["SSUBSCRIBE", "sh1"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut sess, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == "*3\r\n$10\r\nssubscribe\r\n$3\r\nsh1\r\n:1\r\n"
+        assert sess.sub_count == 1
+
+        // Disallowed command in RESP2 subscribed mode is rejected.
+        b.clear(); sp.clear(); out.clear()
+        for p in ["GET", "k"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut sess, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()?.starts_with("-ERR Can't execute 'get'")
+
+        // SPUBLISH from a second plain session.
+        b.clear(); sp.clear(); out.clear()
+        for p in ["SPUBLISH", "sh1", "hi"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut pub_sess, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == ":1\r\n"
+        assert pubsub.pending.len() == 1
+        assert pubsub.pending[0].kind == 2u8
+        let deliv = std.bytes.Bytes.new()
+        pubsub_format_delivery(pubsub, pubsub.pending[0], .Resp2, mut deliv)
+        assert deliv.len() == pubsub_format_delivery_len(pubsub, pubsub.pending[0])
+        assert deliv.to_str()? == "*3\r\n$8\r\nsmessage\r\n$3\r\nsh1\r\n$2\r\nhi\r\n"
+
+        b.clear(); sp.clear(); out.clear()
+        for p in ["PUBSUB", "SHARDCHANNELS", "sh*"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut pub_sess, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == "*1\r\n$3\r\nsh1\r\n"
+
+        b.clear(); sp.clear(); out.clear()
+        for p in ["PUBSUB", "SHARDNUMSUB", "sh1", "none"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut pub_sess, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == "*4\r\n$3\r\nsh1\r\n:1\r\n$4\r\nnone\r\n:0\r\n"
+
+        b.clear(); sp.clear(); out.clear()
+        for p in ["SUNSUBSCRIBE", "sh1"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut sess, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut ctrl, mut out)
+        assert out.to_str()? == "*3\r\n$12\r\nsunsubscribe\r\n$3\r\nsh1\r\n:0\r\n"
+        assert sess.sub_count == 0
+
+        // reply_limit is enforced before mutating shard subscriptions.
+        let lim10 = ServerControl { limits: Limits { reply_limit: 10, ..Limits {} } }
+        b.clear(); sp.clear(); out.clear()
+        for p in ["SSUBSCRIBE", "long_shard_channel"] { let st = b.len(); b.push_str(p); sp.push(Span { start: st, end: b.len() }) }
+        execute(mut store, mut sess, mut aof, mut pubsub, b, sp, 0, 0, ServerStats {}, mut lim10, mut out)
+        assert out.to_str()? == "-ERR reply exceeds limit\r\n"
+        assert sess.sub_count == 0
+    }
+}

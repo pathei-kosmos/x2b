@@ -1,0 +1,541 @@
+namespace x2b
+
+// Key lookup, mutation, expiration metadata, and memory accounting operations.
+
+@cold
+priv fn set_purge_slot_if_expired(mut store: Store, idx: u64, slot: u64, now_ms: i64) -> bool {
+    if now_ms == NO_EXPIRY { return false }
+    let sid = store.entries[idx].val_word
+    let prev_exp = store.sets[sid].member_exp_count
+    if prev_exp == 0 { return false }
+    let smin = store.sets[sid].min_member_exp
+    if smin != NO_EXPIRY && now_ms < smin { return false }
+    let old_cost = store.sets[sid].byte_cost
+    let purged = set_val_purge_expired(mut store.sets[sid], now_ms)
+    if purged == 0 { return false }
+    store.expired_subkeys += purged
+    adjust_used_bytes(mut store, old_cost, store.sets[sid].byte_cost)
+    note_set_exp_transition(mut store, prev_exp, store.sets[sid].member_exp_count)
+    if set_val_len(store.sets[sid]) == 0 {
+        remove_slot_and_shrink(mut store, idx, slot)
+        return true
+    }
+    if store.watch_clients > 0 {
+        let kh = store.sip_key.hash13(pool_slice(store.pool, store.entries[idx].key_ref))
+        watch_bump_hash(mut store, kh)
+    }
+    false
+}
+
+priv fn set_all_members_expired(store: Store, idx: u64, now_ms: i64) -> bool {
+    if now_ms == NO_EXPIRY || !(entry_kind(store, idx) is .Set) { return false }
+    let s = store.sets[store.entries[idx].val_word]
+    if s.is_intset || s.member_exp_count == 0 || s.members.is_empty() || s.member_exp_count < s.members.len() { return false }
+    if s.min_member_exp != NO_EXPIRY && now_ms < s.min_member_exp { return false }
+    for mi in 0..s.members.len() {
+        if !set_val_member_is_expired(s, mi, now_ms) { return false }
+    }
+    true
+}
+
+fn live_key_count(store: Store, now_ms: i64) -> u64 {
+    let total = store_len(store)
+    if now_ms == NO_EXPIRY { return total }
+    let expired: u64 = 0
+    if store.expiring_count > 0 && !store.exp_heap.is_empty() && store.exp_heap[0].deadline_ms <= now_ms {
+        for item in store.exp_heap {
+            let sub_all = (store.expiring_hashes > 0 && hash_all_fields_expired(store, item.entry_idx, now_ms))
+                || (store.expiring_sets > 0 && set_all_members_expired(store, item.entry_idx, now_ms))
+            if item.deadline_ms <= now_ms && !sub_all {
+                expired += 1
+            }
+        }
+    }
+    if store.expiring_hashes > 0 {
+        for h in store.hashes {
+            if h.fields.len() > 0 && h.field_exp_count == h.fields.len() && (h.min_field_exp == NO_EXPIRY || now_ms >= h.min_field_exp) {
+                let all_exp = for fi in 0..h.fields.len() {
+                    if !hash_val_field_is_expired(h, fi, now_ms) { break false }
+                } else { true }
+                if all_exp { expired += 1 }
+            }
+        }
+    }
+    if store.expiring_sets > 0 {
+        for s in store.sets {
+            if !s.is_intset && s.members.len() > 0 && s.member_exp_count == s.members.len() && (s.min_member_exp == NO_EXPIRY || now_ms >= s.min_member_exp) {
+                let all_exp = for mi in 0..s.members.len() {
+                    if !set_val_member_is_expired(s, mi, now_ms) { break false }
+                } else { true }
+                if all_exp { expired += 1 }
+            }
+        }
+    }
+    if total > expired { total - expired } else { 0 }
+}
+
+@inline(always)
+fn lookup_slot_with_hash(mut store: Store, key: [u8], now_ms: i64, h32: u64) -> Option<FoundSlot> {
+    let .Some(found) = table_find_entry(store, key, h32) else { return .None }
+    if entry_is_expired(store, found.entry, now_ms) {
+        if !store.is_replica {
+            remove_slot(mut store, found.entry, found.slot)
+            maybe_shrink(mut store)
+        }
+        return .None
+    }
+    if !store.is_replica {
+        if store.expiring_hashes > 0 && entry_kind(store, found.entry) is .Hash {
+            if hash_purge_slot_if_expired(mut store, found.entry, found.slot, now_ms) {
+                return .None
+            }
+        } else if store.expiring_sets > 0 && entry_kind(store, found.entry) is .Set {
+            if set_purge_slot_if_expired(mut store, found.entry, found.slot, now_ms) {
+                return .None
+            }
+        }
+    }
+    touch_entry(mut store, found.entry, now_ms)
+    .Some(found)
+}
+
+fn lookup_slot(mut store: Store, key: [u8], now_ms: i64) -> Option<FoundSlot> {
+    let h32 = hash_key(store.sip_key, key)
+    lookup_slot_with_hash(mut store, key, now_ms, h32)
+}
+
+fn lookup_no_touch(mut store: Store, key: [u8], now_ms: i64) -> Option<u64> {
+    let h32 = hash_key(store.sip_key, key)
+    let .Some(found) = table_find_entry(store, key, h32) else { return .None }
+    if entry_is_expired(store, found.entry, now_ms) {
+        if !store.is_replica {
+            remove_slot(mut store, found.entry, found.slot)
+            maybe_shrink(mut store)
+        }
+        return .None
+    }
+    if !store.is_replica {
+        if store.expiring_hashes > 0 && entry_kind(store, found.entry) is .Hash {
+            if hash_purge_slot_if_expired(mut store, found.entry, found.slot, now_ms) {
+                return .None
+            }
+        } else if store.expiring_sets > 0 && entry_kind(store, found.entry) is .Set {
+            if set_purge_slot_if_expired(mut store, found.entry, found.slot, now_ms) {
+                return .None
+            }
+        }
+    }
+    .Some(found.entry)
+}
+
+@inline
+fn lookup(mut store: Store, key: [u8], now_ms: i64) -> Option<u64> {
+    match lookup_slot(mut store, key, now_ms) {
+        .Some(found) => .Some(found.entry),
+        .None => .None,
+    }
+}
+
+
+priv fn lookup_pair(mut store: Store, src: [u8], dst: [u8], now_ms: i64) -> (Option<u64>, Option<u64>) {
+    let first = lookup(mut store, src, now_ms)
+    if std.bytes.eq(src, dst) { return (first, first) }
+    let second = lookup(mut store, dst, now_ms)
+    // Expiring dst can swap the last entry into its slot.
+    if first is .Some(idx) && idx >= store.entries.len() {
+        first = lookup_no_touch(mut store, src, now_ms)
+    }
+    (first, second)
+}
+
+fn update_entry(mut store: Store, i: u64, value: [u8], expires_at_ms: i64, now_ms: i64) {
+    if store.scan_active { scan_cow_entry(mut store, i) }
+    let e = store.entries[i]
+    let k = e.meta.kind()
+    let old_cost: u64 = 0
+    let new_vref = if k is .StrBytes {
+        old_cost = ref_from_word(e.val_word).len()
+        pool_overwrite(mut store.pool, ref_from_word(e.val_word), value)
+    } else {
+        old_cost = release_payload_only(mut store, k, e.val_word)
+        pool_alloc(mut store.pool, value)
+    }
+    store.used_bytes = store.used_bytes - old_cost + value.len()
+    store.write_seq += 1
+    store.entries[i].val_word = new_vref.raw
+    set_entry_expiry_raw(mut store, i, expires_at_ms)
+    store.entries[i].meta = store.entries[i].meta.with_kind(.StrBytes, init_access(store.eviction, now_ms))
+    if store.watch_clients > 0 {
+        let kh = store.sip_key.hash13(pool_slice(store.pool, e.key_ref))
+        watch_bump_hash(mut store, kh)
+    }
+}
+
+fn set_int(mut store: Store, key: [u8], value: i64, expires_at_ms: i64, now_ms: i64) {
+    let h32 = hash_key(store.sip_key, key)
+    if table_find_entry(store, key, h32) is .Some(found) {
+        let i = found.entry
+        if store.scan_active { scan_cow_entry(mut store, i) }
+        let e = store.entries[i]
+        let old_cost = release_payload_only(mut store, e.meta.kind(), e.val_word)
+        store.used_bytes -= old_cost
+        store.entries[i].val_word = value.to_u64()
+        set_entry_expiry_raw(mut store, i, expires_at_ms)
+        store.entries[i].meta = store.entries[i].meta.with_kind(.StrInt, init_access(store.eviction, now_ms))
+        if store.watch_clients > 0 {
+            let kh = store.sip_key.hash13(pool_slice(store.pool, e.key_ref))
+            watch_bump_hash(mut store, kh)
+        }
+    } else {
+        table_ensure_cap(mut store)
+        let kref = pool_alloc(mut store.pool, key)
+        let idx = store.entries.len()
+        store.entries.push(Entry {
+            key_ref: kref,
+            val_word: value.to_u64(),
+            meta: EntryMeta.pack(h32, true, init_access(store.eviction, now_ms)),
+        })
+        if expires_at_ms != NO_EXPIRY {
+            exp_set_raw(mut store, idx, expires_at_ms)
+        }
+        table_insert_slot(mut store, idx, h32)
+        store.used_bytes += ENTRY_OVERHEAD + key.len()
+        if store.scan_active { scan_bit_set(mut store, idx) }
+        if store.entries.len() > store.peak_len {
+            store.peak_len = store.entries.len()
+        }
+        cluster_slot_inc(mut store, key)
+    }
+    note_key_mutated(mut store, key)
+}
+
+fn entry_growth_bytes(store: Store, existing: Option<u64>, key: [u8], value_len: u64) -> u64 {
+    if existing is .Some(idx) {
+        let old_bytes = entry_bytes_in_store(store, idx)
+        let new_bytes = ENTRY_OVERHEAD + key.len() + value_len
+        if new_bytes > old_bytes { new_bytes - old_bytes } else { 0 }
+    } else {
+        ENTRY_OVERHEAD + key.len() + value_len
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn reverse_bits(n: u64) -> u64 {
+    let x = n
+    x = ((x & 0x5555555555555555u64) << 1) | ((x >> 1) & 0x5555555555555555u64)
+    x = ((x & 0x3333333333333333u64) << 2) | ((x >> 2) & 0x3333333333333333u64)
+    x = ((x & 0x0f0f0f0f0f0f0f0fu64) << 4) | ((x >> 4) & 0x0f0f0f0f0f0f0f0fu64)
+    x = ((x & 0x00ff00ff00ff00ffu64) << 8) | ((x >> 8) & 0x00ff00ff00ff00ffu64)
+    x = ((x & 0x0000ffff0000ffffu64) << 16) | ((x >> 16) & 0x0000ffff0000ffffu64)
+    (x << 32) | (x >> 32)
+}
+
+@overflow(wrap)
+@inline
+fn scan_advance(cursor: u64, mask: u64) -> u64 {
+    let v = cursor | (0xffffffffffffffffu64 ^ mask)
+    reverse_bits(reverse_bits(v) + 1u64)
+}
+
+fn set_with_hash(mut store: Store, key: [u8], value: [u8], expires_at_ms: i64, now_ms: i64, h32: u64) {
+    if table_find_entry(store, key, h32) is .Some(found) {
+        update_entry(mut store, found.entry, value, expires_at_ms, now_ms)
+    } else {
+        table_ensure_cap(mut store)
+        let (kref, vref) = pool_alloc_pair(mut store.pool, key, value)
+        let idx = store.entries.len()
+        store.entries.push(Entry {
+            key_ref: kref,
+            val_word: vref.raw,
+            meta: EntryMeta.pack(h32, false, init_access(store.eviction, now_ms)),
+        })
+        if expires_at_ms != NO_EXPIRY {
+            exp_set_raw(mut store, idx, expires_at_ms)
+        }
+        table_insert_slot(mut store, idx, h32)
+        store.used_bytes += ENTRY_OVERHEAD + key.len() + value.len()
+        if store.scan_active { scan_bit_set(mut store, idx) }
+        if store.entries.len() > store.peak_len {
+            store.peak_len = store.entries.len()
+        }
+        cluster_slot_inc(mut store, key)
+        note_key_mutated(mut store, key)
+    }
+}
+
+fn set(mut store: Store, key: [u8], value: [u8], expires_at_ms: i64, now_ms: i64) {
+    let h32 = hash_key(store.sip_key, key)
+    set_with_hash(mut store, key, value, expires_at_ms, now_ms, h32)
+}
+
+@derive(Copy)
+struct InvalidInteger {}
+
+fn integer(bytes: [u8]) -> i64 fails { InvalidInteger } {
+    if bytes.len() == 0 || bytes[0] == '+' { fail InvalidInteger {} }
+    if bytes.len() > 1 && (bytes[0] == '0' || (bytes[0] == '-' && bytes[1] == '0')) {
+        fail InvalidInteger {}
+    }
+    try { std.num.parse_i64_bytes(bytes)? } catch { _ => fail InvalidInteger {} }
+}
+
+@derive(Copy)
+struct CounterResult {
+    value: i64,
+    expires_at_ms: i64,
+}
+
+fn add_with_hash(mut store: Store, key: [u8], delta: i64, subtract: bool, now_ms: i64, h32: u64) -> CounterResult fails { InvalidInteger, WrongType, std.Overflow } {
+    if table_find_entry(store, key, h32) is .Some(found) {
+        let gone = if entry_is_expired(store, found.entry, now_ms) {
+            remove_slot(mut store, found.entry, found.slot)
+            maybe_shrink(mut store)
+            true
+        } else if store.expiring_hashes > 0 && entry_kind(store, found.entry) is .Hash {
+            hash_purge_slot_if_expired(mut store, found.entry, found.slot, now_ms)
+        } else if store.expiring_sets > 0 && entry_kind(store, found.entry) is .Set {
+            set_purge_slot_if_expired(mut store, found.entry, found.slot, now_ms)
+        } else {
+            false
+        }
+        if !gone {
+            let i = found.entry
+            if store.scan_active { scan_cow_entry(mut store, i) }
+            let e = store.entries[i]
+            if !e.meta.is_string() { fail WrongType {} }
+            let is_int = e.meta.is_int()
+            let current = if is_int {
+                e.val_word.to_i64()
+            } else {
+                integer(pool_slice(store.pool, ref_from_word(e.val_word)))?
+            }
+            let next = if subtract { current.checked_sub(delta)? } else { current.checked_add(delta)? }
+            if !is_int {
+                let vref = ref_from_word(e.val_word)
+                let old_vlen = vref.len()
+                pool_free(mut store.pool, vref)
+                store.used_bytes -= old_vlen
+            }
+            let exp = entry_expiry(store, i)
+            store.entries[i].val_word = next.to_u64()
+            store.entries[i].meta = store.entries[i].meta.with_kind(.StrInt, e.meta.access())
+            touch_entry(mut store, i, now_ms)
+            note_key_mutated(mut store, key)
+            return CounterResult { value: next, expires_at_ms: exp }
+        }
+    }
+    let next = if subtract { 0i64.checked_sub(delta)? } else { 0i64.checked_add(delta)? }
+    table_ensure_cap(mut store)
+    let kref = pool_alloc(mut store.pool, key)
+    let idx = store.entries.len()
+    store.entries.push(Entry {
+        key_ref: kref,
+        val_word: next.to_u64(),
+        meta: EntryMeta.pack(h32, true, init_access(store.eviction, now_ms)),
+    })
+    table_insert_slot(mut store, idx, h32)
+    store.used_bytes += ENTRY_OVERHEAD + key.len()
+    if store.scan_active { scan_bit_set(mut store, idx) }
+    if store.entries.len() > store.peak_len {
+        store.peak_len = store.entries.len()
+    }
+    cluster_slot_inc(mut store, key)
+    note_key_mutated(mut store, key)
+    CounterResult { value: next, expires_at_ms: NO_EXPIRY }
+}
+
+fn add(mut store: Store, key: [u8], delta: i64, subtract: bool, now_ms: i64) -> CounterResult fails { InvalidInteger, WrongType, std.Overflow } {
+    let h32 = hash_key(store.sip_key, key)
+    add_with_hash(mut store, key, delta, subtract, now_ms, h32)?
+}
+
+fn set_expiry_at(mut store: Store, key: [u8], expires_at_ms: i64) {
+    let h32 = hash_key(store.sip_key, key)
+    if table_find_entry(store, key, h32) is .Some(found) {
+        set_entry_expiry(mut store, found.entry, expires_at_ms)
+    }
+}
+
+@derive(Copy)
+struct InvalidExpiry {}
+
+fn deadline_checked(now_ms: i64, duration: i64, unit_ms: i64, wall_offset_ms: i64) -> i64 fails { InvalidExpiry } {
+    try {
+        let ttl_ms = duration.checked_mul(unit_ms)?
+        let end = now_ms.checked_add(ttl_ms)?
+        if end == NO_EXPIRY { fail InvalidExpiry {} }
+        let _ = end.checked_add(wall_offset_ms)?
+        end
+    } catch { std.Overflow {} => fail InvalidExpiry {}, InvalidExpiry {} => fail InvalidExpiry {} }
+}
+
+fn pttl(mut store: Store, key: [u8], now_ms: i64) -> i64 {
+    let .Some(i) = lookup(mut store, key, now_ms) else { return -2 }
+    let end = entry_expiry(store, i)
+    if end == NO_EXPIRY { return -1 }
+    end - now_ms
+}
+
+fn ttl(mut store: Store, key: [u8], now_ms: i64) -> i64 {
+    let .Some(i) = lookup(mut store, key, now_ms) else { return -2 }
+    let end = entry_expiry(store, i)
+    if end == NO_EXPIRY { return -1 }
+    let remaining = end - now_ms
+    remaining / 1000 + (remaining % 1000 + 500) / 1000
+}
+
+fn persist(mut store: Store, key: [u8], now_ms: i64) -> bool {
+    let .Some(found) = lookup_slot(mut store, key, now_ms) else { return false }
+    let i = found.entry
+    let current = entry_expiry(store, i)
+    if current == NO_EXPIRY { return false }
+    set_entry_expiry(mut store, i, NO_EXPIRY)
+    true
+}
+
+@derive(Copy)
+enum RenameOutcome {
+    Missing,
+    SameKey,
+    Exists,
+    Renamed,
+}
+
+fn rename_key(mut store: Store, key: [u8], newkey: [u8], nx: bool, now_ms: i64) -> RenameOutcome {
+    let h_src = hash_key(store.sip_key, key)
+    let .Some(src_found) = table_find_entry(store, key, h_src) else { return .Missing }
+    if entry_is_expired(store, src_found.entry, now_ms) {
+        remove_slot_and_shrink(mut store, src_found.entry, src_found.slot)
+        return .Missing
+    }
+    if store.expiring_hashes > 0 && entry_kind(store, src_found.entry) is .Hash {
+        if hash_purge_slot_if_expired(mut store, src_found.entry, src_found.slot, now_ms) {
+            return .Missing
+        }
+    } else if store.expiring_sets > 0 && entry_kind(store, src_found.entry) is .Set {
+        if set_purge_slot_if_expired(mut store, src_found.entry, src_found.slot, now_ms) {
+            return .Missing
+        }
+    }
+    if std.bytes.eq(key, newkey) {
+        return .SameKey
+    }
+    let h_dst = hash_key(store.sip_key, newkey)
+    let dst_live: Option<FoundSlot> = match table_find_entry(store, newkey, h_dst) {
+        .Some(df) => {
+            if entry_is_expired(store, df.entry, now_ms) {
+                remove_slot(mut store, df.entry, df.slot)
+                .None
+            } else if store.expiring_hashes > 0 && entry_kind(store, df.entry) is .Hash && hash_purge_slot_if_expired(mut store, df.entry, df.slot, now_ms) {
+                .None
+            } else if store.expiring_sets > 0 && entry_kind(store, df.entry) is .Set && set_purge_slot_if_expired(mut store, df.entry, df.slot, now_ms) {
+                .None
+            } else {
+                .Some(df)
+            }
+        },
+        .None => .None,
+    }
+    if nx && dst_live is .Some(_) {
+        return .Exists
+    }
+    // Re-locate source after any swap-remove above.
+    let .Some(src_live) = table_find_entry(store, key, h_src) else { return .Missing }
+    let src_idx = src_live.entry
+    let src_e = store.entries[src_idx]
+    let src_kind = src_e.meta.kind()
+    let saved_exp = entry_expiry(store, src_idx)
+    let saved_val_word = src_e.val_word
+    let saved_payload_cost: u64 = entry_bytes_in_store(store, src_idx) - ENTRY_OVERHEAD - src_e.key_ref.len()
+    if dst_live is .Some(_) {
+        if table_find_entry(store, newkey, h_dst) is .Some(df2) {
+            remove_slot(mut store, df2.entry, df2.slot)
+        }
+    }
+    if table_find_entry(store, key, h_src) is .Some(sf2) {
+        // Detach val_word/PoolRef so remove_slot frees only the old key and entry overhead.
+        if !(src_kind is .StrInt) {
+            store.entries[sf2.entry].meta = store.entries[sf2.entry].meta.with_kind(.StrInt, 0u64)
+            store.entries[sf2.entry].val_word = 0u64
+            store.used_bytes -= saved_payload_cost
+        }
+        remove_slot(mut store, sf2.entry, sf2.slot)
+    }
+    if src_kind is .StrInt {
+        set_int(mut store, newkey, saved_val_word.to_i64(), saved_exp, now_ms)
+    } else {
+        let _ = insert_raw_entry(mut store, newkey, src_kind, saved_val_word, saved_payload_cost, saved_exp, now_ms)
+    }
+    note_key_mutated(mut store, key)
+    note_key_mutated(mut store, newkey)
+    .Renamed
+}
+
+fn setrange_value(mut store: Store, idx: u64, offset: u64, value: [u8], now_ms: i64) -> u64 {
+    if store.scan_active { scan_cow_entry(mut store, idx) }
+    let e = store.entries[idx]
+    let is_int = e.meta.is_int()
+    let old_vlen: u64 = if is_int { 0 } else { ref_from_word(e.val_word).len() }
+    let old = ref_from_word(e.val_word)
+    let new_ref = if !is_int && pool_write_range(mut store.pool, old, offset, value) is .Some(r) {
+        r
+    } else {
+        store.scratch.clear()
+        if is_int {
+            let fmt = std.bytes.Bytes.with_capacity(20)
+            fmt.push_i64(e.val_word.to_i64())
+            store.scratch.push_bytes(fmt)
+        } else {
+            store.scratch.push_bytes(pool_slice(store.pool, old))
+        }
+        let needed = offset + value.len()
+        if needed > store.scratch.len() {
+            store.scratch.resize_u8(offset, 0u8)
+            store.scratch.push_bytes(value)
+        } else {
+            std.Vec.copy_from_slice(mut store.scratch, offset, value, 0, value.len())
+        }
+        let fresh = pool_alloc(mut store.pool, store.scratch)
+        if !is_int { pool_free(mut store.pool, old) }
+        fresh
+    }
+    let new_len = new_ref.len()
+    store.used_bytes = store.used_bytes - old_vlen + new_len
+    store.write_seq += 1
+    store.entries[idx].val_word = new_ref.raw
+    store.entries[idx].meta = store.entries[idx].meta.with_kind(.StrBytes, e.meta.access())
+    touch_entry(mut store, idx, now_ms)
+    if store.watch_clients > 0 {
+        let kh = store.sip_key.hash13(pool_slice(store.pool, e.key_ref))
+        watch_bump_hash(mut store, kh)
+    }
+    new_len
+}
+
+fn abs_deadline_checked(now_ms: i64, ts: i64, unit_ms: i64, wall_offset_ms: i64) -> i64 fails { InvalidExpiry } {
+    try {
+        let abs_ms = ts.checked_mul(unit_ms)?
+        let wall_now_ms = now_ms.checked_add(wall_offset_ms)?
+        if abs_ms <= wall_now_ms { return now_ms }
+        let rem = abs_ms.checked_sub(wall_now_ms)?
+        let mono_end = now_ms.checked_add(rem)?
+        if mono_end == NO_EXPIRY { fail InvalidExpiry {} }
+        mono_end
+    } catch { std.Overflow {} => fail InvalidExpiry {}, InvalidExpiry {} => fail InvalidExpiry {} }
+}
+
+fn pexpiretime(mut store: Store, key: [u8], now_ms: i64, wall_offset_ms: i64) -> i64 {
+    let .Some(i) = lookup(mut store, key, now_ms) else { return -2 }
+    let end = entry_expiry(store, i)
+    if end == NO_EXPIRY { return -1 }
+    wall_expiry(end, wall_offset_ms)
+}
+
+fn expiretime(mut store: Store, key: [u8], now_ms: i64, wall_offset_ms: i64) -> i64 {
+    let .Some(i) = lookup(mut store, key, now_ms) else { return -2 }
+    let end = entry_expiry(store, i)
+    if end == NO_EXPIRY { return -1 }
+    let abs_ms = wall_expiry(end, wall_offset_ms)
+    abs_ms / 1000 + (abs_ms % 1000 + 500) / 1000
+}

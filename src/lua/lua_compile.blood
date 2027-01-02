@@ -1,0 +1,566 @@
+namespace x2b
+
+// Lua 5.1 recursive-descent parser and bytecode generator.
+
+priv fn p_parse_simple_expr(mut p: Parser, allow_multi: bool) fails { LuaError } {
+    if p_match(mut p, .Nil)? {
+        let _ = p_emit(mut p, .PushNil)
+    } else if p_match(mut p, .True)? {
+        let _ = p_emit(mut p, .PushBool(true))
+    } else if p_match(mut p, .False)? {
+        let _ = p_emit(mut p, .PushBool(false))
+    } else if p_check(p, .Num) {
+        let nt = p_advance(mut p)?
+        let nid = p_add_num(mut p, nt.num)
+        let _ = p_emit(mut p, .PushNum(nid))
+    } else if p_check(p, .Str) {
+        let st = p_advance(mut p)?
+        let sid = p_add_str(mut p, st.text)
+        let _ = p_emit(mut p, .PushStr(sid))
+    } else if p_match(mut p, .Dots)? {
+        let _ = p_emit(mut p, .LoadVararg(if allow_multi { -1i16 } else { 1i16 }))
+    } else if p_match(mut p, .Function)? {
+        let child = p_parse_function_body(mut p, false)?
+        let _ = p_emit(mut p, .NewClosure(child))
+    } else if p_check(p, .LBrace) {
+        p_parse_table_ctor(mut p)?
+    } else {
+        p_parse_suffixed(mut p, allow_multi)?
+    }
+}
+
+priv fn p_parse_expr(mut p: Parser, min_prec: i64, allow_multi: bool) fails { LuaError } {
+    p.depth += 1
+    if p.depth > LUA_MAX_PARSE_DEPTH { fail LuaError { message: "expression nesting limit exceeded" } }
+    if p_match(mut p, .Minus)? {
+        p_parse_expr(mut p, 8, false)?
+        let _ = p_emit(mut p, .Neg)
+    } else if p_match(mut p, .Not)? {
+        p_parse_expr(mut p, 8, false)?
+        let _ = p_emit(mut p, .Not)
+    } else if p_match(mut p, .Hash)? {
+        p_parse_expr(mut p, 8, false)?
+        let _ = p_emit(mut p, .Len)
+    } else {
+        p_parse_simple_expr(mut p, allow_multi)?
+    }
+    while true {
+        let opk = p.cur.kind
+        let (lp, rp) = p_binop_prec(opk)
+        if lp == 0 || lp < min_prec { break }
+        p_force_single(mut p)
+        let _ = p_advance(mut p)?
+        if opk is .And {
+            let j = p_emit(mut p, .JumpIfFalseKeep(0))
+            let _ = p_emit(mut p, .Pop)
+            p_parse_expr(mut p, rp, false)?
+            p_patch_jump(mut p, j)
+        } else if opk is .Or {
+            let j = p_emit(mut p, .JumpIfTrueKeep(0))
+            let _ = p_emit(mut p, .Pop)
+            p_parse_expr(mut p, rp, false)?
+            p_patch_jump(mut p, j)
+        } else {
+            p_parse_expr(mut p, rp, false)?
+            match opk {
+                .Plus => { let _ = p_emit(mut p, .Add) },
+                .Minus => { let _ = p_emit(mut p, .Sub) },
+                .Star => { let _ = p_emit(mut p, .Mul) },
+                .Slash => { let _ = p_emit(mut p, .Div) },
+                .Percent => { let _ = p_emit(mut p, .Mod) },
+                .Caret => { let _ = p_emit(mut p, .Pow) },
+                .DotDot => { let _ = p_emit(mut p, .Concat(2u16)) },
+                .EqEq => { let _ = p_emit(mut p, .Eq) },
+                .TildeEq => { let _ = p_emit(mut p, .Ne) },
+                .Lt => { let _ = p_emit(mut p, .Lt) },
+                .LtEq => { let _ = p_emit(mut p, .Le) },
+                .Gt => { let _ = p_emit(mut p, .Gt) },
+                .GtEq => { let _ = p_emit(mut p, .Ge) },
+                _ => (),
+            }
+        }
+    }
+    p.depth -= 1
+}
+
+priv fn p_parse_expr_list_exact(mut p: Parser, want: u64) fails { LuaError } {
+    let got: u64 = 0
+    let last_multi = false
+    if !p_is_block_end(p.cur.kind) {
+        while true {
+            p_parse_expr(mut p, 0, true)?
+            got += 1
+            if p_match(mut p, .Comma)? {
+                p_force_single(mut p)
+            } else {
+                last_multi = p_last_op_is_multi(p)
+                break
+            }
+        }
+    }
+    if last_multi {
+        let pid = p_cur_pid(p)
+        let last_i = p.protos[pid].code.len() - 1
+        let need_from_last: i16 = if want >= got { (want - got + 1).to_i16() } else { 0i16 }
+        match p.protos[pid].code[last_i] {
+            .Call(a, _) => { p.protos[pid].code[last_i] = .Call(a, need_from_last) },
+            .CallLast(a, _) => { p.protos[pid].code[last_i] = .CallLast(a, need_from_last) },
+            .LoadVararg(_) => { p.protos[pid].code[last_i] = .LoadVararg(need_from_last) },
+            _ => (),
+        }
+        if got > want {
+            for _ in 0..(got - want) { let _ = p_emit(mut p, .Pop) }
+        }
+    } else {
+        while got < want {
+            let _ = p_emit(mut p, .PushNil)
+            got += 1
+        }
+        while got > want {
+            let _ = p_emit(mut p, .Pop)
+            got -= 1
+        }
+    }
+}
+
+priv fn p_parse_block(mut p: Parser) fails { LuaError } {
+    p_enter_scope(mut p)
+    while !p_is_block_end(p.cur.kind) {
+        if p_match(mut p, .Semi)? { continue }
+        p_parse_stmt(mut p)?
+        let _ = p_match(mut p, .Semi)?
+    }
+    p_leave_scope(mut p)
+}
+
+priv fn p_store_target(mut p: Parser, t: AssignTarget) {
+    match t {
+        .Local(slot) => { let _ = p_emit(mut p, .StoreLocal(slot)) },
+        .Upval(uv) => { let _ = p_emit(mut p, .StoreUpval(uv)) },
+        .Global(sid) => { let _ = p_emit(mut p, .StoreGlobal(sid)) },
+        .Table => { let _ = p_emit(mut p, .SetTable) },
+    }
+}
+
+priv fn p_parse_stmt(mut p: Parser) fails { LuaError } {
+    if p_match(mut p, .Do)? {
+        p_parse_block(mut p)?
+        let _ = p_expect(mut p, .End, "expected 'end'")?
+    } else if p_match(mut p, .If)? {
+        let end_jumps: Vec<u64> = []
+        p_parse_expr(mut p, 0, false)?
+        let _ = p_expect(mut p, .Then, "expected 'then'")?
+        let jf = p_emit(mut p, .JumpIfFalse(0))
+        p_parse_block(mut p)?
+        while p_match(mut p, .ElseIf)? {
+            end_jumps.push(p_emit(mut p, .Jump(0)))
+            p_patch_jump(mut p, jf)
+            p_parse_expr(mut p, 0, false)?
+            let _ = p_expect(mut p, .Then, "expected 'then'")?
+            jf = p_emit(mut p, .JumpIfFalse(0))
+            p_parse_block(mut p)?
+        }
+        if p_match(mut p, .Else)? {
+            end_jumps.push(p_emit(mut p, .Jump(0)))
+            p_patch_jump(mut p, jf)
+            p_parse_block(mut p)?
+        } else {
+            p_patch_jump(mut p, jf)
+        }
+        let _ = p_expect(mut p, .End, "expected 'end'")?
+        for ej in end_jumps { p_patch_jump(mut p, ej) }
+    } else if p_match(mut p, .While)? {
+        let loop_start = p.protos[p_cur_pid(p)].code.len()
+        let ci = p.ctxs.len() - 1
+        let d = p.ctxs[ci].scope_depth
+        p.ctxs[ci].loops.push(LoopBreak { depth: d })
+        p_parse_expr(mut p, 0, false)?
+        let _ = p_expect(mut p, .Do, "expected 'do'")?
+        let jf = p_emit(mut p, .JumpIfFalse(0))
+        p_parse_block(mut p)?
+        let _ = p_expect(mut p, .End, "expected 'end'")?
+        let back = (loop_start.to_i64() - p.protos[p_cur_pid(p)].code.len().to_i64() - 1).to_i32()
+        let _ = p_emit(mut p, .Jump(back))
+        p_patch_jump(mut p, jf)
+        let lidx = p.ctxs[p.ctxs.len() - 1].loops.len() - 1
+        let brk = p.ctxs[p.ctxs.len() - 1].loops[lidx].patches.clone()
+        p.ctxs[p.ctxs.len() - 1].loops.truncate(lidx)
+        for bp in brk { p_patch_jump(mut p, bp) }
+    } else if p_match(mut p, .Repeat)? {
+        let loop_start = p.protos[p_cur_pid(p)].code.len()
+        let ci = p.ctxs.len() - 1
+        let d = p.ctxs[ci].scope_depth
+        p.ctxs[ci].loops.push(LoopBreak { depth: d })
+        p_enter_scope(mut p)
+        while !p_check(p, .Until) && !p_check(p, .Eof) {
+            if p_match(mut p, .Semi)? { continue }
+            p_parse_stmt(mut p)?
+            let _ = p_match(mut p, .Semi)?
+        }
+        let _ = p_expect(mut p, .Until, "expected 'until'")?
+        p_parse_expr(mut p, 0, false)?
+        p_leave_scope(mut p)
+        let back = (loop_start.to_i64() - p.protos[p_cur_pid(p)].code.len().to_i64() - 1).to_i32()
+        let _ = p_emit(mut p, .JumpIfFalse(back))
+        let lidx = p.ctxs[p.ctxs.len() - 1].loops.len() - 1
+        let brk = p.ctxs[p.ctxs.len() - 1].loops[lidx].patches.clone()
+        p.ctxs[p.ctxs.len() - 1].loops.truncate(lidx)
+        for bp in brk { p_patch_jump(mut p, bp) }
+    } else if p_match(mut p, .For)? {
+        let nt = p_expect(mut p, .Name, "expected loop variable")?
+        if p_match(mut p, .Eq)? {
+            // Evaluate bounds before declaring loop variable so inner name shadows cleanly.
+            p_parse_expr(mut p, 0, false)?
+            let _ = p_expect(mut p, .Comma, "expected ','")?
+            p_parse_expr(mut p, 0, false)?
+            if p_match(mut p, .Comma)? {
+                p_parse_expr(mut p, 0, false)?
+            } else {
+                let one = p_add_num(mut p, 1.0)
+                let _ = p_emit(mut p, .PushNum(one))
+            }
+            p_enter_scope(mut p)
+            let var_slot = p_alloc_local(mut p, nt.text)?
+            let lim_slot = p_alloc_local(mut p, "\0lim")?
+            let stp_slot = p_alloc_local(mut p, "\0stp")?
+            let _ = p_emit(mut p, .StoreLocal(stp_slot))
+            let _ = p_emit(mut p, .StoreLocal(lim_slot))
+            let _ = p_emit(mut p, .StoreLocal(var_slot))
+            let _ = p_expect(mut p, .Do, "expected 'do'")?
+            let ci = p.ctxs.len() - 1
+            let d = p.ctxs[ci].scope_depth
+            p.ctxs[ci].loops.push(LoopBreak { depth: d })
+            let prep = p_emit(mut p, .ForPrep(var_slot))
+            let body_start = p.protos[p_cur_pid(p)].code.len()
+            p_parse_block(mut p)?
+            let _ = p_expect(mut p, .End, "expected 'end'")?
+            let back = (body_start.to_i64() - p.protos[p_cur_pid(p)].code.len().to_i64() - 1).to_i32()
+            let _ = p_emit(mut p, .ForLoop(var_slot, back))
+            let exit_pc = p.protos[p_cur_pid(p)].code.len()
+            let _ = exit_pc
+            let _ = prep
+            let lidx = p.ctxs[p.ctxs.len() - 1].loops.len() - 1
+            let brk = p.ctxs[p.ctxs.len() - 1].loops[lidx].patches.clone()
+            p.ctxs[p.ctxs.len() - 1].loops.truncate(lidx)
+            for bp in brk { p_patch_jump(mut p, bp) }
+            p_leave_scope(mut p)
+        } else {
+            // Generic for: for k, v in iter, state, init do ... end
+            p_enter_scope(mut p)
+            let names: Vec<Vec<u8>> = [nt.text]
+            while p_match(mut p, .Comma)? {
+                let vn = p_expect(mut p, .Name, "expected variable name")?
+                names.push(vn.text)
+            }
+            let _ = p_expect(mut p, .In, "expected 'in'")?
+            let f_slot = p_alloc_local(mut p, "\0f")?
+            let s_slot = p_alloc_local(mut p, "\0s")?
+            let c_slot = p_alloc_local(mut p, "\0c")?
+            p_parse_expr_list_exact(mut p, 3)?
+            let _ = p_emit(mut p, .StoreLocal(c_slot))
+            let _ = p_emit(mut p, .StoreLocal(s_slot))
+            let _ = p_emit(mut p, .StoreLocal(f_slot))
+            let vslots: Vec<u16> = []
+            for nm in names {
+                vslots.push(p_alloc_local(mut p, nm)?)
+            }
+            let _ = p_expect(mut p, .Do, "expected 'do'")?
+            let ci = p.ctxs.len() - 1
+            let d = p.ctxs[ci].scope_depth
+            p.ctxs[ci].loops.push(LoopBreak { depth: d })
+            let loop_top = p.protos[p_cur_pid(p)].code.len()
+            let _ = p_emit(mut p, .LoadLocal(f_slot))
+            let _ = p_emit(mut p, .LoadLocal(s_slot))
+            let _ = p_emit(mut p, .LoadLocal(c_slot))
+            let _ = p_emit(mut p, .Call(2u16, vslots.len().to_i16()))
+            let vi = vslots.len()
+            while vi > 0 {
+                vi -= 1
+                let _ = p_emit(mut p, .StoreLocal(vslots[vi]))
+            }
+            let _ = p_emit(mut p, .LoadLocal(vslots[0]))
+            let jf = p_emit(mut p, .JumpIfFalse(0))
+            let _ = p_emit(mut p, .LoadLocal(vslots[0]))
+            let _ = p_emit(mut p, .StoreLocal(c_slot))
+            p_parse_block(mut p)?
+            let _ = p_expect(mut p, .End, "expected 'end'")?
+            let back = (loop_top.to_i64() - p.protos[p_cur_pid(p)].code.len().to_i64() - 1).to_i32()
+            let _ = p_emit(mut p, .Jump(back))
+            p_patch_jump(mut p, jf)
+            let lidx = p.ctxs[p.ctxs.len() - 1].loops.len() - 1
+            let brk = p.ctxs[p.ctxs.len() - 1].loops[lidx].patches.clone()
+            p.ctxs[p.ctxs.len() - 1].loops.truncate(lidx)
+            for bp in brk { p_patch_jump(mut p, bp) }
+            p_leave_scope(mut p)
+        }
+    } else if p_match(mut p, .Break)? {
+        let ci = p.ctxs.len() - 1
+        if p.ctxs[ci].loops.is_empty() {
+            fail LuaError { message: "no loop to break" }
+        }
+        let j = p_emit(mut p, .Jump(0))
+        let lidx = p.ctxs[ci].loops.len() - 1
+        p.ctxs[ci].loops[lidx].patches.push(j)
+    } else if p_match(mut p, .Return)? {
+        if p_is_block_end(p.cur.kind) || p_check(p, .Semi) {
+            let _ = p_emit(mut p, .Return(0u16))
+        } else {
+            let n: u16 = 0u16
+            let last_multi = false
+            while true {
+                p_parse_expr(mut p, 0, true)?
+                if p_match(mut p, .Comma)? {
+                    p_force_single(mut p)
+                    n += 1u16
+                } else {
+                    if p_last_op_is_multi(p) {
+                        last_multi = true
+                    } else {
+                        n += 1u16
+                    }
+                    break
+                }
+            }
+            if last_multi {
+                let _ = p_emit(mut p, .ReturnLast(n))
+            } else {
+                let _ = p_emit(mut p, .Return(n))
+            }
+        }
+    } else if p_match(mut p, .Function)? {
+        let base_t = p_expect(mut p, .Name, "expected function name")?
+        let ci = p.ctxs.len() - 1
+        let has_fields = false
+        let is_method = false
+        let target: AssignTarget = if p_find_local_in(p.ctxs[ci], base_t.text) is .Some(slot) {
+            .Local(slot)
+        } else if p_resolve_upval(mut p, ci, base_t.text) is .Some(uv) {
+            .Upval(uv)
+        } else {
+            .Global(p_add_str(mut p, base_t.text))
+        }
+        if p_check(p, .Dot) || p_check(p, .Colon) {
+            has_fields = true
+            match target {
+                .Local(slot) => { let _ = p_emit(mut p, .LoadLocal(slot)) },
+                .Upval(uv) => { let _ = p_emit(mut p, .LoadUpval(uv)) },
+                .Global(sid) => { let _ = p_emit(mut p, .LoadGlobal(sid)) },
+                .Table => (),
+            }
+            let last_name: Vec<u8> = []
+            while p_match(mut p, .Dot)? {
+                let ft = p_expect(mut p, .Name, "expected field name")?
+                if !last_name.is_empty() {
+                    let sid = p_add_str(mut p, last_name)
+                    let _ = p_emit(mut p, .PushStr(sid))
+                    let _ = p_emit(mut p, .GetTable)
+                }
+                last_name = ft.text
+            }
+            if p_match(mut p, .Colon)? {
+                if !last_name.is_empty() {
+                    let sid = p_add_str(mut p, last_name)
+                    let _ = p_emit(mut p, .PushStr(sid))
+                    let _ = p_emit(mut p, .GetTable)
+                }
+                let mt = p_expect(mut p, .Name, "expected method name")?
+                last_name = mt.text
+                is_method = true
+            }
+            let key_sid = p_add_str(mut p, last_name)
+            let _ = p_emit(mut p, .PushStr(key_sid))
+            let child = p_parse_function_body(mut p, is_method)?
+            let _ = p_emit(mut p, .NewClosure(child))
+            let _ = p_emit(mut p, .SetTable)
+        }
+        if !has_fields {
+            let child = p_parse_function_body(mut p, false)?
+            let _ = p_emit(mut p, .NewClosure(child))
+            p_store_target(mut p, target)
+        }
+    } else if p_match(mut p, .Local)? {
+        if p_match(mut p, .Function)? {
+            let nt = p_expect(mut p, .Name, "expected function name")?
+            let slot = p_alloc_local(mut p, nt.text)?
+            let child = p_parse_function_body(mut p, false)?
+            let _ = p_emit(mut p, .NewClosure(child))
+            let _ = p_emit(mut p, .StoreLocal(slot))
+        } else {
+            let names: Vec<Vec<u8>> = []
+            while true {
+                let nt = p_expect(mut p, .Name, "expected local variable name")?
+                names.push(nt.text)
+                if !p_match(mut p, .Comma)? { break }
+            }
+            if p_match(mut p, .Eq)? {
+                p_parse_expr_list_exact(mut p, names.len())?
+            } else {
+                for _ in 0..names.len() { let _ = p_emit(mut p, .PushNil) }
+            }
+            let slots: Vec<u16> = []
+            for nm in names {
+                slots.push(p_alloc_local(mut p, nm)?)
+            }
+            let i = slots.len()
+            while i > 0 {
+                i -= 1
+                let _ = p_emit(mut p, .StoreLocal(slots[i]))
+            }
+        }
+    } else {
+        // Expression statement (function call) or assignment (a, b.c, d[k] = ...).
+        let targets: Vec<AssignTarget> = []
+        let tbl_tmps: Vec<(u16, u16)> = []
+        let first_is_call = false
+        let start_op_len = p.protos[p_cur_pid(p)].code.len()
+        p_parse_expr_or_assign_lhs(mut p, mut targets, mut tbl_tmps, mut first_is_call)?
+        if first_is_call && !p_check(p, .Eq) && !p_check(p, .Comma) {
+            // Discard return value of bare call statement.
+            let pid = p_cur_pid(p)
+            let last_i = p.protos[pid].code.len() - 1
+            match p.protos[pid].code[last_i] {
+                .Call(a, _) => { p.protos[pid].code[last_i] = .Call(a, 0i16) },
+                .CallLast(a, _) => { p.protos[pid].code[last_i] = .CallLast(a, 0i16) },
+                _ => { let _ = p_emit(mut p, .Pop) },
+            }
+            let _ = start_op_len
+            return
+        }
+        while p_match(mut p, .Comma)? {
+            let dummy_call = false
+            p_parse_expr_or_assign_lhs(mut p, mut targets, mut tbl_tmps, mut dummy_call)?
+        }
+        let _ = p_expect(mut p, .Eq, "expected '=' or function call")?
+        p_parse_expr_list_exact(mut p, targets.len())?
+        let val_tmps: Vec<u16> = []
+        let ti = targets.len()
+        while ti > 0 {
+            ti -= 1
+            match targets[ti] {
+                .Table => {
+                    let vt = p_alloc_local(mut p, "\0val")?
+                    let _ = p_emit(mut p, .StoreLocal(vt))
+                    val_tmps.push(vt)
+                },
+                other => {
+                    p_store_target(mut p, other)
+                },
+            }
+        }
+        // Assign table targets from saved (table, key, value) slots.
+        let vti: u64 = 0
+        let tbl_i = tbl_tmps.len()
+        while tbl_i > 0 {
+            tbl_i -= 1
+            let (ts, ks) = tbl_tmps[tbl_i]
+            let vs = val_tmps[vti]
+            vti += 1
+            let _ = p_emit(mut p, .LoadLocal(ts))
+            let _ = p_emit(mut p, .LoadLocal(ks))
+            let _ = p_emit(mut p, .LoadLocal(vs))
+            let _ = p_emit(mut p, .SetTable)
+        }
+    }
+}
+
+priv fn p_parse_expr_or_assign_lhs(
+    mut p: Parser,
+    mut targets: Vec<AssignTarget>,
+    mut tbl_tmps: Vec<(u16, u16)>,
+    mut is_call: bool,
+) fails { LuaError } {
+    if p_match(mut p, .LParen)? {
+        p_parse_expr(mut p, 0, false)?
+        let _ = p_expect(mut p, .RParen, "expected ')'")?
+        is_call = false
+    } else if p_check(p, .Name) {
+        let nt = p_advance(mut p)?
+        let ci = p.ctxs.len() - 1
+        let base_t: AssignTarget = if p_find_local_in(p.ctxs[ci], nt.text) is .Some(slot) {
+            .Local(slot)
+        } else if p_resolve_upval(mut p, ci, nt.text) is .Some(uv) {
+            .Upval(uv)
+        } else {
+            .Global(p_add_str(mut p, nt.text))
+        }
+        if !p_check(p, .Dot) && !p_check(p, .LBracket) && !p_check(p, .Colon) && !p_check(p, .LParen) && !p_check(p, .Str) && !p_check(p, .LBrace) {
+            targets.push(base_t)
+            is_call = false
+            return
+        }
+        match base_t {
+            .Local(slot) => { let _ = p_emit(mut p, .LoadLocal(slot)) },
+            .Upval(uv) => { let _ = p_emit(mut p, .LoadUpval(uv)) },
+            .Global(sid) => { let _ = p_emit(mut p, .LoadGlobal(sid)) },
+            .Table => (),
+        }
+    } else {
+        fail LuaError { message: "unexpected statement" }
+    }
+    while true {
+        if p_match(mut p, .Dot)? {
+            let nt = p_expect(mut p, .Name, "expected field name")?
+            let sid = p_add_str(mut p, nt.text)
+            let _ = p_emit(mut p, .PushStr(sid))
+            if !p_check(p, .Dot) && !p_check(p, .LBracket) && !p_check(p, .Colon) && !p_check(p, .LParen) && !p_check(p, .Str) && !p_check(p, .LBrace) {
+                let ks = p_alloc_local(mut p, "\0k")?
+                let ts = p_alloc_local(mut p, "\0t")?
+                let _ = p_emit(mut p, .StoreLocal(ks))
+                let _ = p_emit(mut p, .StoreLocal(ts))
+                tbl_tmps.push((ts, ks))
+                targets.push(.Table)
+                is_call = false
+                return
+            }
+            let _ = p_emit(mut p, .GetTable)
+        } else if p_match(mut p, .LBracket)? {
+            p_parse_expr(mut p, 0, false)?
+            let _ = p_expect(mut p, .RBracket, "expected ']'")?
+            if !p_check(p, .Dot) && !p_check(p, .LBracket) && !p_check(p, .Colon) && !p_check(p, .LParen) && !p_check(p, .Str) && !p_check(p, .LBrace) {
+                let ks = p_alloc_local(mut p, "\0k")?
+                let ts = p_alloc_local(mut p, "\0t")?
+                let _ = p_emit(mut p, .StoreLocal(ks))
+                let _ = p_emit(mut p, .StoreLocal(ts))
+                tbl_tmps.push((ts, ks))
+                targets.push(.Table)
+                is_call = false
+                return
+            }
+            let _ = p_emit(mut p, .GetTable)
+        } else if p_match(mut p, .Colon)? {
+            let nt = p_expect(mut p, .Name, "expected method name")?
+            let sid = p_add_str(mut p, nt.text)
+            let tmp = p_alloc_local(mut p, "\0self")?
+            let _ = p_emit(mut p, .StoreLocal(tmp))
+            let _ = p_emit(mut p, .LoadLocal(tmp))
+            let _ = p_emit(mut p, .PushStr(sid))
+            let _ = p_emit(mut p, .GetTable)
+            let _ = p_emit(mut p, .LoadLocal(tmp))
+            let ci = p.ctxs.len() - 1
+            let last_l = p.ctxs[ci].locals.len() - 1
+            p.ctxs[ci].locals.truncate(last_l)
+            p_parse_call_args(mut p, true, false)?
+            is_call = true
+        } else if p_check(p, .LParen) || p_check(p, .Str) || p_check(p, .LBrace) {
+            p_parse_call_args(mut p, false, false)?
+            is_call = true
+        } else {
+            break
+        }
+    }
+}
+
+fn lua_compile(src: [u8]) -> LuaChunk fails { LuaError } {
+    let lex = Lexer { src: src.to_vec() }
+    let p = Parser { lex: move lex }
+    p.cur = lex_next(mut p.lex)?
+    p.protos.push(LuaProto { is_vararg: true })
+    p.ctxs.push(FuncCtx { proto_id: 0u32 })
+    p_parse_block(mut p)?
+    if !p_check(p, .Eof) { fail LuaError { message: "unexpected token after end of chunk" } }
+    let _ = p_emit(mut p, .Return(0u16))
+    p.protos[0].nlocals = p.ctxs[0].max_slots
+    LuaChunk { protos: move p.protos, root: 0u32 }
+}
+
+// VM execution.
